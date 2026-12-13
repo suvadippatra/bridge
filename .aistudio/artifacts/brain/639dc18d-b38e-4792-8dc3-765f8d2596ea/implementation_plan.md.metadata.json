@@ -1,6 +1,0 @@
-{
-  "summary":  "File-by-file implementation plan integrating the SyncBridge audit report and all confirmed user decisions: exact file-by-file edits across build/CI/gitignore/docs, :core-protocol crypto & RFCOMM v2 hardening (deleting LegacyPlaintext), TinkEncryptedPrefs & USB engine fixes, SMTP TLS verification, OTP privacy, dual active HTTPS + toggleable LAN HTTP Quick Drop & ExoPlayer TLS streaming, hardcoded UI color cleanup, fixing all failing unit/UI tests, and Debug/Release APK build verification.",
-  "updatedAt":  "2026-12-12T13:01:26.844403449Z",
-  "requestFeedback":  true,
-  "userFacing":  true
-}

@@ -1,6 +1,6 @@
 # Bridge
 
-[![ARM64 build](https://img.shields.io/github/actions/workflow/status/suvadippatra/bridge/build-apk.yml?label=ARM64%20build)](https://github.com/suvadippatra/bridge/actions/workflow/build-apk.yml)
+[![ARM64 build](https://img.shields.io/github/actions/workflow/status/suvadippatra/bridge/release-apk.yml?label=ARM64%20build)](https://github.com/suvadippatra/bridge/actions/workflow/release-apk.yml)
 [![minSdk 26](https://img.shields.io/badge/minSdk-26%20(Android%208.0)-blue.svg)](https://developer.android.com/about/versions/oreo)
 [![targetSdk 36](https://img.shields.io/badge/targetSdk-36%20(Android%2016)-green.svg)](https://developer.android.com)
 [![Architecture](https://img.shields.io/badge/Architecture-Pure%20Kotlin%20Core%20%7C%20Zero%20Cloud-orange.svg)](#architecture)

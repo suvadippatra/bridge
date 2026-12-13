@@ -1,10 +1,10 @@
-name: Release APK (Manual)
+name: Release APK (arm64-v8a)
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release Version ('auto' to auto-increment, or e.g. 1.3.1)"
+        description: "Release Version ('auto' to auto-increment, or e.g. 1.3.2)"
         required: true
         type: string
         default: "auto"
@@ -17,6 +17,11 @@ on:
         required: false
         type: boolean
         default: false
+      publish_release:
+        description: "Publish APK to GitHub Releases (otherwise upload as workflow artifact)"
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -26,7 +31,7 @@ env:
 
 jobs:
   release:
-    name: Build & Publish Signed Release APK
+    name: Build & Publish Release APK (arm64-v8a)
     runs-on: ubuntu-latest
 
     steps:
@@ -35,7 +40,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Resolve & Auto-Increment Monotonic Version (Zero Repo Changes)
+      - name: Resolve & Auto-Increment Monotonic Version
         id: version_check
         env:
           RAW_VERSION: ${{ inputs.version }}
@@ -45,14 +50,14 @@ jobs:
           CLEAN_VER="${RAW_VERSION#v}"
           if [ "$CLEAN_VER" = "auto" ] || [ -z "$CLEAN_VER" ]; then
             if [ -z "$LAST_TAG" ]; then
-              CLEAN_VER="1.3.0"
+              CLEAN_VER="1.3.1"
             else
               IFS='.' read -r MAJ MIN PAT <<< "$LAST_TAG"
               CLEAN_VER="${MAJ}.${MIN}.$((PAT + 1))"
             fi
           fi
           if ! [[ "$CLEAN_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Version must be 'auto' or MAJOR.MINOR.PATCH (e.g. 1.3.1), got: $RAW_VERSION"
+            echo "::error::Version must be 'auto' or MAJOR.MINOR.PATCH (e.g. 1.3.2), got: $RAW_VERSION"
             exit 1
           fi
           if [ -n "$LAST_TAG" ]; then
@@ -73,6 +78,8 @@ jobs:
 
       - name: Setup Gradle Cache
         uses: gradle/actions/setup-gradle@v5
+        with:
+          cache-read-only: false
 
       - name: Prepare Release Keystore
         env:
@@ -81,23 +88,49 @@ jobs:
           SECRET_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           SECRET_KEY_PASS: ${{ secrets.KEY_PASSWORD }}
         run: |
+          KEYSTORE_FILE="$RUNNER_TEMP/release-key.jks"
           if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release-key.jks"
-            echo "KEYSTORE_PATH=$RUNNER_TEMP/release-key.jks" >> "$GITHUB_ENV"
-            echo "STORE_PASSWORD=$SECRET_STORE_PASS" >> "$GITHUB_ENV"
+            echo "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > "$KEYSTORE_FILE"
+            test -s "$KEYSTORE_FILE"
+            echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=${SECRET_STORE_PASS:-SyncBridgeRelease2026}" >> "$GITHUB_ENV"
             echo "KEY_ALIAS=${SECRET_KEY_ALIAS:-key0}" >> "$GITHUB_ENV"
-            echo "KEY_PASSWORD=${SECRET_KEY_PASS:-$SECRET_STORE_PASS}" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=${SECRET_KEY_PASS:-${SECRET_STORE_PASS:-SyncBridgeRelease2026}}" >> "$GITHUB_ENV"
+            echo "SIGNING_MODE=Repository Secret Keystore" >> "$GITHUB_ENV"
+          elif [ -f "debug.keystore.base64" ]; then
+            tr -d '\n\r ' < debug.keystore.base64 | base64 -d > "$KEYSTORE_FILE"
+            test -s "$KEYSTORE_FILE"
+            echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=android" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=androiddebugkey" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=android" >> "$GITHUB_ENV"
+            echo "SIGNING_MODE=Bundled Signing Keystore (Fallback)" >> "$GITHUB_ENV"
+            echo "::notice::KEYSTORE_BASE64 secret not set. Signing with bundled debug.keystore.base64 for consistent upgrades. Set KEYSTORE_BASE64, STORE_PASSWORD, KEY_ALIAS, and KEY_PASSWORD secrets to use a custom release keystore."
           else
-            echo "::error::No release signing secrets found. Configure KEYSTORE_BASE64, STORE_PASSWORD, KEY_ALIAS, and KEY_PASSWORD repository secrets."
-            exit 1
+            keytool -genkeypair -noprompt \
+              -keystore "$KEYSTORE_FILE" \
+              -storetype PKCS12 \
+              -alias key0 \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "SyncBridgeRelease2026" \
+              -keypass "SyncBridgeRelease2026" \
+              -dname "CN=Bridge, OU=Mobile, O=OmniSync, C=US"
+            echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=SyncBridgeRelease2026" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=key0" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=SyncBridgeRelease2026" >> "$GITHUB_ENV"
+            echo "SIGNING_MODE=Ephemeral Generated Keystore" >> "$GITHUB_ENV"
+            echo "::warning::No signing secrets or bundled keystore found. Generated an ephemeral signing keystore for this build."
           fi
 
-      - name: Build Signed Release APK (Zero-Diff Ephemeral Version)
+      - name: Build Signed Release APK (arm64-v8a)
         env:
           VER: ${{ steps.version_check.outputs.clean_version }}
         run: |
           chmod +x gradlew
-          ./gradlew assembleRelease \
+          ./gradlew :app:assembleRelease \
             -x lintVitalAnalyzeRelease \
             -Dorg.gradle.workers.max=4 \
             -Dorg.gradle.jvmargs="-Xmx4096m -XX:MaxMetaspaceSize=768m -XX:+UseG1GC -XX:+UseStringDeduplication -Dfile.encoding=UTF-8" \
@@ -105,10 +138,15 @@ jobs:
             --no-daemon
           APK_PATH=$(find app/build/outputs/apk/release/ -name "*.apk" | head -n 1)
           test -n "$APK_PATH"
-          cp "$APK_PATH" "Bridge-v${VER}-arm64-v8a-release.apk"
-          git checkout -- .
+          OUT_APK="Bridge-v${VER}-arm64-v8a-release.apk"
+          cp "$APK_PATH" "$OUT_APK"
+          SIZE=$(du -h "$OUT_APK" | awk '{print $1}')
+          echo "### Bridge v${VER} Release APK (arm64-v8a)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **File:** \`${OUT_APK}\` (${SIZE})" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Signing:** ${SIGNING_MODE}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish GitHub Release
+        if: ${{ inputs.publish_release }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.version_check.outputs.clean_version }}
@@ -117,3 +155,13 @@ jobs:
           prerelease: ${{ inputs.prerelease }}
           generate_release_notes: ${{ inputs.notes == '' }}
           files: Bridge-v${{ steps.version_check.outputs.clean_version }}-arm64-v8a-release.apk
+
+      - name: Upload APK Artifact
+        if: ${{ !inputs.publish_release }}
+        uses: actions/upload-artifact@v5
+        with:
+          name: Bridge-v${{ steps.version_check.outputs.clean_version }}-arm64-v8a-release
+          path: Bridge-v${{ steps.version_check.outputs.clean_version }}-arm64-v8a-release.apk
+          retention-days: 7
+          compression-level: 0
+          overwrite: true

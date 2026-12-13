@@ -1,6 +1,0 @@
-{
-  "summary":  "Revised file-by-file implementation plan adding app rename to Bridge, side-by-side applicationId com.omni.bridge, contextual button reveals across all main tabs with offline local tools kept visible, arm64-v8a release packaging, and real GitHub/toolbar APK download workflow.",
-  "updatedAt":  "2026-12-12T20:30:18.197558547Z",
-  "requestFeedback":  true,
-  "userFacing":  true
-}
