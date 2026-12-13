@@ -1,0 +1,6 @@
+{
+  "summary":  "Forensic audit of why SyncBridge failed to appear on the Android emulator (home screen with no app installed) and a targeted fix plan covering build pipeline compatibility, snapshot persistence, manifest hardware flags, Gradle build acceleration, and minimal startup safety.",
+  "updatedAt":  "2026-12-12T09:36:26.420491235Z",
+  "requestFeedback":  true,
+  "userFacing":  true
+}

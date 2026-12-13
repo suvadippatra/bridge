@@ -1,0 +1,722 @@
+package com.omni.bridge.ui
+
+import com.omni.bridge.R
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
+import androidx.compose.ui.res.painterResource
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import com.omni.bridge.ActiveEncryptionSuite
+import com.omni.bridge.ContactMutationOp
+import com.omni.bridge.ControlPacket
+import com.omni.bridge.PeerCapabilityMatrix
+import com.omni.bridge.RemoteEngineMode
+import com.omni.bridge.SyncedContactEntry
+import com.omni.bridge.desktop.TouchpadAction
+import com.omni.bridge.desktop.TouchpadGestureRecognizer
+import com.omni.bridge.files.MediaBucketFilter
+import kotlin.math.abs
+import kotlin.math.hypot
+
+/**
+ * Compact single-line badge displaying the negotiated Android 9+ Omni engine vs Android 8 Oreo engine
+ * and active dual-layer XChaCha20-Poly1305 + mTLS encryption suite.
+ * Strictly enforces maxLines = 1 and softWrap = false so text never wraps vertically.
+ */
+@Composable
+fun EncryptedEngineBadge(
+    capabilities: PeerCapabilityMatrix,
+    modifier: Modifier = Modifier
+) {
+    val engineLabel = capabilities.resolvedEngineMode.shortBadge
+    val cipherLabel = capabilities.encryptionSuite.shortBadge
+    Surface(
+        modifier = modifier.testTag("encrypted_engine_badge"),
+        shape = RoundedCornerShape(50),
+        color = MaterialTheme.colorScheme.secondaryContainer
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.Lock,
+                contentDescription = "Encrypted link",
+                modifier = Modifier.size(13.dp),
+                tint = MaterialTheme.colorScheme.onSecondaryContainer
+            )
+            Text(
+                text = "$engineLabel • $cipherLabel",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+/**
+ * Horizontal scrollable MediaStore bucket filter row for categorized file discovery.
+ * Strictly single-line non-wrapping pills.
+ */
+@Composable
+fun MediaBucketFilterRow(
+    selectedFilter: MediaBucketFilter,
+    onSelectFilter: (MediaBucketFilter) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .testTag("media_bucket_filter_row"),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        MediaBucketFilter.entries.forEach { bucket ->
+            val selected = bucket == selectedFilter
+            val icon = when (bucket) {
+                MediaBucketFilter.ALL -> painterResource(R.drawable.ic_folder)
+                MediaBucketFilter.IMAGES -> painterResource(R.drawable.ic_image)
+                MediaBucketFilter.VIDEOS -> painterResource(R.drawable.ic_video_file)
+                MediaBucketFilter.AUDIO -> painterResource(R.drawable.ic_audio_file)
+                MediaBucketFilter.DOCUMENTS -> painterResource(R.drawable.ic_description)
+            }
+            FilterChip(
+                selected = selected,
+                onClick = { onSelectFilter(bucket) },
+                modifier = Modifier.testTag("bucket_chip_${bucket.name.lowercase()}"),
+                leadingIcon = {
+                    Icon(
+                        painter = icon,
+                        contentDescription = bucket.label,
+                        modifier = Modifier.size(16.dp)
+                    )
+                },
+                label = {
+                    Text(
+                        text = bucket.label,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            )
+        }
+    }
+}
+
+/**
+ * Minimalist Contact Create / Edit / Delete dialog supporting multi-field ContactsContract sync.
+ * Zero redundant sub-headings; clean single-line action buttons.
+ */
+@Composable
+fun MinimalContactEditorDialog(
+    initialContact: SyncedContactEntry? = null,
+    onDismiss: () -> Unit,
+    onSubmitMutation: (ControlPacket.RemoteContactMutationCommand) -> Unit
+) {
+    val isEditing = initialContact != null
+    var displayName by remember(initialContact) { mutableStateOf(initialContact?.displayName.orEmpty()) }
+    var phoneNumber by remember(initialContact) { mutableStateOf(initialContact?.phoneNumber.orEmpty()) }
+    var secondPhone by remember(initialContact) {
+        mutableStateOf(initialContact?.additionalPhones?.firstOrNull().orEmpty())
+    }
+    var email by remember(initialContact) {
+        mutableStateOf(initialContact?.emails?.firstOrNull().orEmpty())
+    }
+    var organization by remember(initialContact) {
+        mutableStateOf(initialContact?.organization.orEmpty())
+    }
+    var notes by remember(initialContact) {
+        mutableStateOf(initialContact?.notes.orEmpty())
+    }
+    var isStarred by remember(initialContact) {
+        mutableStateOf(initialContact?.isStarred ?: false)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = if (isEditing) "Edit Contact" else "New Contact",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
+                IconButton(
+                    onClick = { isStarred = !isStarred },
+                    modifier = Modifier.testTag("contact_star_toggle")
+                ) {
+                    Icon(
+                        painter = if (isStarred) rememberVectorPainter(Icons.Default.Star) else painterResource(R.drawable.ic_star_border),
+                        contentDescription = "Favorite",
+                        tint = if (isStarred) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = displayName,
+                    onValueChange = { displayName = it },
+                    label = { Text("Name", maxLines = 1, softWrap = false) },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("contact_name_input")
+                )
+                OutlinedTextField(
+                    value = phoneNumber,
+                    onValueChange = { phoneNumber = it },
+                    label = { Text("Mobile Phone", maxLines = 1, softWrap = false) },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("contact_phone_input")
+                )
+                OutlinedTextField(
+                    value = secondPhone,
+                    onValueChange = { secondPhone = it },
+                    label = { Text("Secondary Phone", maxLines = 1, softWrap = false) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = email,
+                    onValueChange = { email = it },
+                    label = { Text("Email", maxLines = 1, softWrap = false) },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("contact_email_input")
+                )
+                OutlinedTextField(
+                    value = organization,
+                    onValueChange = { organization = it },
+                    label = { Text("Company / Role", maxLines = 1, softWrap = false) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = notes,
+                    onValueChange = { notes = it },
+                    label = { Text("Notes", maxLines = 1, softWrap = false) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (isEditing && initialContact != null) {
+                    IconButton(
+                        onClick = {
+                            onSubmitMutation(
+                                ControlPacket.RemoteContactMutationCommand(
+                                    operation = ContactMutationOp.DELETE,
+                                    contactId = initialContact.contactId,
+                                    displayName = initialContact.displayName,
+                                    phoneNumber = initialContact.phoneNumber
+                                )
+                            )
+                            onDismiss()
+                        },
+                        modifier = Modifier.testTag("contact_delete_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Delete,
+                            contentDescription = "Delete Contact",
+                            tint = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.testTag("contact_cancel_button")
+                ) {
+                    Text("Cancel", maxLines = 1, softWrap = false)
+                }
+                TextButton(
+                    onClick = {
+                        if (displayName.isNotBlank() || phoneNumber.isNotBlank()) {
+                            onSubmitMutation(
+                                ControlPacket.RemoteContactMutationCommand(
+                                    operation = if (isEditing) ContactMutationOp.UPDATE else ContactMutationOp.CREATE,
+                                    contactId = initialContact?.contactId.orEmpty(),
+                                    displayName = displayName.trim().ifBlank { phoneNumber.trim() },
+                                    phoneNumber = phoneNumber.trim(),
+                                    additionalPhones = if (secondPhone.isNotBlank()) listOf(secondPhone.trim()) else emptyList(),
+                                    email = email.trim(),
+                                    organization = organization.trim(),
+                                    notes = notes.trim(),
+                                    isStarred = isStarred
+                                )
+                            )
+                            onDismiss()
+                        }
+                    },
+                    modifier = Modifier.testTag("contact_save_button")
+                ) {
+                    Text("Save", fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                }
+            }
+        }
+    )
+}
+
+/**
+ * Dedicated non-scrolling 1/2/3-finger Multi-Touch Trackpad surface for remote device control,
+ * with an optional Direct-Touch toggle for absolute normalized pointer streaming.
+ *
+ * Consumes all pointer events inside the pad so parent scrollable containers never steal
+ * vertical or horizontal drags.
+ */
+@Composable
+fun MultiTouchTrackpadSurface(
+    engineMode: RemoteEngineMode,
+    onSendRemoteInputJson: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    initialDirectTouchMode: Boolean = false,
+    showDirectTouchToggle: Boolean = true,
+    padHeight: Dp = 190.dp
+) {
+    var padSize by remember { mutableStateOf(IntSize(1, 1)) }
+    var isDirectTouchMode by remember(initialDirectTouchMode) { mutableStateOf(initialDirectTouchMode) }
+    var gestureHint by remember { mutableStateOf<String?>(null) }
+    var lastPrimaryTapUpMs by remember { mutableLongStateOf(0L) }
+    val recognizer = remember { TouchpadGestureRecognizer() }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainerLow)
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_touch_app),
+                    contentDescription = "Trackpad",
+                    modifier = Modifier.size(18.dp),
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = if (isDirectTouchMode) "Direct Touch" else "Multi-Touch Trackpad",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (showDirectTouchToggle) {
+                    FilterChip(
+                        selected = isDirectTouchMode,
+                        onClick = { isDirectTouchMode = !isDirectTouchMode },
+                        label = {
+                            Text(
+                                text = "Direct",
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        },
+                        modifier = Modifier.testTag("trackpad_direct_touch_toggle")
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = MaterialTheme.colorScheme.primaryContainer
+                ) {
+                    Text(
+                        text = "${engineMode.shortBadge} Stream",
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(padHeight)
+                .clip(RoundedCornerShape(14.dp))
+                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(14.dp))
+                .onSizeChanged { padSize = it }
+                .testTag("multi_touch_trackpad_surface")
+                .pointerInput(isDirectTouchMode) {
+                    awaitEachGesture {
+                        val firstDown = awaitFirstDown(requireUnconsumed = false)
+                        firstDown.consume()
+
+                        if (isDirectTouchMode) {
+                            val w = padSize.width.coerceAtLeast(1).toFloat()
+                            val h = padSize.height.coerceAtLeast(1).toFloat()
+                            val startX = (firstDown.position.x / w).coerceIn(0f, 1f)
+                            val startY = (firstDown.position.y / h).coerceIn(0f, 1f)
+                            gestureHint = String.format(java.util.Locale.US, "%.0f%% × %.0f%%", startX * 100f, startY * 100f)
+                            onSendRemoteInputJson("""{"type":"touch","action":"down","x":$startX,"y":$startY}""")
+
+                            var lastX = startX
+                            var lastY = startY
+                            var isPressed = true
+                            while (isPressed) {
+                                val event = awaitPointerEvent()
+                                event.changes.forEach { it.consume() }
+                                val change = event.changes.firstOrNull { it.id == firstDown.id } ?: event.changes.firstOrNull() ?: break
+                                val curX = (change.position.x / w).coerceIn(0f, 1f)
+                                val curY = (change.position.y / h).coerceIn(0f, 1f)
+                                if (change.pressed) {
+                                    if (abs(curX - lastX) > 0.008f || abs(curY - lastY) > 0.008f) {
+                                        lastX = curX
+                                        lastY = curY
+                                        gestureHint = String.format(java.util.Locale.US, "%.0f%% × %.0f%%", curX * 100f, curY * 100f)
+                                        onSendRemoteInputJson("""{"type":"touch","action":"move","x":$curX,"y":$curY}""")
+                                    }
+                                } else {
+                                    isPressed = false
+                                    gestureHint = null
+                                    onSendRemoteInputJson("""{"type":"touch","action":"up","x":$curX,"y":$curY}""")
+                                }
+                            }
+                        } else {
+                            val downTimeMs = System.currentTimeMillis()
+                            var lastEventTimeMs = downTimeMs
+                            var maxPointerCount = 1
+                            var totalSingleTravelPx = 0f
+                            var maxTwoFingerTravelPx = 0f
+
+                            var prevSinglePos = firstDown.position
+                            var isDoubleTapDragging = recognizer.isDoubleTapDragStart(downTimeMs, lastPrimaryTapUpMs)
+                            if (isDoubleTapDragging) {
+                                gestureHint = "Dragging"
+                                onSendRemoteInputJson("""{"type":"cursor_drag","action":"start"}""")
+                            }
+
+                            var activeScroll = false
+                            var activePinch = false
+                            var prevTwoFingerCentroid: Offset? = null
+                            var prevPinchSpan = 0f
+
+                            var prevThreeFingerCentroid: Offset? = null
+                            var threeFingerTotalDx = 0f
+                            var threeFingerTotalDy = 0f
+                            var threeFingerTriggered = false
+
+                            var anyPressed = true
+                            while (anyPressed) {
+                                val event = awaitPointerEvent()
+                                event.changes.forEach { it.consume() }
+                                val pressed = event.changes.filter { it.pressed }
+                                if (pressed.isEmpty()) {
+                                    anyPressed = false
+                                    break
+                                }
+
+                                val nowMs = System.currentTimeMillis()
+                                val dtMs = (nowMs - lastEventTimeMs).coerceAtLeast(1L).toFloat()
+                                lastEventTimeMs = nowMs
+
+                                if (pressed.size > maxPointerCount) {
+                                    maxPointerCount = pressed.size
+                                }
+
+                                when {
+                                    pressed.size >= 3 -> {
+                                        if (isDoubleTapDragging) {
+                                            onSendRemoteInputJson("""{"type":"cursor_drag","action":"end"}""")
+                                            isDoubleTapDragging = false
+                                        }
+                                        val cx = pressed.take(3).map { it.position.x }.average().toFloat()
+                                        val cy = pressed.take(3).map { it.position.y }.average().toFloat()
+                                        val centroid = Offset(cx, cy)
+                                        val prev = prevThreeFingerCentroid
+                                        if (prev != null && !threeFingerTriggered) {
+                                            val dx = centroid.x - prev.x
+                                            val dy = centroid.y - prev.y
+                                            threeFingerTotalDx += dx
+                                            threeFingerTotalDy += dy
+                                            val absX = abs(threeFingerTotalDx)
+                                            val absY = abs(threeFingerTotalDy)
+                                            val dir = if (absY >= absX) {
+                                                when {
+                                                    threeFingerTotalDy < -TouchpadGestureRecognizer.THREE_FINGER_FLICK_THRESHOLD_PX -> "up"
+                                                    threeFingerTotalDy > TouchpadGestureRecognizer.THREE_FINGER_FLICK_THRESHOLD_PX -> "down"
+                                                    else -> null
+                                                }
+                                            } else {
+                                                when {
+                                                    threeFingerTotalDx < -TouchpadGestureRecognizer.THREE_FINGER_FLICK_THRESHOLD_PX -> "left"
+                                                    threeFingerTotalDx > TouchpadGestureRecognizer.THREE_FINGER_FLICK_THRESHOLD_PX -> "right"
+                                                    else -> null
+                                                }
+                                            }
+                                            if (dir != null) {
+                                                threeFingerTriggered = true
+                                                gestureHint = "3F ${dir.uppercase()}"
+                                                onSendRemoteInputJson("""{"type":"three_finger","direction":"$dir"}""")
+                                            }
+                                        }
+                                        prevThreeFingerCentroid = centroid
+                                    }
+
+                                    pressed.size == 2 -> {
+                                        if (isDoubleTapDragging) {
+                                            onSendRemoteInputJson("""{"type":"cursor_drag","action":"end"}""")
+                                            isDoubleTapDragging = false
+                                        }
+                                        val p0 = pressed[0].position
+                                        val p1 = pressed[1].position
+                                        val centroid = Offset((p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f)
+                                        val span = hypot((p0.x - p1.x).toDouble(), (p0.y - p1.y).toDouble()).toFloat()
+
+                                        val prevC = prevTwoFingerCentroid
+                                        if (prevC != null) {
+                                            val cdx = centroid.x - prevC.x
+                                            val cdy = centroid.y - prevC.y
+                                            maxTwoFingerTravelPx += hypot(cdx.toDouble(), cdy.toDouble()).toFloat()
+
+                                            val pinchAction = recognizer.classifyPinchZoom(prevPinchSpan, span)
+                                            if (pinchAction != null) {
+                                                if (!activePinch) {
+                                                    activePinch = true
+                                                    onSendRemoteInputJson("""{"type":"pinch","action":"start","scale":1.0}""")
+                                                }
+                                                gestureHint = "Pinch Zoom"
+                                                onSendRemoteInputJson("""{"type":"pinch","action":"move","scale":${pinchAction.scaleFactor}}""")
+                                                prevPinchSpan = span
+                                            } else if (!activePinch) {
+                                                val scrollAction = recognizer.classifyTwoFingerScroll(cdx, cdy)
+                                                if (scrollAction != null) {
+                                                    if (!activeScroll) {
+                                                        activeScroll = true
+                                                        onSendRemoteInputJson("""{"type":"trackpad_scroll","action":"start","dx":0,"dy":0}""")
+                                                    }
+                                                    gestureHint = "2F Scroll"
+                                                    onSendRemoteInputJson("""{"type":"trackpad_scroll","action":"move","dx":${scrollAction.dx},"dy":${scrollAction.dy}}""")
+                                                }
+                                            }
+                                        }
+                                        prevTwoFingerCentroid = centroid
+                                        if (prevPinchSpan <= 0f) prevPinchSpan = span
+                                    }
+
+                                    pressed.size == 1 && maxPointerCount == 1 -> {
+                                        val curPos = pressed[0].position
+                                        val rawDx = curPos.x - prevSinglePos.x
+                                        val rawDy = curPos.y - prevSinglePos.y
+                                        totalSingleTravelPx += hypot(rawDx.toDouble(), rawDy.toDouble()).toFloat()
+                                        prevSinglePos = curPos
+
+                                        val delta = recognizer.computeAcceleratedDelta(rawDx, rawDy, dtMs)
+                                        if (delta.x != 0f || delta.y != 0f) {
+                                            if (isDoubleTapDragging) {
+                                                gestureHint = "Dragging"
+                                                onSendRemoteInputJson("""{"type":"cursor_drag","action":"move","dx":${delta.x},"dy":${delta.y}}""")
+                                            } else {
+                                                gestureHint = "Cursor"
+                                                onSendRemoteInputJson("""{"type":"cursor_move","dx":${delta.x},"dy":${delta.y}}""")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            val upTimeMs = System.currentTimeMillis()
+                            val elapsedMs = (upTimeMs - downTimeMs).coerceAtLeast(1L)
+
+                            if (isDoubleTapDragging) {
+                                onSendRemoteInputJson("""{"type":"cursor_drag","action":"end"}""")
+                            }
+                            if (activePinch) {
+                                onSendRemoteInputJson("""{"type":"pinch","action":"end","scale":1.0}""")
+                            }
+                            if (activeScroll) {
+                                onSendRemoteInputJson("""{"type":"trackpad_scroll","action":"end","dx":0,"dy":0}""")
+                            }
+
+                            if (!activePinch && !activeScroll && !isDoubleTapDragging) {
+                                when {
+                                    maxPointerCount == 2 -> {
+                                        if (recognizer.classifyTwoFingerTap(elapsedMs, maxTwoFingerTravelPx) != null) {
+                                            onSendRemoteInputJson("""{"type":"cursor_click","button":"right"}""")
+                                        }
+                                    }
+                                    maxPointerCount == 1 -> {
+                                        when (recognizer.classifySingleFingerTap(elapsedMs, totalSingleTravelPx)) {
+                                            TouchpadAction.PrimaryClick -> {
+                                                lastPrimaryTapUpMs = upTimeMs
+                                                onSendRemoteInputJson("""{"type":"cursor_click","button":"left"}""")
+                                            }
+                                            TouchpadAction.LongPressClick -> {
+                                                onSendRemoteInputJson("""{"type":"cursor_click","button":"long"}""")
+                                            }
+                                            else -> Unit
+                                        }
+                                    }
+                                }
+                            }
+                            gestureHint = null
+                        }
+                    }
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = gestureHint ?: if (isDirectTouchMode) {
+                    "Direct Touch Stream (1:1)"
+                } else {
+                    "1F Cursor · 2F Scroll/Pinch · 3F Nav"
+                },
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        // Single-line horizontal navigation bar for global keys
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            val navActions = listOf(
+                Triple("Back", "back", rememberVectorPainter(Icons.AutoMirrored.Filled.ArrowBack)),
+                Triple("Home", "home", rememberVectorPainter(Icons.Default.Home)),
+                Triple("Recents", "recents", painterResource(R.drawable.ic_view_carousel)),
+                Triple("Alerts", "notifications", rememberVectorPainter(Icons.Default.Notifications))
+            )
+            navActions.forEach { (label, keyCmd, icon) ->
+                OutlinedButton(
+                    onClick = { onSendRemoteInputJson("""{"type":"key","key":"$keyCmd"}""") },
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.testTag("remote_key_$keyCmd")
+                ) {
+                    Icon(
+                        painter = icon,
+                        contentDescription = label,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Backwards-compatible alias delegating to [MultiTouchTrackpadSurface].
+ */
+@Composable
+fun ContinuousRemoteTouchPad(
+    engineMode: RemoteEngineMode,
+    onSendRemoteInputJson: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    MultiTouchTrackpadSurface(
+        engineMode = engineMode,
+        onSendRemoteInputJson = onSendRemoteInputJson,
+        modifier = modifier
+    )
+}

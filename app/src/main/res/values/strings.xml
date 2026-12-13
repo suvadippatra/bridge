@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Bridge</string>
+    <string name="accessibility_service_description">Monitors media transport controls and call UI triggers across devices for low-latency Bridge automation.</string>
+    <string name="service_notification_channel_name">Device Connection</string>
+    <string name="service_notification_channel_desc">Shows your active connection and sharing status.</string>
+    <string name="nav_connect">Devices</string>
+    <string name="nav_studio">Studio</string>
+    <string name="nav_comms">Phone</string>
+    <string name="nav_files">Files</string>
+    <string name="nav_settings">Settings</string>
+
+    <!-- Bridge Vocabulary: Core Status & Connection Labels (Apple-simple) -->
+    <string name="bridge_vocab_devices">Devices</string>
+    <string name="bridge_vocab_nearby_devices">Nearby Devices</string>
+    <string name="bridge_vocab_connected">Connected</string>
+    <string name="bridge_vocab_connecting">Connecting…</string>
+    <string name="bridge_vocab_reconnecting">Reconnecting…</string>
+    <string name="bridge_vocab_ready">Ready</string>
+    <string name="bridge_vocab_paused">Paused</string>
+    <string name="bridge_vocab_offline">Not Connected</string>
+
+    <!-- Casual Connection Monitor Labels -->
+    <string name="bridge_vocab_connection_wifi_strong">Wi-Fi · Strong</string>
+    <string name="bridge_vocab_connection_wifi_good">Wi-Fi · Good</string>
+    <string name="bridge_vocab_connection_bluetooth_eco">Bluetooth Eco</string>
+    <string name="bridge_vocab_connection_usb_cable">USB Cable</string>
+    <string name="bridge_vocab_connection_hotspot">Hotspot Bridge</string>
+    <string name="bridge_vocab_connection_direct">Direct Wi-Fi</string>
+    <string name="bridge_vocab_switch_banner_wifi_to_usb">USB cable detected — switch for faster transfers</string>
+    <string name="bridge_vocab_switch_banner_bt_to_wifi">Wi-Fi available — switch for smoother audio and files</string>
+    <string name="bridge_vocab_switch_banner_generic">A faster connection is ready</string>
+    <string name="bridge_vocab_switch_action">Switch</string>
+
+    <!-- Pro Connection Monitor Labels -->
+    <string name="bridge_vocab_pro_monitor_title">Link Telemetry</string>
+    <string name="bridge_vocab_pro_tx">TX</string>
+    <string name="bridge_vocab_pro_rx">RX</string>
+    <string name="bridge_vocab_pro_jitter">JITTER</string>
+    <string name="bridge_vocab_pro_drops">DROPS</string>
+    <string name="bridge_vocab_pro_escalation_log">Escalation Log</string>
+    <string name="bridge_vocab_pro_no_events">No recent transport switches</string>
+
+    <!-- Background Status Pill (Priority: ERROR > BANKING_PAUSE > CONNECTING_AUTO_HEAL > POCKET_MODE_ACTIVE) -->
+    <string name="bridge_status_error_title">Connection needs attention</string>
+    <string name="bridge_status_error_subtitle">Tap to check device link</string>
+    <string name="bridge_status_banking_pause_title">Paused for privacy</string>
+    <string name="bridge_status_banking_pause_subtitle">Banking or sensitive app is open</string>
+    <string name="bridge_status_auto_heal_title">Restoring connection…</string>
+    <string name="bridge_status_auto_heal_subtitle">Reconnecting automatically</string>
+    <string name="bridge_status_pocket_mode_title">Pocket Mode active</string>
+    <string name="bridge_status_pocket_mode_subtitle">Screen and transfers dimmed to save battery</string>
+
+    <!-- Link Load Badge -->
+    <string name="bridge_link_load_idle">IDLE</string>
+    <string name="bridge_link_load_light">LIGHT</string>
+    <string name="bridge_link_load_busy">BUSY</string>
+    <string name="bridge_link_load_saturated">MAX</string>
+
+    <!-- Smart Help Engine: Friction Hints -->
+    <string name="smart_help_hint_stalled_bt_title">Bluetooth transfer is slow</string>
+    <string name="smart_help_hint_stalled_bt_body">Large files move much faster over Wi-Fi or a USB cable.</string>
+    <string name="smart_help_hint_stalled_bt_action">Switch to Wi-Fi</string>
+    <string name="smart_help_hint_hotspot_wifi_pause_title">Wi-Fi paused for Hotspot</string>
+    <string name="smart_help_hint_hotspot_wifi_pause_body">Your phone shares one Wi-Fi radio, so normal Wi-Fi pauses while Hotspot Bridge is on.</string>
+    <string name="smart_help_hint_hotspot_wifi_pause_action">Got it</string>
+    <string name="smart_help_hint_missing_permission_title">A permission is needed</string>
+    <string name="smart_help_hint_missing_permission_body">Bridge needs %1$s to keep this feature working smoothly.</string>
+    <string name="smart_help_hint_missing_permission_action">Review Permissions</string>
+    <string name="smart_help_hint_unreachable_peer_title">Can\'t reach %1$s</string>
+    <string name="smart_help_hint_unreachable_peer_body">Make sure both devices are awake and nearby, or tap to reconnect.</string>
+    <string name="smart_help_hint_unreachable_peer_action">Reconnect</string>
+    <string name="smart_help_dismiss">Dismiss</string>
+    <string name="smart_help_find_feature_placeholder">Find a feature (e.g. speakers, USB, privacy)…</string>
+    <string name="smart_help_find_feature_empty">No matching features found. Try \"audio\", \"files\", or \"privacy\".</string>
+
+    <!-- Service & Transfer Notifications (Apple-simple) -->
+    <string name="notif_service_active_title">Bridge is ready</string>
+    <string name="notif_service_connected_body">Connected to %1$s via %2$s</string>
+    <string name="notif_service_searching_body">Looking for your saved devices nearby…</string>
+    <string name="notif_service_pocket_paused_body">Pocket Mode active · Saving battery</string>
+    <string name="notif_service_banking_paused_body">Sharing paused while a banking app is open</string>
+    <string name="notif_transfer_sending">Sending %1$s to %2$s</string>
+    <string name="notif_transfer_receiving">Receiving %1$s from %2$s</string>
+    <string name="notif_transfer_complete">Transfer complete</string>
+    <string name="notif_action_pause">Pause</string>
+    <string name="notif_action_resume">Resume</string>
+    <string name="notif_action_disconnect">Disconnect</string>
+</resources>

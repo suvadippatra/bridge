@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <exclude domain="sharedpref" path="bridge_mtls_trust_store.xml"/>
+    <exclude domain="sharedpref" path="bridge_mtls_trust_store_enc.xml"/>
+    <exclude domain="sharedpref" path="bridge_mtls_trust_store_enc_keyset.xml"/>
+    <exclude domain="sharedpref" path="omni_bridge_qr_session.xml"/>
+    <exclude domain="sharedpref" path="bridge_offline_mesh_prefs.xml"/>
+    <exclude domain="sharedpref" path="bridge_prefs.xml"/>
+</full-backup-content>

@@ -1,0 +1,73 @@
+# Gradle & Build Outputs
+.gradle/
+**/.gradle/
+.kotlin/
+**/.kotlin/
+build/
+**/build/
+captures/
+.externalNativeBuild/
+.cxx/
+.build-outputs/
+**/.build-outputs/
+
+# Compiled Packages, Bytecode & Archives
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+*.jar
+!gradle/wrapper/gradle-wrapper.jar
+*.zip
+*.tar.gz
+*.7z
+
+# IDE & Editor Files
+*.iml
+.idea/
+.vscode/
+.fleet/
+*.swp
+*.swo
+*~
+*.bak
+*.orig
+
+# OS Files
+.DS_Store
+Thumbs.db
+desktop.ini
+._*
+
+# Local Configuration, Secrets & Release Signing Files
+local.properties
+.env
+.env.*
+!.env.example
+ci-release.jks
+*.jks
+*.keystore
+*.pem
+*.p12
+*.pfx
+google-services.json
+
+# Logs, Profiling & Test/Lint Reports
+*.log
+hs_err_pid*
+replay_pid*
+*.hprof
+*.trace
+jacoco.exec
+*.ec
+coverage/
+lint-results*.xml
+lint-results*.html
+
+# Local Scratch & Analysis Files
+public/
+reference/
+planning.md
+implementation_plan.md
+*_analysis_report.md
