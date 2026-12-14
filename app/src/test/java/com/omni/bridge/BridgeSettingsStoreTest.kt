@@ -417,4 +417,54 @@ class BridgeSettingsStoreTest {
         val reloaded = BridgeSettingsStore(context)
         assertEquals(fullConfig, reloaded.notificationCustomizationConfig.value)
     }
+
+    @Test
+    fun `one-time legacy saved records wipe clears pre-existing Asus and realme entries once and preserves newly paired ones`() {
+        val prefs = context.getSharedPreferences(BridgeSettingsStore.PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit()
+            .putString(
+                "saved_peers_json",
+                """[{"deviceId":"node-asus","customName":"ASUS_X00RD","btMac":"BC:EE:7B:11:22:33","isDefault":true}]"""
+            )
+            .putString("default_peer_id", "node-asus")
+            .putString(
+                "saved_audio_accessories_json",
+                """[{"macAddress":"11:22:33:44:55:66","displayName":"realme Buds Wireless 5 ANC"}]"""
+            )
+            .putString("saved_headphone_mac", "11:22:33:44:55:66")
+            .remove(BridgeSettingsStore.KEY_SAVED_RECORDS_RESET_VERSION)
+            .commit()
+
+        // First initialization executes the one-time reset
+        val store = BridgeSettingsStore(context)
+        assertTrue(store.savedPeers.value.isEmpty())
+        assertNull(store.defaultPeerId.value)
+        assertTrue(store.savedAudioAccessories.value.isEmpty())
+        assertEquals("", store.savedHeadphoneMac.value)
+        assertEquals(
+            BridgeSettingsStore.CURRENT_SAVED_RECORDS_RESET_VERSION,
+            prefs.getInt(BridgeSettingsStore.KEY_SAVED_RECORDS_RESET_VERSION, 0)
+        )
+
+        // Newly paired peer & accessory remain persisted on subsequent launches
+        store.saveOrUpdatePeer(SavedPeerRecord(deviceId = "node-fresh", customName = "Fresh Pixel"))
+        store.saveAudioAccessory(
+            com.omni.bridge.audioaccessory.SavedAudioAccessory(
+                macAddress = "AA:BB:CC:DD:EE:11",
+                displayName = "Fresh Neckband"
+            )
+        )
+
+        val reloaded = BridgeSettingsStore(context)
+        assertEquals(1, reloaded.savedPeers.value.size)
+        assertEquals("node-fresh", reloaded.savedPeers.value.first().deviceId)
+        assertEquals(1, reloaded.savedAudioAccessories.value.size)
+
+        // Manual clear removes everything immediately
+        reloaded.clearAllSavedDevicesAndAccessories()
+        assertTrue(reloaded.savedPeers.value.isEmpty())
+        assertNull(reloaded.defaultPeerId.value)
+        assertTrue(reloaded.savedAudioAccessories.value.isEmpty())
+        assertEquals("", reloaded.savedHeadphoneMac.value)
+    }
 }

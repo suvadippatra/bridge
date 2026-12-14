@@ -52,7 +52,7 @@ enum class BtConnectionStatus {
 data class DiscoveredBtDevice(
     val name: String,
     val macAddress: String,
-    val rssi: Int = -65,
+    val rssi: Int = 0,
     val hasLiveRssi: Boolean = false,
     val deviceClass: BtDeviceClassIcon = BtDeviceClassIcon.PHONE,
     val connectionStatus: BtConnectionStatus = BtConnectionStatus.DISCONNECTED,
@@ -249,8 +249,8 @@ class BluetoothRfcommTransport(
                         ) {
                             upsertDiscoveredBtDevice(
                                 device = device,
-                                rssi = existing?.rssi ?: -65,
-                                hasLiveRssi = true,
+                                rssi = existing?.rssi ?: 0,
+                                hasLiveRssi = existing?.hasLiveRssi == true,
                                 isClassicDiscoveryHit = true,
                                 nameOverride = extraName
                             )
@@ -295,7 +295,7 @@ class BluetoothRfcommTransport(
                         val existing = discoveredMap[mac]
                         upsertDiscoveredBtDevice(
                             device = device,
-                            rssi = existing?.rssi ?: -65,
+                            rssi = existing?.rssi ?: 0,
                             hasLiveRssi = existing?.hasLiveRssi == true
                         )
                         if (bondState == BluetoothDevice.BOND_BONDED &&
@@ -331,7 +331,7 @@ class BluetoothRfcommTransport(
                         val existing = discoveredMap[device.address?.uppercase().orEmpty()]
                         upsertDiscoveredBtDevice(
                             device = device,
-                            rssi = existing?.rssi ?: -65,
+                            rssi = existing?.rssi ?: 0,
                             forceSupportsUuid = hasBridgeUuid,
                             hasLiveRssi = existing?.hasLiveRssi == true
                         )
@@ -1161,7 +1161,7 @@ class BluetoothRfcommTransport(
             val prev = discoveredMap[mac]
             upsertDiscoveredBtDevice(
                 device = remoteDevice,
-                rssi = prev?.rssi ?: -50,
+                rssi = prev?.rssi ?: 0,
                 hasLiveRssi = prev?.hasLiveRssi == true
             )
         }
@@ -1534,7 +1534,7 @@ class BluetoothRfcommTransport(
     internal fun upsertClassicInquiryHit(
         classicMac: String,
         deviceName: String,
-        rssi: Int = -60,
+        rssi: Int? = null,
         supportsUuid: Boolean = false,
         nowMs: Long = System.currentTimeMillis()
     ) {
@@ -1558,11 +1558,13 @@ class BluetoothRfcommTransport(
         if (matchingBleDuplicateEntry != null) {
             discoveredMap.remove(matchingBleDuplicateEntry.key)
         }
+        val effectiveRssi = rssi ?: mergedBase?.rssi ?: 0
+        val effectiveHasLiveRssi = (rssi != null) || (mergedBase?.hasLiveRssi == true)
         val updated = DiscoveredBtDevice(
             name = resolvedName.ifBlank { mergedBase?.name ?: "Bridge Device" },
             macAddress = mac,
-            rssi = rssi,
-            hasLiveRssi = true,
+            rssi = effectiveRssi,
+            hasLiveRssi = effectiveHasLiveRssi,
             deviceClass = mergedBase?.deviceClass ?: BtDeviceClassIcon.PHONE,
             connectionStatus = mergedBase?.connectionStatus ?: BtConnectionStatus.DISCONNECTED,
             isPaired = mergedBase?.isPaired == true,
@@ -1771,9 +1773,9 @@ class BluetoothRfcommTransport(
             } else if (hasMacConnected(mac)) {
                 upsertDiscoveredBtDevice(
                     device = device,
-                    rssi = -55,
+                    rssi = 0,
                     forceSupportsUuid = true,
-                    hasLiveRssi = true
+                    hasLiveRssi = false
                 )
             }
         }

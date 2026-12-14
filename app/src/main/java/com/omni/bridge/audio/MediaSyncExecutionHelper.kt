@@ -45,6 +45,9 @@ internal class MediaSyncExecutionHelper(
         } else {
             router.sendPacket(command)
         }
+        if (router.tempNearbyEngine.state.value.isBroadcasting) {
+            router.tempNearbyEngine.relayControlPacketToTempGuests(command)
+        }
     }
 
     fun scheduleLocalMediaSyncExecution(command: ControlPacket.MediaSyncCommand) {

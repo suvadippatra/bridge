@@ -1,13 +1,16 @@
 package com.omni.bridge
 
 import com.omni.bridge.audioaccessory.AdapterIds
+import com.omni.bridge.audioaccessory.AncMode
 import com.omni.bridge.audioaccessory.AudioAccessoryAdapterFactory
 import com.omni.bridge.audioaccessory.AudioAccessoryAdapterRegistry
 import com.omni.bridge.audioaccessory.AudioAccessoryBrand
 import com.omni.bridge.audioaccessory.AudioAccessoryLiveState
 import com.omni.bridge.audioaccessory.AudioAccessoryProtocolAdapter
+import com.omni.bridge.audioaccessory.AudioFormFactor
 import com.omni.bridge.audioaccessory.BatteryTelemetry
 import com.omni.bridge.audioaccessory.BluetoothAudioCandidate
+import com.omni.bridge.audioaccessory.BluetoothAudioDetector
 import com.omni.bridge.audioaccessory.MultipointHostStatus
 import com.omni.bridge.audioaccessory.VendorAncProtocolFraming
 import com.omni.bridge.audioaccessory.SavedAudioAccessory
@@ -850,6 +853,88 @@ class Plan11CoreEnginesUnitTest {
 
         assertNull(recognizer.classifyThreeFingerDrag(1.0f, 1.0f))
         assertEquals(TouchpadAction.ThreeFingerDrag(10f, -4f), recognizer.classifyThreeFingerDrag(10f, -4f))
+    }
+
+    @Test
+    fun realmeAncSetPayloadsResponseEvaluationAndReadbackParsingHandleOpov1AndVendorTl() {
+        val deepCandidates = VendorAncProtocolFraming.buildAncSetCandidatePayloads(AncMode.DEEP)
+        assertArrayEquals(byteArrayOf(0x01, 0x01, 0x08), deepCandidates[0])
+        assertArrayEquals(byteArrayOf(0x08, 0x03), deepCandidates[1])
+        assertArrayEquals(byteArrayOf(0x01, 0x08), deepCandidates[2])
+        assertArrayEquals(byteArrayOf(0x08), deepCandidates[3])
+
+        val offCandidates = VendorAncProtocolFraming.buildAncSetCandidatePayloads(AncMode.OFF)
+        assertArrayEquals(byteArrayOf(0x01, 0x01, 0x00), offCandidates.last())
+
+        assertEquals(
+            VendorAncProtocolFraming.AncSetResponseStatus.ACCEPTED,
+            VendorAncProtocolFraming.evaluateAncSetResponse(
+                VendorAncProtocolFraming.RealmeFrame(0x8404, 1, byteArrayOf(0x00))
+            )
+        )
+        assertEquals(
+            VendorAncProtocolFraming.AncSetResponseStatus.NOT_IN_EAR,
+            VendorAncProtocolFraming.evaluateAncSetResponse(
+                VendorAncProtocolFraming.RealmeFrame(0x8404, 2, byteArrayOf(0x0E))
+            )
+        )
+        assertEquals(
+            VendorAncProtocolFraming.AncSetResponseStatus.NO_RESPONSE,
+            VendorAncProtocolFraming.evaluateAncSetResponse(null)
+        )
+
+        // Readback formats: 2-byte, 3-byte [0x00, mode, sub], 3-byte OPOv1 [0x00, 0x01, mode], 4-byte TLV
+        assertEquals(AncMode.TRANSPARENCY, VendorAncProtocolFraming.parseAncModeResponse(byteArrayOf(0x00, 0x02)))
+        assertEquals(AncMode.DEEP, VendorAncProtocolFraming.parseAncModeResponse(byteArrayOf(0x00, 0x08, 0x03)))
+        assertEquals(AncMode.MODERATE, VendorAncProtocolFraming.parseAncModeResponse(byteArrayOf(0x00, 0x01, 0x10)))
+        assertEquals(AncMode.SMART, VendorAncProtocolFraming.parseAncModeResponse(byteArrayOf(0x00, 0x01, 0x01, 0x20)))
+        assertEquals(AncMode.OFF, VendorAncProtocolFraming.parseAncModeResponse(byteArrayOf(0x00, 0x01, 0x00)))
+        assertNull(VendorAncProtocolFraming.parseAncModeResponse(byteArrayOf(0x0E, 0x08)))
+
+        assertEquals(
+            AncMode.DEEP,
+            VendorAncProtocolFraming.parseAncModeResponse(
+                byteArrayOf(VendorAncProtocolFraming.PUSH_ANC, 0x08),
+                isPushEvent = true
+            )
+        )
+    }
+
+    @Test
+    fun bluetoothAudioDetectorFilterRetainsOnlyConnectedOrRecentlyScannedHeadsets() {
+        val now = 100_000L
+        val connected = BluetoothAudioCandidate(
+            macAddress = "AA:BB:CC:00:00:01",
+            name = "realme Buds Wireless 5 ANC",
+            formFactor = AudioFormFactor.NECKBAND,
+            brand = AudioAccessoryBrand.REALME,
+            matchedAdapterId = AdapterIds.REALME_RFCOMM,
+            adapterBadgeLabel = "realme",
+            isBonded = true,
+            isAudioConnected = true
+        )
+        val offlineDormant = connected.copy(
+            macAddress = "AA:BB:CC:00:00:02",
+            name = "Dormant Neckband",
+            isAudioConnected = false
+        )
+        val nearbyScanned = connected.copy(
+            macAddress = "AA:BB:CC:00:00:03",
+            name = "Nearby Buds",
+            isBonded = false,
+            isAudioConnected = false
+        )
+        val sightings = mapOf(
+            "AA:BB:CC:00:00:02" to (now - BluetoothAudioDetector.LIVE_SCAN_TTL_MS - 1_000L),
+            "AA:BB:CC:00:00:03" to (now - 5_000L)
+        )
+
+        val filtered = BluetoothAudioDetector.filterLiveAudioCandidates(
+            candidates = listOf(connected, offlineDormant, nearbyScanned),
+            liveSightingEpochMsByMac = sightings,
+            nowMs = now
+        )
+        assertEquals(listOf("AA:BB:CC:00:00:01", "AA:BB:CC:00:00:03"), filtered.map { it.macAddress })
     }
 
     private class StubFactory(

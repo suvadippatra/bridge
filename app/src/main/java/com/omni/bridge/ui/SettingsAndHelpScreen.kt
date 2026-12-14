@@ -139,11 +139,13 @@ fun SettingsAndHelpScreen(
     onHotspotBandChange: (HotspotBand) -> Unit = {},
     onToggleFtpServer: (() -> Unit)? = null,
     onConnectByIp: (String) -> Unit = {},
+    onClearSavedDevices: () -> Unit = {},
     onShutDownApp: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val settingsStore = remember(context) { BridgeSettingsStore(context.applicationContext) }
     val notifCustomConfig by settingsStore.notificationCustomizationConfig.collectAsState()
+    val savedAccessories by settingsStore.savedAudioAccessories.collectAsState()
     val isAutoBypassConnected by AutoBypassAccessibilityService.isConnected.collectAsState()
     var localHotspotBand by remember(uiState.selectedHotspotBand) {
         mutableStateOf(uiState.selectedHotspotBand)
@@ -443,6 +445,13 @@ fun SettingsAndHelpScreen(
                 }
 
                 item {
+                    ClearSavedDevicesRowCard(
+                        savedCount = uiState.savedPeers.size + savedAccessories.size,
+                        onClearSavedDevices = onClearSavedDevices
+                    )
+                }
+
+                item {
                     ShutDownAppRowCard(onShutDownApp = onShutDownApp)
                 }
 
@@ -592,12 +601,20 @@ fun SettingsAndHelpScreen(
                 )
             }
 
-            // 4. Shut Down App Row
+            // 4. Clear Saved Devices Row
+            item {
+                ClearSavedDevicesRowCard(
+                    savedCount = uiState.savedPeers.size + savedAccessories.size,
+                    onClearSavedDevices = onClearSavedDevices
+                )
+            }
+
+            // 5. Shut Down App Row
             item {
                 ShutDownAppRowCard(onShutDownApp = onShutDownApp)
             }
 
-            // 5. Version Badge Row
+            // 6. Version Badge Row
             item {
                 AboutVersionRowCard()
             }
@@ -715,6 +732,88 @@ private fun PixelCategoryListSection(
             selected = selectedSubPage == PixelSettingsSubPage.PRO_ADVANCED,
             onClick = { onSelectSubPage(PixelSettingsSubPage.PRO_ADVANCED) },
             rowTestTag = "pixel_row_pro_advanced"
+        )
+    }
+}
+
+@Composable
+private fun ClearSavedDevicesRowCard(
+    savedCount: Int,
+    onClearSavedDevices: () -> Unit
+) {
+    var showConfirm by rememberSaveable { mutableStateOf(false) }
+
+    Surface(
+        onClick = { showConfirm = true },
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("settings_clear_saved_devices_card")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 56.dp)
+                .padding(horizontal = 18.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_devices),
+                    contentDescription = "Clear Saved Devices",
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = "Clear Saved Devices",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+            Text(
+                text = if (savedCount > 0) "Reset ($savedCount)" else "Empty",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
+                color = if (savedCount > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+
+    if (showConfirm) {
+        AlertDialog(
+            onDismissRequest = { showConfirm = false },
+            icon = {
+                Icon(
+                    painter = painterResource(R.drawable.ic_devices),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            },
+            title = { Text("Clear Saved Devices?", fontWeight = FontWeight.Bold) },
+            text = {
+                Text("Removes all saved phones, tablets, and Bluetooth audio accessories until you pair anew.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showConfirm = false
+                        onClearSavedDevices()
+                    },
+                    modifier = Modifier.testTag("confirm_clear_saved_devices_button")
+                ) {
+                    Text("Clear All")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { showConfirm = false }) {
+                    Text("Cancel")
+                }
+            }
         )
     }
 }

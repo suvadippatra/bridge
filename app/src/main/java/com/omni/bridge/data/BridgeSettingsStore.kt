@@ -101,6 +101,10 @@ class BridgeSettingsStore(context: Context) {
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    init {
+        runLegacySavedRecordsResetIfNeeded()
+    }
+
     private val _deviceFormFactor = MutableStateFlow(
         detectFormFactor(context.resources.configuration.smallestScreenWidthDp)
     )
@@ -319,6 +323,18 @@ class BridgeSettingsStore(context: Context) {
                     _twoWayNotificationDismissSync.value = prefs.getBoolean(KEY_TWO_WAY_NOTIF_DISMISS_SYNC, true)
                 KEY_NOTIFICATION_CUSTOMIZATION_CONFIG ->
                     _notificationCustomizationConfig.value = readNotificationCustomizationConfig()
+                KEY_SAVED_PEERS ->
+                    _savedPeers.value = readSavedPeers()
+                KEY_DEFAULT_PEER_ID ->
+                    _defaultPeerId.value = if (_topologyMode.value == TopologyMode.SIMULTANEOUS) {
+                        null
+                    } else {
+                        prefs.getString(KEY_DEFAULT_PEER_ID, null)?.trim()?.ifEmpty { null }
+                    }
+                KEY_SAVED_AUDIO_ACCESSORIES ->
+                    _savedAudioAccessories.value = readSavedAudioAccessories()
+                KEY_SAVED_HEADPHONE_MAC ->
+                    _savedHeadphoneMac.value = prefs.getString(KEY_SAVED_HEADPHONE_MAC, "").orEmpty()
             }
         }
 
@@ -723,6 +739,32 @@ class BridgeSettingsStore(context: Context) {
         prefs.edit().putString(KEY_SAVED_AUDIO_ACCESSORIES, encoded).apply()
     }
 
+    fun clearAllSavedDevicesAndAccessories() {
+        _savedPeers.value = emptyList()
+        _defaultPeerId.value = null
+        _savedAudioAccessories.value = emptyList()
+        _savedHeadphoneMac.value = ""
+        prefs.edit()
+            .remove(KEY_SAVED_PEERS)
+            .remove(KEY_DEFAULT_PEER_ID)
+            .remove(KEY_SAVED_AUDIO_ACCESSORIES)
+            .remove(KEY_SAVED_HEADPHONE_MAC)
+            .commit()
+    }
+
+    private fun runLegacySavedRecordsResetIfNeeded() {
+        val resetVersion = prefs.getInt(KEY_SAVED_RECORDS_RESET_VERSION, 0)
+        if (resetVersion < CURRENT_SAVED_RECORDS_RESET_VERSION) {
+            prefs.edit()
+                .remove(KEY_SAVED_PEERS)
+                .remove(KEY_DEFAULT_PEER_ID)
+                .remove(KEY_SAVED_AUDIO_ACCESSORIES)
+                .remove(KEY_SAVED_HEADPHONE_MAC)
+                .putInt(KEY_SAVED_RECORDS_RESET_VERSION, CURRENT_SAVED_RECORDS_RESET_VERSION)
+                .commit()
+        }
+    }
+
     private fun readSavedAudioAccessories(): List<SavedAudioAccessory> {
         val raw = prefs.getString(KEY_SAVED_AUDIO_ACCESSORIES, "[]").orEmpty()
         return runCatching {
@@ -951,6 +993,8 @@ class BridgeSettingsStore(context: Context) {
         private const val KEY_AUTO_READ_INCOMING_SMS_ALOUD = "auto_read_incoming_sms_aloud"
         private const val KEY_NOTIFICATION_CUSTOMIZATION_CONFIG = "notification_customization_config_json"
         private const val KEY_LAN_HTTP_PORTAL_ENABLED = "lan_http_portal_enabled"
+        const val KEY_SAVED_RECORDS_RESET_VERSION = "saved_records_reset_version"
+        const val CURRENT_SAVED_RECORDS_RESET_VERSION = 1
 
         fun detectFormFactor(smallestScreenWidthDp: Int): DeviceFormFactor =
             if (smallestScreenWidthDp >= 600) DeviceFormFactor.TABLET else DeviceFormFactor.PHONE

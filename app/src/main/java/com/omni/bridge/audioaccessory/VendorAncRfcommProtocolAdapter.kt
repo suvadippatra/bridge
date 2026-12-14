@@ -56,6 +56,8 @@ class VendorAncRfcommProtocolAdapter(
     private var heartbeatJob: Job? = null
     @Volatile
     private var isVendorRfcommVerified: Boolean = false
+    @Volatile
+    private var probeFrameSeen: Boolean = false
     private var hardwareModel: VendorAncProtocolFraming.RealmeHardwareModel =
         VendorAncProtocolFraming.RealmeHardwareModel.OTHER
     private var systemEqualizer: android.media.audiofx.Equalizer? = null
@@ -116,94 +118,71 @@ class VendorAncRfcommProtocolAdapter(
             // Always initialize system audio DSP effects (Equalizer, BassBoost, LoudnessEnhancer, Virtualizer)
             initSystemAudioEffectsOnce()
 
-            val opened = openRfcommSocket(device, isLiveAudioConnected = isLiveAudioConnected)
-            if (opened != null) {
-                socket = opened
-                inputStream = opened.inputStream
-                outputStream = opened.outputStream
-                startReaderLoop()
+            val probe = openAndVerifyRfcommSession(device, isLiveAudioConnected = isLiveAudioConnected)
+            if (probe != null) {
+                isVendorRfcommVerified = true
+                val productFrame = probe.productFrame
+                val batteryFrame = probe.batteryFrame
+                val initialAncMode = probe.ancFrame?.let {
+                    VendorAncProtocolFraming.parseAncModeResponse(it.payload)
+                }
+
+                val detectedModelId = productFrame?.let {
+                    VendorAncProtocolFraming.parseProductModelId(it.payload)
+                } ?: saved.modelCode.ifBlank { inferModelIdFromName(saved.effectiveName) }
+                hardwareModel = VendorAncProtocolFraming.RealmeHardwareModel.fromModelId(detectedModelId)
+                val resolvedFormFactor = when {
+                    hardwareModel != VendorAncProtocolFraming.RealmeHardwareModel.OTHER -> hardwareModel.formFactor
+                    saved.formFactor != AudioFormFactor.UNKNOWN_AUDIO -> saved.formFactor
+                    else -> BluetoothAudioDetector.inferFormFactor(null, saved.effectiveName)
+                }
+                val resolvedCaps = if (hardwareModel != VendorAncProtocolFraming.RealmeHardwareModel.OTHER) {
+                    hardwareModel.capabilities
+                } else {
+                    inferInitialCapabilities(saved.effectiveName)
+                }
+
+                val batteryFromFrame = batteryFrame?.let {
+                    VendorAncProtocolFraming.parseBatteryPayload(
+                        payload = it.payload,
+                        isTws = resolvedCaps.isTriUnitBattery || resolvedFormFactor == AudioFormFactor.TWS_EARBUDS
+                    )
+                } ?: BatteryTelemetry.Unknown
+                val fallbackBattery = if (batteryFromFrame == BatteryTelemetry.Unknown) {
+                    val pct = readHiddenBatteryLevel(device)
+                    if (pct in 0..100) {
+                        if (resolvedFormFactor == AudioFormFactor.TWS_EARBUDS) {
+                            BatteryTelemetry.TriUnit(leftPercent = pct, rightPercent = pct, casePercent = null)
+                        } else {
+                            BatteryTelemetry.SingleUnit(levelPercent = pct)
+                        }
+                    } else BatteryTelemetry.Unknown
+                } else batteryFromFrame
+
                 _state.update {
                     it.copy(
-                        connectionState = AudioAccessoryConnectionState.HANDSHAKING,
-                        statusNotice = "Handshaking..."
+                        modelCode = hardwareModel.modelId,
+                        modelDisplayName = hardwareModel.displayName,
+                        formFactor = resolvedFormFactor,
+                        battery = if (fallbackBattery != BatteryTelemetry.Unknown) fallbackBattery else it.battery,
+                        ancMode = initialAncMode ?: it.ancMode,
+                        isAncSwitchPending = false,
+                        capabilities = resolvedCaps,
+                        isVendorControlSupported = true,
+                        vendorUnsupportedNotice = null,
+                        lastError = null,
+                        connectionState = AudioAccessoryConnectionState.CONNECTED,
+                        statusNotice = "Connected (${hardwareModel.displayName})"
                     )
                 }
 
-                // 1. Handshake & Model Probe
-                val handshakeFrame = sendCommand(VendorAncProtocolFraming.CMD_HANDSHAKE, byteArrayOf(0x01), timeoutMs = 1_200L)
-                val productFrame = sendCommand(VendorAncProtocolFraming.CMD_PRODUCT_ID, byteArrayOf(0x01), timeoutMs = 1_200L)
-                val batteryFrame = if (handshakeFrame == null && productFrame == null) {
-                    sendCommand(VendorAncProtocolFraming.CMD_BATTERY, byteArrayOf(0x01), timeoutMs = 1_200L)
-                } else {
-                    null
-                }
-                // Keep the RFCOMM socket open as long as the BluetoothSocket is connected so ANC/EQ commands
-                // always transmit over the hardware RFCOMM channel even if initial query frames time out.
-                isVendorRfcommVerified = opened.isConnected || handshakeFrame != null || productFrame != null || batteryFrame != null
-                if (isVendorRfcommVerified) {
-                    val detectedModelId = productFrame?.let {
-                        VendorAncProtocolFraming.parseProductModelId(it.payload)
-                    } ?: saved.modelCode.ifBlank { inferModelIdFromName(saved.effectiveName) }
-                    hardwareModel = VendorAncProtocolFraming.RealmeHardwareModel.fromModelId(detectedModelId)
-                    val resolvedFormFactor = when {
-                        hardwareModel != VendorAncProtocolFraming.RealmeHardwareModel.OTHER -> hardwareModel.formFactor
-                        saved.formFactor != AudioFormFactor.UNKNOWN_AUDIO -> saved.formFactor
-                        else -> BluetoothAudioDetector.inferFormFactor(null, saved.effectiveName)
-                    }
-                    val resolvedCaps = if (hardwareModel != VendorAncProtocolFraming.RealmeHardwareModel.OTHER) {
-                        hardwareModel.capabilities
-                    } else {
-                        inferInitialCapabilities(saved.effectiveName)
-                    }
-
-                    val batteryFromFrame = batteryFrame?.let {
-                        VendorAncProtocolFraming.parseBatteryPayload(
-                            payload = it.payload,
-                            isTws = resolvedCaps.isTriUnitBattery || resolvedFormFactor == AudioFormFactor.TWS_EARBUDS
-                        )
-                    } ?: BatteryTelemetry.Unknown
-                    val fallbackBattery = if (batteryFromFrame == BatteryTelemetry.Unknown) {
-                        val pct = readHiddenBatteryLevel(device)
-                        if (pct in 0..100) {
-                            if (resolvedFormFactor == AudioFormFactor.TWS_EARBUDS) {
-                                BatteryTelemetry.TriUnit(leftPercent = pct, rightPercent = pct, casePercent = null)
-                            } else {
-                                BatteryTelemetry.SingleUnit(levelPercent = pct)
-                            }
-                        } else BatteryTelemetry.Unknown
-                    } else batteryFromFrame
-
-                    _state.update {
-                        it.copy(
-                            modelCode = hardwareModel.modelId,
-                            modelDisplayName = hardwareModel.displayName,
-                            formFactor = resolvedFormFactor,
-                            battery = if (fallbackBattery != BatteryTelemetry.Unknown) fallbackBattery else it.battery,
-                            capabilities = resolvedCaps,
-                            isVendorControlSupported = true,
-                            vendorUnsupportedNotice = null,
-                            connectionState = AudioAccessoryConnectionState.CONNECTED,
-                            statusNotice = "Connected (${hardwareModel.displayName})"
-                        )
-                    }
-
-                    subscribePushEvents()
-                    refreshAll()
-                    startHeartbeatLoop()
-                    return@withContext Result.success(Unit)
-                } else {
-                    readerJob?.cancel()
-                    readerJob = null
-                    runCatching { inputStream?.close() }
-                    runCatching { outputStream?.close() }
-                    runCatching { opened.close() }
-                    inputStream = null
-                    outputStream = null
-                    socket = null
-                }
+                subscribePushEvents()
+                refreshAll()
+                startHeartbeatLoop()
+                return@withContext Result.success(Unit)
             }
 
-            // Live A2DP/HFP connected fallback: preserve full inferred model capabilities (ANC, Spatial Audio, Game Mode, Dual-Device, 10-Band EQ)
+            // Live A2DP/HFP connected fallback: audio works, but vendor RFCOMM control channel did not respond
             if (isLiveAudioConnected) {
                 isVendorRfcommVerified = false
                 val inferredModelId = saved.modelCode.ifBlank { inferModelIdFromName(saved.effectiveName) }
@@ -232,9 +211,10 @@ class VendorAncRfcommProtocolAdapter(
                         formFactor = resolvedFormFactor,
                         connectionState = AudioAccessoryConnectionState.CONNECTED,
                         battery = battery,
+                        isAncSwitchPending = false,
                         capabilities = resolvedCaps,
                         isVendorControlSupported = false,
-                        vendorUnsupportedNotice = "Vendor RFCOMM control unavailable; standard Bluetooth audio active",
+                        vendorUnsupportedNotice = "Neckband RFCOMM channel unavailable",
                         pairedHostDevices = emptyList(),
                         lastError = null,
                         statusNotice = "Connected (${hardwareModel.displayName})"
@@ -247,6 +227,7 @@ class VendorAncRfcommProtocolAdapter(
                 it.copy(
                     connectionState = AudioAccessoryConnectionState.DISCONNECTED,
                     battery = BatteryTelemetry.Unknown,
+                    isAncSwitchPending = false,
                     capabilities = AudioAccessoryCapabilities.GENERIC_BLUETOOTH,
                     isVendorControlSupported = false,
                     vendorUnsupportedNotice = null,
@@ -279,6 +260,7 @@ class VendorAncRfcommProtocolAdapter(
             it.copy(
                 connectionState = AudioAccessoryConnectionState.DISCONNECTED,
                 battery = BatteryTelemetry.Unknown,
+                isAncSwitchPending = false,
                 capabilities = AudioAccessoryCapabilities.GENERIC_BLUETOOTH,
                 isVendorControlSupported = false,
                 vendorUnsupportedNotice = null,
@@ -291,7 +273,13 @@ class VendorAncRfcommProtocolAdapter(
     }
 
     override suspend fun refreshAll(): Result<Unit> = withContext(Dispatchers.IO) {
-        if (socket?.isConnected != true) {
+        if (!ensureRfcommConnected()) {
+            _state.update {
+                it.copy(
+                    isVendorControlSupported = false,
+                    vendorUnsupportedNotice = "Neckband RFCOMM channel unavailable"
+                )
+            }
             return@withContext Result.failure(IllegalStateException("Not connected"))
         }
         val caps = _state.value.capabilities
@@ -307,9 +295,8 @@ class VendorAncRfcommProtocolAdapter(
         }
 
         if (caps.supportsAnc) {
-            sendCommand(VendorAncProtocolFraming.CMD_ANC_STATE, byteArrayOf(0x01))?.let { frame ->
-                if (frame.payload.size >= 2 && frame.payload[0] == VendorAncProtocolFraming.ERR_OK) {
-                    val mode = AncMode.fromWireCode(frame.payload[1].toInt() and 0xFF)
+            queryAncStateFrame()?.let { frame ->
+                VendorAncProtocolFraming.parseAncModeResponse(frame.payload)?.let { mode ->
                     _state.update { it.copy(ancMode = mode) }
                 }
             }
@@ -348,41 +335,96 @@ class VendorAncRfcommProtocolAdapter(
 
     override suspend fun setAncMode(mode: AncMode): Result<Unit> = withContext(Dispatchers.IO) {
         initSystemAudioEffectsOnce()
+        _state.update { it.copy(isAncSwitchPending = true, lastError = null) }
+
         val rfcommReady = ensureRfcommConnected()
-        if (rfcommReady) {
-            val resp = sendCommand(VendorAncProtocolFraming.CMD_ANC_SET, byteArrayOf(mode.wireCode.toByte()), timeoutMs = 1_200L)
-            if (resp != null && resp.payload.isNotEmpty() && resp.payload[0] == VendorAncProtocolFraming.ERR_NOT_IN_EAR) {
-                _state.update { it.copy(lastError = "Wear both earbuds to switch ANC", isWornInEar = false) }
-                return@withContext Result.failure(IllegalStateException("Earbuds not in ear"))
+        if (!rfcommReady) {
+            _state.update {
+                it.copy(
+                    isAncSwitchPending = false,
+                    isVendorControlSupported = false,
+                    vendorUnsupportedNotice = "Neckband RFCOMM channel unavailable",
+                    lastError = "Neckband control channel unavailable — reconnect Bluetooth audio to switch ANC"
+                )
             }
-            val subLevel: Byte = when (mode) {
-                AncMode.DEEP -> 0x03
-                AncMode.MODERATE -> 0x02
-                AncMode.LIGHT -> 0x01
-                AncMode.SMART -> 0x04
-                else -> 0x02
-            }
-            if (resp == null || (resp.payload.isNotEmpty() && resp.payload[0] != VendorAncProtocolFraming.ERR_OK)) {
-                sendCommand(VendorAncProtocolFraming.CMD_ANC_SET, byteArrayOf(mode.wireCode.toByte(), subLevel), timeoutMs = 1_000L)
-            }
-            // Query back actual ANC state after brief settle if supported
-            delay(150L)
-            sendCommand(VendorAncProtocolFraming.CMD_ANC_STATE, byteArrayOf(0x01), timeoutMs = 800L)?.let { query ->
-                if (query.payload.size >= 2 && query.payload[0] == VendorAncProtocolFraming.ERR_OK) {
-                    val confirmed = AncMode.fromWireCode(query.payload[1].toInt() and 0xFF)
-                    _state.update { it.copy(ancMode = confirmed) }
+            return@withContext Result.failure(IllegalStateException("RFCOMM control channel unavailable"))
+        }
+
+        var acceptedAck = false
+        for (payload in VendorAncProtocolFraming.buildAncSetCandidatePayloads(mode)) {
+            val resp = sendCommand(VendorAncProtocolFraming.CMD_ANC_SET, payload, timeoutMs = 1_000L)
+            when (VendorAncProtocolFraming.evaluateAncSetResponse(resp)) {
+                VendorAncProtocolFraming.AncSetResponseStatus.NOT_IN_EAR -> {
+                    _state.update {
+                        it.copy(
+                            isAncSwitchPending = false,
+                            isWornInEar = false,
+                            lastError = "Wear neckband/earbuds to switch ANC"
+                        )
+                    }
+                    return@withContext Result.failure(IllegalStateException("Earbuds not in ear"))
                 }
+                VendorAncProtocolFraming.AncSetResponseStatus.ACCEPTED -> {
+                    acceptedAck = true
+                    break
+                }
+                VendorAncProtocolFraming.AncSetResponseStatus.REJECTED,
+                VendorAncProtocolFraming.AncSetResponseStatus.NO_RESPONSE -> Unit
             }
         }
-        applySystemAncShaping(mode, _state.value.windNoiseReduction, _state.value.vocalBoost)
-        _state.update {
-            it.copy(
-                ancMode = mode,
-                lastError = if (!rfcommReady) "Control channel unavailable — applied audio profile only" else null,
-                statusNotice = "Noise Control: ${mode.label}"
-            )
+
+        delay(150L)
+        val confirmedByReadback = queryAncStateFrame(timeoutMs = 800L)?.let { query ->
+            VendorAncProtocolFraming.parseAncModeResponse(query.payload)
         }
-        Result.success(Unit)
+
+        if (confirmedByReadback != null && (acceptedAck || confirmedByReadback == mode)) {
+            applySystemAncShaping(confirmedByReadback, _state.value.windNoiseReduction, _state.value.vocalBoost)
+            _state.update {
+                it.copy(
+                    ancMode = confirmedByReadback,
+                    isAncSwitchPending = false,
+                    isVendorControlSupported = true,
+                    vendorUnsupportedNotice = null,
+                    lastError = null,
+                    statusNotice = "Noise Control: ${confirmedByReadback.label}"
+                )
+            }
+            return@withContext Result.success(Unit)
+        }
+
+        if (acceptedAck) {
+            applySystemAncShaping(mode, _state.value.windNoiseReduction, _state.value.vocalBoost)
+            _state.update {
+                it.copy(
+                    ancMode = mode,
+                    isAncSwitchPending = false,
+                    isVendorControlSupported = true,
+                    vendorUnsupportedNotice = null,
+                    lastError = null,
+                    statusNotice = "Noise Control: ${mode.label}"
+                )
+            }
+            return@withContext Result.success(Unit)
+        }
+
+        if (confirmedByReadback != null) {
+            _state.update {
+                it.copy(
+                    ancMode = confirmedByReadback,
+                    isAncSwitchPending = false,
+                    lastError = "Headset did not switch to ${mode.label}"
+                )
+            }
+        } else {
+            _state.update {
+                it.copy(
+                    isAncSwitchPending = false,
+                    lastError = "No ANC confirmation from headset"
+                )
+            }
+        }
+        Result.failure(IllegalStateException("Headset did not confirm ANC change to ${mode.label}"))
     }
 
     override suspend fun setWindNoiseReduction(enabled: Boolean): Result<Unit> =
@@ -739,21 +781,23 @@ class VendorAncRfcommProtocolAdapter(
 
     private suspend fun ensureRfcommConnected(): Boolean {
         val currentSock = socket
-        if (currentSock != null && currentSock.isConnected && outputStream != null) {
-            isVendorRfcommVerified = true
+        if (currentSock != null && currentSock.isConnected && outputStream != null && isVendorRfcommVerified) {
             return true
         }
         val dev = activeDevice ?: return false
-        val opened = openRfcommSocket(dev, isLiveAudioConnected = true) ?: return false
-        socket = opened
-        inputStream = opened.inputStream
-        outputStream = opened.outputStream
+        val isLiveAudio = isAudioConnectedProvider(macAddress)
+        val probe = openAndVerifyRfcommSession(dev, isLiveAudioConnected = isLiveAudio) ?: return false
         isVendorRfcommVerified = true
-        startReaderLoop()
-        runCatching {
-            sendCommand(VendorAncProtocolFraming.CMD_HANDSHAKE, byteArrayOf(0x01), timeoutMs = 800L)
-            subscribePushEvents()
+        val initialAnc = probe.ancFrame?.let { VendorAncProtocolFraming.parseAncModeResponse(it.payload) }
+        _state.update {
+            it.copy(
+                ancMode = initialAnc ?: it.ancMode,
+                isVendorControlSupported = true,
+                vendorUnsupportedNotice = null,
+                lastError = null
+            )
         }
+        runCatching { subscribePushEvents() }
         startHeartbeatLoop()
         return true
     }
@@ -778,7 +822,7 @@ class VendorAncRfcommProtocolAdapter(
     private fun startHeartbeatLoop() {
         heartbeatJob?.cancel()
         heartbeatJob = scope.launch {
-            while (isActive && socket?.isConnected == true) {
+            while (isActive && socket?.isConnected == true && isVendorRfcommVerified) {
                 delay(20_000L)
                 if (socket?.isConnected != true) break
                 val frame = sendCommand(VendorAncProtocolFraming.CMD_WEARING_STATUS_QUERY, byteArrayOf(0x01))
@@ -789,10 +833,14 @@ class VendorAncRfcommProtocolAdapter(
         }
     }
 
-    private fun startReaderLoop() {
+    private fun startReaderLoop(
+        boundSocket: BluetoothSocket? = socket,
+        boundIn: InputStream? = inputStream,
+        boundOut: OutputStream? = outputStream
+    ) {
         readerJob?.cancel()
         readerJob = scope.launch {
-            val stream = inputStream ?: return@launch
+            val stream = boundIn ?: return@launch
             val accumulator = ByteArrayOutputStream(512)
             val temp = ByteArray(1024)
             try {
@@ -805,25 +853,26 @@ class VendorAncRfcommProtocolAdapter(
             } catch (_: Exception) {
                 // Socket closed or dropped
             } finally {
-                isVendorRfcommVerified = false
-                runCatching { inputStream?.close() }
-                runCatching { outputStream?.close() }
-                runCatching { socket?.close() }
-                inputStream = null
-                outputStream = null
-                socket = null
-                // Keep CONNECTED state if Bluetooth A2DP/HFP audio is still active so controls
-                // transparently re-open RFCOMM via ensureRfcommConnected() on the next tap.
-                if (!isAudioConnectedProvider(macAddress)) {
-                    _state.update {
-                        if (it.connectionState != AudioAccessoryConnectionState.DISCONNECTED) {
-                            it.copy(
-                                connectionState = AudioAccessoryConnectionState.DISCONNECTED,
-                                battery = BatteryTelemetry.Unknown,
-                                statusNotice = "Disconnected"
-                            )
-                        } else {
-                            it.copy(battery = BatteryTelemetry.Unknown)
+                if (socket === boundSocket) {
+                    isVendorRfcommVerified = false
+                    runCatching { boundIn.close() }
+                    runCatching { boundOut?.close() }
+                    runCatching { boundSocket?.close() }
+                    inputStream = null
+                    outputStream = null
+                    socket = null
+                    if (!isAudioConnectedProvider(macAddress)) {
+                        _state.update {
+                            if (it.connectionState != AudioAccessoryConnectionState.DISCONNECTED) {
+                                it.copy(
+                                    connectionState = AudioAccessoryConnectionState.DISCONNECTED,
+                                    battery = BatteryTelemetry.Unknown,
+                                    isAncSwitchPending = false,
+                                    statusNotice = "Disconnected"
+                                )
+                            } else {
+                                it.copy(battery = BatteryTelemetry.Unknown, isAncSwitchPending = false)
+                            }
                         }
                     }
                 }
@@ -853,6 +902,7 @@ class VendorAncRfcommProtocolAdapter(
     }
 
     private suspend fun handleIncomingFrame(frame: VendorAncProtocolFraming.RealmeFrame) {
+        probeFrameSeen = true
         val cmd = frame.cmd
         // 1. Autonomous <1ms Watchdog Replies (0x05xx) so firmware never disconnects RFCOMM
         when (cmd) {
@@ -909,9 +959,8 @@ class VendorAncRfcommProtocolAdapter(
                 }
             }
             VendorAncProtocolFraming.PUSH_ANC -> {
-                if (payload.size >= 2) {
-                    val mode = AncMode.fromWireCode(payload[1].toInt() and 0xFF)
-                    _state.update { it.copy(ancMode = mode) }
+                VendorAncProtocolFraming.parseAncModeResponse(payload, isPushEvent = true)?.let { mode ->
+                    _state.update { it.copy(ancMode = mode, isAncSwitchPending = false) }
                 }
             }
             VendorAncProtocolFraming.PUSH_FIT_TEST_RESULT -> {
@@ -993,7 +1042,102 @@ class VendorAncRfcommProtocolAdapter(
         }
     }
 
-    private fun openRfcommSocket(device: BluetoothDevice, isLiveAudioConnected: Boolean): BluetoothSocket? {
+    private data class VerifiedRfcommProbe(
+        val socket: BluetoothSocket,
+        val productFrame: VendorAncProtocolFraming.RealmeFrame?,
+        val batteryFrame: VendorAncProtocolFraming.RealmeFrame?,
+        val ancFrame: VendorAncProtocolFraming.RealmeFrame?
+    )
+
+    private suspend fun queryAncStateFrame(timeoutMs: Long = 800L): VendorAncProtocolFraming.RealmeFrame? {
+        val primary = sendCommand(VendorAncProtocolFraming.CMD_ANC_STATE, byteArrayOf(0x01), timeoutMs = timeoutMs)
+        if (primary != null && VendorAncProtocolFraming.parseAncModeResponse(primary.payload) != null) {
+            return primary
+        }
+        val tlvQuery = sendCommand(
+            VendorAncProtocolFraming.CMD_ANC_STATE,
+            byteArrayOf(0x01, 0x01),
+            timeoutMs = timeoutMs
+        )
+        return if (tlvQuery != null && VendorAncProtocolFraming.parseAncModeResponse(tlvQuery.payload) != null) {
+            tlvQuery
+        } else {
+            primary ?: tlvQuery
+        }
+    }
+
+    private suspend fun probeCandidateSocket(
+        candidate: BluetoothSocket,
+        allowExtendedProbe: Boolean = true
+    ): VerifiedRfcommProbe? {
+        readerJob?.cancel()
+        pendingResponses.values.forEach { it.cancel() }
+        pendingResponses.clear()
+
+        val inStream = runCatching { candidate.inputStream }.getOrNull()
+        val outStream = runCatching { candidate.outputStream }.getOrNull()
+        if (inStream == null || outStream == null) {
+            runCatching { candidate.close() }
+            return null
+        }
+
+        probeFrameSeen = false
+        socket = candidate
+        inputStream = inStream
+        outputStream = outStream
+        startReaderLoop(boundSocket = candidate, boundIn = inStream, boundOut = outStream)
+        _state.update {
+            it.copy(
+                connectionState = AudioAccessoryConnectionState.HANDSHAKING,
+                statusNotice = "Handshaking..."
+            )
+        }
+
+        val handshakeFrame = sendCommand(VendorAncProtocolFraming.CMD_HANDSHAKE, byteArrayOf(0x01), timeoutMs = 550L)
+        val productFrame = if (handshakeFrame != null || probeFrameSeen || allowExtendedProbe) {
+            sendCommand(VendorAncProtocolFraming.CMD_PRODUCT_ID, byteArrayOf(0x01), timeoutMs = 550L)
+        } else {
+            null
+        }
+        val ancFrame = if (handshakeFrame == null && productFrame == null && (probeFrameSeen || allowExtendedProbe)) {
+            queryAncStateFrame(timeoutMs = 550L)
+        } else {
+            null
+        }
+        val batteryFrame = if (handshakeFrame == null && productFrame == null && ancFrame == null && probeFrameSeen) {
+            sendCommand(VendorAncProtocolFraming.CMD_BATTERY, byteArrayOf(0x01), timeoutMs = 550L)
+        } else {
+            null
+        }
+
+        val verified = probeFrameSeen || handshakeFrame != null || productFrame != null || ancFrame != null || batteryFrame != null
+        if (verified) {
+            return VerifiedRfcommProbe(
+                socket = candidate,
+                productFrame = productFrame,
+                batteryFrame = batteryFrame,
+                ancFrame = ancFrame
+            )
+        }
+
+        // Not a realme 0xAA control channel (e.g. HFP/AVRCP RFCOMM slot) — tear down cleanly & keep searching
+        readerJob?.cancel()
+        readerJob = null
+        pendingResponses.values.forEach { it.cancel() }
+        pendingResponses.clear()
+        socket = null
+        inputStream = null
+        outputStream = null
+        runCatching { inStream.close() }
+        runCatching { outStream.close() }
+        runCatching { candidate.close() }
+        return null
+    }
+
+    private suspend fun openAndVerifyRfcommSession(
+        device: BluetoothDevice,
+        isLiveAudioConnected: Boolean
+    ): VerifiedRfcommProbe? {
         if (!isLiveAudioConnected) {
             return null
         }
@@ -1004,9 +1148,19 @@ class VendorAncRfcommProtocolAdapter(
                 adapter.cancelDiscovery()
             }
         }
-        val probeTimeoutMs = 2_500L
 
-        // Collect realme VENDOR_TL UUID plus any custom vendor UUID advertised in device.uuids
+        val cachedUuids = runCatching { device.uuids?.mapNotNull { it.uuid }.orEmpty() }.getOrDefault(emptyList())
+        if (VendorAncProtocolFraming.RFCOMM_UUID !in cachedUuids) {
+            runCatching {
+                if (device.fetchUuidsWithSdp()) {
+                    delay(550L)
+                }
+            }
+        }
+
+        val uuidTimeoutMs = 2_200L
+        val channelTimeoutMs = 1_100L
+
         val advertisedVendorUuids = runCatching {
             device.uuids?.mapNotNull { it.uuid }?.filter { uuid ->
                 val str = uuid.toString().lowercase()
@@ -1014,35 +1168,49 @@ class VendorAncRfcommProtocolAdapter(
                     uuid != VendorAncProtocolFraming.RFCOMM_UUID
             }.orEmpty()
         }.getOrDefault(emptyList())
-        val candidateUuids = listOf(VendorAncProtocolFraming.RFCOMM_UUID) + advertisedVendorUuids
 
-        // 1. Try insecure and secure RFCOMM SDP lookup across candidate vendor UUIDs
+        val candidateUuids = (listOf(VendorAncProtocolFraming.RFCOMM_UUID) +
+            advertisedVendorUuids +
+            listOf(VendorAncProtocolFraming.SPP_UUID)).distinct()
+
+        // 1. Try insecure and secure SDP UUID lookups; accept only if socket answers 0xAA handshake/query
         for (uuid in candidateUuids) {
-            runCatching {
-                val s = device.createInsecureRfcommSocketToServiceRecord(uuid)
-                if (connectSocketWithTimeout(s, probeTimeoutMs)) return s
+            val insecure = runCatching {
+                device.createInsecureRfcommSocketToServiceRecord(uuid).takeIf { connectSocketWithTimeout(it, uuidTimeoutMs) }
+            }.getOrNull()
+            if (insecure != null) {
+                probeCandidateSocket(insecure, allowExtendedProbe = true)?.let { return it }
             }
-            runCatching {
-                val s = device.createRfcommSocketToServiceRecord(uuid)
-                if (connectSocketWithTimeout(s, probeTimeoutMs)) return s
+            val secure = runCatching {
+                device.createRfcommSocketToServiceRecord(uuid).takeIf { connectSocketWithTimeout(it, uuidTimeoutMs) }
+            }.getOrNull()
+            if (secure != null) {
+                probeCandidateSocket(secure, allowExtendedProbe = true)?.let { return it }
             }
         }
 
-        // 2. Direct RFCOMM channel probes (Channel 15 default, then common vendor control channels 1..5)
-        val candidateChannels = listOf(VendorAncProtocolFraming.RFCOMM_CHANNEL_DEFAULT, 1, 2, 3, 4, 5)
+        // 2. Probe explicit RFCOMM channels (Channel 15 first, then 1..20 excluding 15), skipping non-0xAA channels
+        val candidateChannels = listOf(VendorAncProtocolFraming.RFCOMM_CHANNEL_DEFAULT) + (1..20).filter {
+            it != VendorAncProtocolFraming.RFCOMM_CHANNEL_DEFAULT
+        }
         for (channel in candidateChannels) {
-            runCatching {
+            val isDefaultCh = channel == VendorAncProtocolFraming.RFCOMM_CHANNEL_DEFAULT
+            val insecure = runCatching {
                 val method = device.javaClass.getMethod("createInsecureRfcommSocket", Int::class.javaPrimitiveType)
                 val s = method.invoke(device, channel) as? BluetoothSocket
-                if (s != null && connectSocketWithTimeout(s, 1_500L)) {
-                    return s
-                }
+                s?.takeIf { connectSocketWithTimeout(it, channelTimeoutMs) }
+            }.getOrNull()
+            if (insecure != null) {
+                probeCandidateSocket(insecure, allowExtendedProbe = isDefaultCh)?.let { return it }
             }
-            runCatching {
-                val method = device.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
-                val s = method.invoke(device, channel) as? BluetoothSocket
-                if (s != null && connectSocketWithTimeout(s, 1_500L)) {
-                    return s
+            if (isDefaultCh) {
+                val secureDefault = runCatching {
+                    val method = device.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
+                    val s = method.invoke(device, channel) as? BluetoothSocket
+                    s?.takeIf { connectSocketWithTimeout(it, channelTimeoutMs) }
+                }.getOrNull()
+                if (secureDefault != null) {
+                    probeCandidateSocket(secureDefault, allowExtendedProbe = true)?.let { return it }
                 }
             }
         }

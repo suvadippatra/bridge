@@ -467,9 +467,15 @@ class HeartbeatAndSignalMonitor(
     @SuppressLint("MissingPermission")
     fun readLocalWifiSignalPercent(): Int {
         val wm = wifiManager ?: return 0
+        val cm = appContext.getSystemService(android.net.ConnectivityManager::class.java)
+        val activeWifiNetwork = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+            ?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) == true
+        if (!activeWifiNetwork) return 0
         return runCatching {
             @Suppress("DEPRECATION")
-            val rssi = wm.connectionInfo?.rssi ?: return@runCatching 0
+            val info = wm.connectionInfo ?: return@runCatching 0
+            if (info.supplicantState != android.net.wifi.SupplicantState.COMPLETED) return@runCatching 0
+            val rssi = info.rssi
             if (rssi <= -127 || rssi >= 0) return@runCatching 0
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 wm.calculateSignalLevel(rssi) * 100 / wm.maxSignalLevel.coerceAtLeast(1)

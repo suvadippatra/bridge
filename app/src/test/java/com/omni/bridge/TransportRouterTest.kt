@@ -863,6 +863,52 @@ class TransportRouterTest {
 
         router.destroy()
     }
+
+    @Test
+    fun `WifiDirectTransport buildLiveBridgePeers excludes unavailable peers and expired dns entries`() {
+        val now = 200_000L
+        val livePeer = android.net.wifi.p2p.WifiP2pDevice().apply {
+            deviceAddress = "02:AA:BB:CC:DD:01"
+            deviceName = "Live Tablet"
+            status = android.net.wifi.p2p.WifiP2pDevice.AVAILABLE
+        }
+        val offlineCachedPeer = android.net.wifi.p2p.WifiP2pDevice().apply {
+            deviceAddress = "02:AA:BB:CC:DD:02"
+            deviceName = "Offline Cached Device"
+            status = android.net.wifi.p2p.WifiP2pDevice.UNAVAILABLE
+        }
+        val failedPeer = android.net.wifi.p2p.WifiP2pDevice().apply {
+            deviceAddress = "02:AA:BB:CC:DD:03"
+            deviceName = "Failed Peer"
+            status = android.net.wifi.p2p.WifiP2pDevice.FAILED
+        }
+
+        val livePeers = WifiDirectTransport.buildLiveBridgePeers(
+            devices = listOf(livePeer, offlineCachedPeer, failedPeer),
+            rolesByAddress = mapOf(
+                "02:AA:BB:CC:DD:01" to TopologyMode.HOST,
+                "02:AA:BB:CC:DD:99" to TopologyMode.RECEIVER
+            ),
+            idsByAddress = mapOf(
+                "02:AA:BB:CC:DD:01" to "node-live",
+                "02:AA:BB:CC:DD:99" to "node-stale-dns"
+            ),
+            namesByAddress = mapOf(
+                "02:AA:BB:CC:DD:01" to "Live Tablet",
+                "02:AA:BB:CC:DD:99" to "Stale DNS Peer"
+            ),
+            dnsSeenAtByAddress = mapOf(
+                "02:AA:BB:CC:DD:01" to (now - 2_000L),
+                "02:AA:BB:CC:DD:99" to (now - WifiDirectTransport.DNS_SD_STALE_TTL_MS - 5_000L)
+            ),
+            nowMs = now
+        )
+
+        assertEquals(1, livePeers.size)
+        assertEquals("02:AA:BB:CC:DD:01", livePeers.first().deviceAddress)
+        assertEquals("Live Tablet", livePeers.first().deviceName)
+        assertTrue(livePeers.first().isBridgeVerified)
+    }
 }
 
 

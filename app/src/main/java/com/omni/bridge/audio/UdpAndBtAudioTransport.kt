@@ -160,8 +160,17 @@ internal class UdpAndBtAudioTransport(
         val coordinator = groupCoordinatorProvider()
         val allowedTargets = coordinator.resolveActiveBroadcastTargetIds()
         val isPasswordGroup = stateReader().isGroupPasswordProtected
-        // Strictly block unjoined peers when password protection is enabled!
-        if (isPasswordGroup && allowedTargets.isEmpty()) {
+        val tempState = router?.tempNearbyEngine?.state?.value
+        val isTempBroadcasting = tempState?.isBroadcasting == true
+        val isTempLocked = tempState?.passcodeEnabled == true
+        val tempGuestIps = if (isTempBroadcasting) {
+            router?.tempNearbyEngine?.getVerifiedTempGuestIps().orEmpty()
+        } else {
+            emptySet()
+        }
+
+        // Strictly block unjoined peers when password protection is enabled (unless Temp Broadcast is active)!
+        if (isPasswordGroup && allowedTargets.isEmpty() && !isTempBroadcasting) {
             return
         }
         val peers = router?.peers?.value.orEmpty().filter { peer ->
@@ -173,8 +182,8 @@ internal class UdpAndBtAudioTransport(
         }
         val sock = udpTxSocket
 
-        if (sock != null && (wifiPeers.isNotEmpty() || (!isPasswordGroup && router?.health?.value?.localIpv4 != null))) {
-            if (wifiPeers.isNotEmpty()) {
+        if (sock != null && (wifiPeers.isNotEmpty() || tempGuestIps.isNotEmpty() || (!isPasswordGroup && !isTempLocked && (router?.health?.value?.localIpv4 != null || isTempBroadcasting)))) {
+            if (wifiPeers.isNotEmpty() || tempGuestIps.isNotEmpty()) {
                 for (peer in wifiPeers) {
                     val host = peer.ipAddress ?: continue
                     val peerOffset = perDeviceOffsetsMs[peer.deviceId] ?: 0L
@@ -194,7 +203,25 @@ internal class UdpAndBtAudioTransport(
                         sock.send(dp)
                     }
                 }
-            } else if (!isPasswordGroup) {
+                val peerIpSet = wifiPeers.mapNotNull { it.ipAddress }.toSet()
+                for (guestIp in tempGuestIps) {
+                    if (peerIpSet.contains(guestIp)) continue
+                    val plainPacketBytes = MultiSpeakerAudioEngine.encodeWireAudioFrame(
+                        playAtSyncedTimestampMs = basePlayAtSyncedMs,
+                        sequence = sequence,
+                        pcmBytes = pcm48kStereoBytes
+                    )
+                    runCatching {
+                        val dp = DatagramPacket(
+                            plainPacketBytes,
+                            plainPacketBytes.size,
+                            cachedInetAddresses.getOrPut(guestIp) { InetAddress.getByName(guestIp) },
+                            MultiSpeakerAudioEngine.UDP_AUDIO_PORT
+                        )
+                        sock.send(dp)
+                    }
+                }
+            } else if (!isPasswordGroup && !isTempLocked) {
                 val plainPacketBytes = MultiSpeakerAudioEngine.encodeWireAudioFrame(
                     playAtSyncedTimestampMs = basePlayAtSyncedMs,
                     sequence = sequence,

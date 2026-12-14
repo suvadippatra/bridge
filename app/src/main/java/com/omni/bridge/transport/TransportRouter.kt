@@ -664,7 +664,24 @@ class TransportRouter(
             activeMemberCountProvider = {
                 (audioEngine.state.value.joinedGroupMemberIds.size + 1).coerceAtLeast(1)
             },
-            isLowBatteryGatedProvider = { powerTaskGateMonitor.shouldPauseNonCriticalSync() }
+            isLowBatteryGatedProvider = { powerTaskGateMonitor.shouldPauseNonCriticalSync() },
+            localCertFingerprintProvider = { deviceTlsKeystore.getLocalCertFingerprintHex() },
+            onPinTempHostCert = { hostId, hostName, certFp ->
+                deviceTlsKeystore.verifyOrPinPeerFingerprint(hostId, hostName, certFp)
+            },
+            onAllowedControlPacketReceived = { _, packet ->
+                when (packet) {
+                    is ControlPacket.MediaSyncCommand -> audioEngine.handleIncomingMediaSyncCommand(packet)
+                    is ControlPacket.QuickShareOfferPacket -> {
+                        val hostIp = tempNearbyEngine.state.value.activeGuestSession?.hostIp
+                        clipboardAndQuickShareManager.onQuickShareOfferReceived(packet = packet, fallbackIp = hostIp)
+                    }
+                    is ControlPacket.StudioGroupUpdatePacket -> audioEngine.handleIncomingStudioGroupUpdate(packet)
+                    is ControlPacket.StudioSpeakerConfigCommand -> audioEngine.handleIncomingSpeakerConfigCommand(packet)
+                    is ControlPacket.StudioMemberMuteCommand -> audioEngine.handleIncomingMemberMuteCommand(packet)
+                    else -> Unit
+                }
+            }
         )
     }
     val headphoneController: HeadphoneMultipointController by lazy {
@@ -774,7 +791,8 @@ class TransportRouter(
             },
             requireUserApprovalProvider = { settingsStore.requireFileAcceptConfirmation.value },
             tlsContextProvider = { deviceTlsKeystore.buildMutualTlsContext() },
-            tlsSocketFactoryProvider = { deviceTlsKeystore.buildMutualTlsContext()?.socketFactory }
+            tlsSocketFactoryProvider = { deviceTlsKeystore.buildMutualTlsContext()?.socketFactory },
+            tempStreamGrantValidator = { token -> tempNearbyEngine.isValidTempStreamGrant(token) }
         ).apply {
             setLanHttpPortalEnabled(settingsStore.lanHttpPortalEnabled.value)
             quickShareResolver = { token -> clipboardAndQuickShareManager.resolveQuickShareToken(token) }

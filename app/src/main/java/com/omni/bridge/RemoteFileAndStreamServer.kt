@@ -102,7 +102,8 @@ class RemoteFileAndStreamServer(
     var activityLogger: ((title: String, detail: String, isError: Boolean) -> Unit)? = null,
     var canonicalPeerIdResolver: (String?) -> String = { _ -> "" },
     var tlsContextProvider: (() -> SSLContext?)? = null,
-    var tlsSocketFactoryProvider: (() -> SSLSocketFactory?)? = null
+    var tlsSocketFactoryProvider: (() -> SSLSocketFactory?)? = null,
+    var tempStreamGrantValidator: (String?) -> Boolean = { false }
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var embeddedServer: AuthenticatedNanoHttpServer? = null
@@ -149,6 +150,7 @@ class RemoteFileAndStreamServer(
             quickDropAuthValidator = quickDropAuthValidator,
             stagedQuickShareItemsProvider = stagedQuickShareItemsProvider,
             tlsContextProvider = if (useTls) tlsContextProvider else null,
+            tempStreamGrantValidator = tempStreamGrantValidator,
             onIncomingFileSaved = { fileName, mimeType, totalBytes, savedFile, pending ->
                 val resolvedPeerId = resolveCanonicalPeerId(null, sessionTokenProvider())
                 transferQueue.recordIncomingFile(

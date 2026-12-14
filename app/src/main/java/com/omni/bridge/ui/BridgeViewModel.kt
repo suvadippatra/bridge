@@ -475,6 +475,16 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update { it.copy(isNotificationListenerConnected = connected) }
             }
         }
+        viewModelScope.launch {
+            combine(
+                settingsStore.savedPeers,
+                settingsStore.defaultPeerId
+            ) { peers, defId ->
+                peers to defId.orEmpty()
+            }.collect { (peers, defId) ->
+                _uiState.update { it.copy(savedPeers = peers, defaultPeerId = defId) }
+            }
+        }
     }
 
     /**
@@ -2010,6 +2020,26 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     fun shutDownAppCompletely() {
         HybridTransportService.shutDownApp(getApplication())
     }
+    fun clearAllSavedDevices() {
+        val currentPeers = settingsStore.savedPeers.value.toList()
+        currentPeers.forEach { peer ->
+            removeSavedPeer(peer.deviceId)
+        }
+        val coordinator = activeAudioAccessoryCoordinator()
+        val currentAccessories = settingsStore.savedAudioAccessories.value.toList()
+        currentAccessories.forEach { acc ->
+            coordinator.removeAudioAccessory(acc.macAddress)
+        }
+        settingsStore.clearAllSavedDevicesAndAccessories()
+        _uiState.update { cur ->
+            cur.copy(
+                savedPeers = emptyList(),
+                defaultPeerId = "",
+                selectedWorkspacePeerId = null,
+                isConnectingPeerId = null
+            )
+        }
+    }
     fun renameSavedPeer(deviceId: String, name: String) { settingsStore.renameSavedPeer(deviceId, name); _uiState.update { it.copy(savedPeers = settingsStore.savedPeers.value) } }
     fun setDefaultSavedPeer(deviceId: String) { settingsStore.setDefaultPeerId(deviceId); _uiState.update { it.copy(defaultPeerId = deviceId, savedPeers = settingsStore.savedPeers.value) } }
     fun disconnectPeerKeepSaved(deviceId: String) { (boundRouter ?: HybridTransportService.activeRouter)?.disconnectPeerKeepSaved(deviceId) }
@@ -2535,6 +2565,11 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         title: String = "",
         passcode: String = ""
     ) {
+        if (kind == com.omni.bridge.transport.TempBroadcastKind.SYNC_PLAY ||
+            kind == com.omni.bridge.transport.TempBroadcastKind.QUICK_SHARE
+        ) {
+            (boundRouter ?: HybridTransportService.activeRouter)?.ensureFileServerStarted()
+        }
         activeTempNearbyEngine().startBroadcast(kind = kind, title = title, passcode = passcode)
     }
 

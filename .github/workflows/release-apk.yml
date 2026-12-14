@@ -44,31 +44,52 @@ jobs:
         id: version_check
         env:
           RAW_VERSION: ${{ inputs.version }}
+          IS_PRERELEASE: ${{ inputs.prerelease }}
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
           git fetch --tags --force
           LAST_TAG=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' | sed 's/^v//' | sort -V | tail -n 1)
+          LAST_CORE=$(printf '%s' "$LAST_TAG" | sed 's/-.*//')
           CLEAN_VER="${RAW_VERSION#v}"
           if [ "$CLEAN_VER" = "auto" ] || [ -z "$CLEAN_VER" ]; then
-            if [ -z "$LAST_TAG" ]; then
-              CLEAN_VER="1.3.1"
+            if [ -z "$LAST_CORE" ]; then
+              CLEAN_VER="1.3.2"
             else
-              IFS='.' read -r MAJ MIN PAT <<< "$LAST_TAG"
+              IFS='.' read -r MAJ MIN PAT <<< "$LAST_CORE"
               CLEAN_VER="${MAJ}.${MIN}.$((PAT + 1))"
             fi
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              CLEAN_VER="${CLEAN_VER}-pre.${RUN_NUMBER}"
+            fi
           fi
-          if ! [[ "$CLEAN_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Version must be 'auto' or MAJOR.MINOR.PATCH (e.g. 1.3.2), got: $RAW_VERSION"
+          if ! [[ "$CLEAN_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Version must be 'auto' or MAJOR.MINOR.PATCH[-suffix] (e.g. 1.3.2 or 1.3.2-pre.1), got: $RAW_VERSION"
             exit 1
           fi
-          if [ -n "$LAST_TAG" ]; then
-            HIGHEST=$(printf '%s\n%s\n' "$LAST_TAG" "$CLEAN_VER" | sort -V | tail -n 1)
-            if [ "$HIGHEST" != "$CLEAN_VER" ] || [ "$LAST_TAG" = "$CLEAN_VER" ] || git rev-parse "v$CLEAN_VER" >/dev/null 2>&1; then
-              IFS='.' read -r MAJ MIN PAT <<< "$LAST_TAG"
-              CLEAN_VER="${MAJ}.${MIN}.$((PAT + 1))"
-              echo "Auto-bumped version to $CLEAN_VER (previous tag: v$LAST_TAG)"
-            fi
+          CORE_VER="${CLEAN_VER%%-*}"
+          SUFFIX_VER=""
+          if [[ "$CLEAN_VER" == *-* ]]; then
+            SUFFIX_VER="-${CLEAN_VER#*-}"
           fi
+          if [ -n "$LAST_TAG" ] && git rev-parse "v$CLEAN_VER" >/dev/null 2>&1; then
+            IFS='.' read -r MAJ MIN PAT <<< "$LAST_CORE"
+            if [ -n "$SUFFIX_VER" ] || [ "$IS_PRERELEASE" = "true" ]; then
+              CLEAN_VER="${MAJ}.${MIN}.$((PAT + 1))-pre.${RUN_NUMBER}"
+            else
+              CLEAN_VER="${MAJ}.${MIN}.$((PAT + 1))"
+            fi
+            CORE_VER="${CLEAN_VER%%-*}"
+            echo "Auto-bumped version to $CLEAN_VER (previous tag: v$LAST_TAG)"
+          fi
+          IFS='.' read -r CMAJ CMIN CPAT <<< "$CORE_VER"
+          if [ "$IS_PRERELEASE" = "true" ] || [[ "$CLEAN_VER" == *-* ]]; then
+            STAGE_OFFSET=$((RUN_NUMBER % 500))
+          else
+            STAGE_OFFSET=$((500 + (RUN_NUMBER % 500)))
+          fi
+          VER_CODE=$(( (CMAJ * 10000000) + (CMIN * 100000) + (CPAT * 1000) + STAGE_OFFSET ))
           echo "clean_version=$CLEAN_VER" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VER_CODE" >> "$GITHUB_OUTPUT"
 
       - name: Set up JDK 21
         uses: actions/setup-java@v5
@@ -92,42 +113,36 @@ jobs:
           if [ -n "$KEYSTORE_BASE64" ]; then
             echo "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > "$KEYSTORE_FILE"
             test -s "$KEYSTORE_FILE"
+            S_PASS="${SECRET_STORE_PASS:-SyncBridgeRelease2026}"
+            K_ALIAS="${SECRET_KEY_ALIAS:-key0}"
+            K_PASS="${SECRET_KEY_PASS:-$S_PASS}"
             echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
-            echo "STORE_PASSWORD=${SECRET_STORE_PASS:-SyncBridgeRelease2026}" >> "$GITHUB_ENV"
-            echo "KEY_ALIAS=${SECRET_KEY_ALIAS:-key0}" >> "$GITHUB_ENV"
-            echo "KEY_PASSWORD=${SECRET_KEY_PASS:-${SECRET_STORE_PASS:-SyncBridgeRelease2026}}" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=$S_PASS" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=$K_ALIAS" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$K_PASS" >> "$GITHUB_ENV"
             echo "SIGNING_MODE=Repository Secret Keystore" >> "$GITHUB_ENV"
           elif [ -f "debug.keystore.base64" ]; then
             tr -d '\n\r ' < debug.keystore.base64 | base64 -d > "$KEYSTORE_FILE"
             test -s "$KEYSTORE_FILE"
+            S_PASS="android"
+            K_ALIAS="androiddebugkey"
+            K_PASS="android"
             echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
-            echo "STORE_PASSWORD=android" >> "$GITHUB_ENV"
-            echo "KEY_ALIAS=androiddebugkey" >> "$GITHUB_ENV"
-            echo "KEY_PASSWORD=android" >> "$GITHUB_ENV"
-            echo "SIGNING_MODE=Bundled Signing Keystore (Fallback)" >> "$GITHUB_ENV"
-            echo "::notice::KEYSTORE_BASE64 secret not set. Signing with bundled debug.keystore.base64 for consistent upgrades. Set KEYSTORE_BASE64, STORE_PASSWORD, KEY_ALIAS, and KEY_PASSWORD secrets to use a custom release keystore."
+            echo "STORE_PASSWORD=$S_PASS" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=$K_ALIAS" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$K_PASS" >> "$GITHUB_ENV"
+            echo "SIGNING_MODE=Unified Bundled Signing Keystore" >> "$GITHUB_ENV"
           else
-            keytool -genkeypair -noprompt \
-              -keystore "$KEYSTORE_FILE" \
-              -storetype PKCS12 \
-              -alias key0 \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -storepass "SyncBridgeRelease2026" \
-              -keypass "SyncBridgeRelease2026" \
-              -dname "CN=Bridge, OU=Mobile, O=OmniSync, C=US"
-            echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
-            echo "STORE_PASSWORD=SyncBridgeRelease2026" >> "$GITHUB_ENV"
-            echo "KEY_ALIAS=key0" >> "$GITHUB_ENV"
-            echo "KEY_PASSWORD=SyncBridgeRelease2026" >> "$GITHUB_ENV"
-            echo "SIGNING_MODE=Ephemeral Generated Keystore" >> "$GITHUB_ENV"
-            echo "::warning::No signing secrets or bundled keystore found. Generated an ephemeral signing keystore for this build."
+            echo "::error::No KEYSTORE_BASE64 secret and no debug.keystore.base64 found. Refusing to generate an ephemeral keystore that breaks APK upgrades."
+            exit 1
           fi
+          CERT_SHA256=$(keytool -list -v -keystore "$KEYSTORE_FILE" -storepass "$S_PASS" -alias "$K_ALIAS" 2>/dev/null | awk -F': ' '/SHA256:/{print $2; exit}')
+          echo "SIGNING_CERT_SHA256=${CERT_SHA256:-unknown}" >> "$GITHUB_ENV"
 
       - name: Build Signed Release APK (arm64-v8a)
         env:
           VER: ${{ steps.version_check.outputs.clean_version }}
+          VCODE: ${{ steps.version_check.outputs.version_code }}
         run: |
           chmod +x gradlew
           ./gradlew :app:assembleRelease \
@@ -135,6 +150,7 @@ jobs:
             -Dorg.gradle.workers.max=4 \
             -Dorg.gradle.jvmargs="-Xmx4096m -XX:MaxMetaspaceSize=768m -XX:+UseG1GC -XX:+UseStringDeduplication -Dfile.encoding=UTF-8" \
             -PappVersionName="$VER" \
+            -PappVersionCode="$VCODE" \
             --no-daemon
           APK_PATH=$(find app/build/outputs/apk/release/ -name "*.apk" | head -n 1)
           test -n "$APK_PATH"
@@ -143,7 +159,8 @@ jobs:
           SIZE=$(du -h "$OUT_APK" | awk '{print $1}')
           echo "### Bridge v${VER} Release APK (arm64-v8a)" >> "$GITHUB_STEP_SUMMARY"
           echo "- **File:** \`${OUT_APK}\` (${SIZE})" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **Signing:** ${SIGNING_MODE}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Version Code:** \`${VCODE}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Signing:** ${SIGNING_MODE} (\`SHA-256: ${SIGNING_CERT_SHA256}\`)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish GitHub Release
         if: ${{ inputs.publish_release }}
@@ -151,7 +168,13 @@ jobs:
         with:
           tag_name: v${{ steps.version_check.outputs.clean_version }}
           name: Bridge v${{ steps.version_check.outputs.clean_version }}
-          body: ${{ inputs.notes }}
+          body: |
+            ${{ inputs.notes }}
+
+            ---
+            - **Version Code:** `${{ steps.version_check.outputs.version_code }}`
+            - **Signing:** ${{ env.SIGNING_MODE }} (`SHA-256: ${{ env.SIGNING_CERT_SHA256 }}`)
+            - *Note: All pre-release, release, and debug builds signed with the same certificate upgrade cleanly in-place. If your previously installed APK was built with an older one-time key, uninstall it once before installing this build.*
           prerelease: ${{ inputs.prerelease }}
           generate_release_notes: ${{ inputs.notes == '' }}
           files: Bridge-v${{ steps.version_check.outputs.clean_version }}-arm64-v8a-release.apk

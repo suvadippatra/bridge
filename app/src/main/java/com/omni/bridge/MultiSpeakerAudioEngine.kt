@@ -632,8 +632,8 @@ class MultiSpeakerAudioEngine(
         }
 
         fun formatStreamTypeLabel(type: StudioStreamType): String = when (type) {
-            StudioStreamType.LOCAL_AUDIO -> "Live Play (Audio)"
-            StudioStreamType.LOCAL_VIDEO -> "Live Play (Video)"
+            StudioStreamType.LOCAL_AUDIO -> "Sync Play (Audio)"
+            StudioStreamType.LOCAL_VIDEO -> "Sync Play (Video)"
             StudioStreamType.LIVE_MIC -> "Live Mic"
             StudioStreamType.SYSTEM_AUDIO -> "Cast Audio"
         }

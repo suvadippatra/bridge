@@ -171,7 +171,7 @@ internal class LiveMicAndSystemCaptureEngine(
     fun startSystemAudioCapture(mediaProjection: MediaProjection, engineEnabled: Boolean): Boolean {
         if (!engineEnabled) return false
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            stateUpdater { copy(statusMessage = "System Audio Capture requires Android 10+ (use Live Play or Live Mic on Android 8/9)") }
+            stateUpdater { copy(statusMessage = "Cast Audio requires Android 10+ (use Sync Play or Live Mic on Android 8/9)") }
             return false
         }
         stopLiveMicCapture()
@@ -244,7 +244,7 @@ internal class LiveMicAndSystemCaptureEngine(
             true
         }.getOrElse { e ->
             val msg = if (e is SecurityException && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                "Screen capture token expired (Android 14+ single-use). Tap System Audio to grant fresh consent."
+                "Screen capture token expired (Android 14+ single-use). Tap Cast Audio to grant fresh consent."
             } else {
                 "Audio capture error: ${e.message}"
             }

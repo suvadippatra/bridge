@@ -532,6 +532,7 @@ fun AudioSyncScreen(
                             castState = castState,
                             connectedPeers = peers,
                             developerDiagnosticsEnabled = developerDiagnosticsEnabled,
+                            isTempBroadcasting = tempNearbyState.isBroadcasting,
                             onSelectProtocol = onSelectCastProtocol,
                             onSelectContentMode = onSelectCastContentMode,
                             onToggleReceiverMode = onToggleCastReceiverMode,
@@ -838,6 +839,7 @@ fun AudioSyncScreen(
                     castState = castState,
                     connectedPeers = peers,
                     developerDiagnosticsEnabled = developerDiagnosticsEnabled,
+                    isTempBroadcasting = tempNearbyState.isBroadcasting,
                     onSelectProtocol = onSelectCastProtocol,
                     onSelectContentMode = onSelectCastContentMode,
                     onToggleReceiverMode = onToggleCastReceiverMode,
@@ -912,10 +914,10 @@ fun AudioSyncScreen(
             title = {
                 Text(
                     text = when (pendingStreamAction) {
-                        StudioStreamType.LOCAL_AUDIO, StudioStreamType.LOCAL_VIDEO -> "Live Play Group"
+                        StudioStreamType.LOCAL_AUDIO, StudioStreamType.LOCAL_VIDEO -> "Sync Play Group"
                         StudioStreamType.LIVE_MIC -> "Live Mic Group"
                         StudioStreamType.SYSTEM_AUDIO -> "Cast Audio Group"
-                        null -> "Create Group"
+                        null -> "Group"
                     },
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
@@ -1271,7 +1273,7 @@ fun AudioSyncScreen(
                             Icon(painterResource(R.drawable.ic_add_circle_outline), contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                text = "Create Group",
+                                text = "Group",
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,
                                 softWrap = false
@@ -1850,7 +1852,7 @@ private fun OngoingGroupsSearchResultsSection(
                         text = if (isListenerOnlyMode) {
                             "Waiting for Host to start a broadcast group. Open groups will play automatically."
                         } else {
-                            "No ongoing broadcast groups right now. Tap Live Play, Live Mic, Cast Audio, or Create Group above to start."
+                            "No ongoing broadcast groups right now. Tap Sync Play, Live Mic, Cast Audio, or Group above to start."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant

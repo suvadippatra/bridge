@@ -859,8 +859,15 @@ fun AddDeviceGuidedSheet(
                                                                 maxLines = 1,
                                                                 overflow = TextOverflow.Ellipsis
                                                             )
+                                                            val btSubtitle = when {
+                                                                btPeer.hasLiveRssi && btPeer.btSignalPercent > 0 ->
+                                                                    "$roleBadge · Signal ${btPeer.btSignalPercent}%"
+                                                                btPeer.connectionStatus == com.omni.bridge.BtConnectionStatus.CONNECTED ->
+                                                                    "$roleBadge · Connected"
+                                                                else -> roleBadge
+                                                            }
                                                             Text(
-                                                                text = "$roleBadge · Signal ${btPeer.btSignalPercent}%",
+                                                                text = btSubtitle,
                                                                 style = MaterialTheme.typography.labelSmall,
                                                                 color = MaterialTheme.colorScheme.primary,
                                                                 maxLines = 1
@@ -914,11 +921,6 @@ fun AddDeviceGuidedSheet(
                                         roleFilteredWifiPeers.forEach { wifiPeer ->
                                             val isDirect = wifiPeer.host.startsWith("192.168.49.")
                                             val isHotspot = wifiPeer.host.startsWith("192.168.43.") || wifiPeer.host.startsWith("192.168.137.")
-                                            val signalPct = when {
-                                                isDirect -> 98
-                                                isHotspot -> 95
-                                                else -> 92
-                                            }
                                             val isConnecting = connectingPeerId != null && (
                                                 connectingPeerId == wifiPeer.deviceId ||
                                                     connectingPeerId == wifiPeer.host

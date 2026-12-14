@@ -919,10 +919,10 @@ private fun DeviceConnectionOverviewCard(
                     TelemetryBadge("Saved Offline")
                 } else {
                     val linkLabel = when (activeTransport) {
-                        TransportType.WIFI_DIRECT -> "Wi-Fi Direct"
-                        TransportType.HOTSPOT_AP -> "Hotspot AP"
-                        TransportType.LAN_MDNS -> if (peer.hasLiveTelemetry) "Wi-Fi ${peer.wifiSignalPercent}%" else "Wi-Fi"
-                        TransportType.BLUETOOTH_RFCOMM -> if (peer.hasLiveTelemetry) "BT ${peer.btSignalPercent}%" else "Bluetooth"
+                        TransportType.WIFI_DIRECT -> if (peer.hasLiveTelemetry && peer.wifiSignalPercent > 0) "Wi-Fi Direct ${peer.wifiSignalPercent}%" else "Wi-Fi Direct"
+                        TransportType.HOTSPOT_AP -> if (peer.hasLiveTelemetry && peer.wifiSignalPercent > 0) "Hotspot AP ${peer.wifiSignalPercent}%" else "Hotspot AP"
+                        TransportType.LAN_MDNS -> if (peer.hasLiveTelemetry && peer.wifiSignalPercent > 0) "Wi-Fi ${peer.wifiSignalPercent}%" else "Wi-Fi"
+                        TransportType.BLUETOOTH_RFCOMM -> if (peer.hasLiveTelemetry && peer.btSignalPercent > 0) "BT ${peer.btSignalPercent}%" else "Bluetooth"
                         else -> "Connected"
                     }
                     TelemetryBadge(linkLabel)

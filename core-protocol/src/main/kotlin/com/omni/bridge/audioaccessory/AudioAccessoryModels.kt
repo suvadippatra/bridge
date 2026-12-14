@@ -298,6 +298,7 @@ data class AudioAccessoryLiveState(
     val capabilities: AudioAccessoryCapabilities = AudioAccessoryCapabilities.GENERIC_BLUETOOTH,
     val battery: BatteryTelemetry = BatteryTelemetry.Unknown,
     val ancMode: AncMode = AncMode.OFF,
+    val isAncSwitchPending: Boolean = false,
     val windNoiseReduction: Boolean = false,
     val vocalBoost: Boolean = false,
     val eqPreset: AccessoryEqPreset = AccessoryEqPreset.ORIGINAL,

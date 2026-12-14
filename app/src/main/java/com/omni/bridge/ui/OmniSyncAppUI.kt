@@ -1271,6 +1271,9 @@ fun OmniSyncAppUI(
                                         viewModel.connectByIp(ip)
                                     }
                                 },
+                                onClearSavedDevices = {
+                                    viewModel.clearAllSavedDevices()
+                                },
                                 onShutDownApp = {
                                     viewModel.shutDownAppCompletely()
                                 }

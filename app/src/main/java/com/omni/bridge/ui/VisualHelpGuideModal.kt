@@ -185,6 +185,15 @@ private val VISUAL_HELP_ITEMS = listOf(
         summary = "Tune Connection Priority and Hotspot Band, inspect live Latency Charts, host an encrypted FTPS server, or open the Protocol Packet Inspector.",
         howToUse = "Settings -> Pro & Advanced Settings -> choose tool or Inspect",
         sketchType = HelpSketchType.KEEP_ALIVE_PULSE
+    ),
+    VisualHelpItem(
+        id = "clear_saved_devices",
+        category = HelpCategory.ROLES,
+        title = "Clear Saved Devices & Live Scans",
+        badge = "Settings",
+        summary = "Nearby discovery lists only live active devices currently in range. Use Clear Saved Devices in Settings anytime to wipe all paired phones, tablets, and headsets until you pair anew.",
+        howToUse = "Settings -> Clear Saved Devices -> confirm reset",
+        sketchType = HelpSketchType.ROLES_BRIDGE
     )
 )
 

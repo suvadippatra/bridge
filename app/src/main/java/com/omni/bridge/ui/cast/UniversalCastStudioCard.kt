@@ -81,6 +81,7 @@ fun UniversalCastStudioCard(
     castState: UniversalCastUiState,
     connectedPeers: List<PeerDeviceState>,
     developerDiagnosticsEnabled: Boolean = false,
+    isTempBroadcasting: Boolean = false,
     onSelectProtocol: (CastProtocolType) -> Unit,
     onSelectContentMode: (CastContentMode) -> Unit = {},
     onToggleReceiverMode: (Boolean) -> Unit,
@@ -396,8 +397,8 @@ fun UniversalCastStudioCard(
                                 )
                             }
 
-                            // Direct 1-tap Broadcast Audio button when Audio mode is selected & peers connected
-                            if (castState.selectedContentMode == CastContentMode.AUDIO_CAST && !isSenderActive && connectedPeers.isNotEmpty()) {
+                            // Direct 1-tap Broadcast Audio button when Audio mode is selected & peers or Temp Broadcast active
+                            if (castState.selectedContentMode == CastContentMode.AUDIO_CAST && !isSenderActive && (connectedPeers.isNotEmpty() || isTempBroadcasting)) {
                                 Button(
                                     onClick = onStartAudioCast,
                                     shape = RoundedCornerShape(16.dp),

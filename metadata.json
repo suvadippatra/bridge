@@ -1,6 +1,0 @@
-{
-  "name": "Bridge",
-  "description": "Private, zero-cloud peer-to-peer device bridge for Android.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}

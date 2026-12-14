@@ -49,6 +49,7 @@ class BluetoothAudioDetector(
     private var receiverRegistered = false
 
     private val discoveredMap = ConcurrentHashMap<String, BluetoothAudioCandidate>()
+    private val liveSightingEpochMsByMac = ConcurrentHashMap<String, Long>()
 
     private val _candidates = MutableStateFlow<List<BluetoothAudioCandidate>>(emptyList())
     val candidates: StateFlow<List<BluetoothAudioCandidate>> = _candidates.asStateFlow()
@@ -81,16 +82,29 @@ class BluetoothAudioDetector(
                     val device = extractBluetoothDevice(intent) ?: return
                     val rssi = intent.getShortExtra(BluetoothDevice.EXTRA_RSSI, Short.MIN_VALUE)
                         .takeIf { it != Short.MIN_VALUE }?.toInt()
-                    evaluateAndRecordDevice(device, rssi)
+                    val mac = runCatching { device.address }.getOrNull()?.uppercase()
+                    if (!mac.isNullOrBlank()) {
+                        liveSightingEpochMsByMac[mac] = System.currentTimeMillis()
+                    }
+                    evaluateAndRecordDevice(device, rssi, isLiveFoundEvent = true)
                 }
 
                 BluetoothDevice.ACTION_UUID -> {
                     val device = extractBluetoothDevice(intent) ?: return
-                    evaluateAndRecordDevice(device, rssi = null)
+                    val mac = runCatching { device.address }.getOrNull()?.uppercase()
+                    val now = System.currentTimeMillis()
+                    val isLive = !mac.isNullOrBlank() && (
+                        isDeviceAudioConnected(mac) ||
+                            ((liveSightingEpochMsByMac[mac]?.let { now - it <= LIVE_SCAN_TTL_MS }) == true)
+                        )
+                    if (isLive) {
+                        evaluateAndRecordDevice(device, rssi = null, isLiveFoundEvent = false)
+                    }
                 }
 
                 BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> {
                     _isScanning.value = false
+                    refreshBondedCandidates()
                 }
 
                 BluetoothDevice.ACTION_ACL_CONNECTED -> {
@@ -105,6 +119,9 @@ class BluetoothAudioDetector(
                 BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
                     val device = extractBluetoothDevice(intent)
                     val mac = device?.address?.uppercase()
+                    if (!mac.isNullOrBlank()) {
+                        liveSightingEpochMsByMac.remove(mac)
+                    }
                     refreshBondedCandidates()
                     if (!mac.isNullOrBlank()) {
                         onAudioConnectionChanged(mac, false)
@@ -116,6 +133,9 @@ class BluetoothAudioDetector(
                     val device = extractBluetoothDevice(intent)
                     val mac = device?.address?.uppercase()
                     val state = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, BluetoothProfile.STATE_DISCONNECTED)
+                    if (!mac.isNullOrBlank() && state == BluetoothProfile.STATE_DISCONNECTED) {
+                        liveSightingEpochMsByMac.remove(mac)
+                    }
                     refreshBondedCandidates()
                     if (!mac.isNullOrBlank()) {
                         if (state == BluetoothProfile.STATE_CONNECTED) {
@@ -156,6 +176,7 @@ class BluetoothAudioDetector(
     }
 
     fun startScan(): Boolean {
+        liveSightingEpochMsByMac.clear()
         refreshBondedCandidates()
         val adapter = bluetoothAdapter ?: return false
         if (!adapter.isEnabled || !hasScanPermission()) return false
@@ -188,16 +209,34 @@ class BluetoothAudioDetector(
         val adapter = bluetoothAdapter ?: return
         val bonded = runCatching { adapter.bondedDevices ?: emptySet() }.getOrDefault(emptySet())
         val savedMacs = savedMacsProvider().map { it.uppercase() }.toSet()
+        val now = System.currentTimeMillis()
 
-        // Update existing entries' saved/connected status and evaluate all bonded Bluetooth devices
+        // Only evaluate bonded headsets that are actively connected OR freshly seen in live scan
         bonded.forEach { device ->
-            evaluateAndRecordDevice(device, rssi = null, savedMacsOverride = savedMacs)
+            val mac = runCatching { device.address }.getOrNull()?.uppercase().orEmpty()
+            if (mac.isBlank()) return@forEach
+            val isLiveConnected = isDeviceAudioConnected(mac)
+            val seenAt = liveSightingEpochMsByMac[mac] ?: 0L
+            val isFreshScanHit = seenAt > 0L && (now - seenAt) <= LIVE_SCAN_TTL_MS
+            if (isLiveConnected || isFreshScanHit) {
+                evaluateAndRecordDevice(device, rssi = null, savedMacsOverride = savedMacs, isLiveFoundEvent = false)
+            }
         }
-        discoveredMap.entries.forEach { (mac, candidate) ->
-            discoveredMap[mac] = candidate.copy(
-                isAlreadyAdded = savedMacs.contains(mac.uppercase()),
-                isAudioConnected = isDeviceAudioConnected(mac)
-            )
+        val currentKeys = discoveredMap.keys.toList()
+        for (mac in currentKeys) {
+            val candidate = discoveredMap[mac] ?: continue
+            val liveConnected = isDeviceAudioConnected(mac)
+            val seenAt = liveSightingEpochMsByMac[mac] ?: 0L
+            val isFreshScan = seenAt > 0L && (now - seenAt) <= LIVE_SCAN_TTL_MS
+            if (!liveConnected && !isFreshScan) {
+                discoveredMap.remove(mac)
+                liveSightingEpochMsByMac.remove(mac)
+            } else {
+                discoveredMap[mac] = candidate.copy(
+                    isAlreadyAdded = savedMacs.contains(mac.uppercase()),
+                    isAudioConnected = liveConnected
+                )
+            }
         }
         publishSortedCandidates()
     }
@@ -212,10 +251,18 @@ class BluetoothAudioDetector(
     private fun evaluateAndRecordDevice(
         device: BluetoothDevice,
         rssi: Int?,
-        savedMacsOverride: Set<String>? = null
+        savedMacsOverride: Set<String>? = null,
+        isLiveFoundEvent: Boolean = false
     ) {
         if (!hasConnectPermission()) return
         val mac = runCatching { device.address }.getOrNull()?.uppercase() ?: return
+        val isAudioConnected = isDeviceAudioConnected(mac)
+        val seenAt = liveSightingEpochMsByMac[mac] ?: 0L
+        val isFreshLiveHit = isLiveFoundEvent || (seenAt > 0L && (System.currentTimeMillis() - seenAt) <= LIVE_SCAN_TTL_MS)
+        if (!isAudioConnected && !isFreshLiveHit) {
+            return
+        }
+
         val name = runCatching { device.name }.getOrNull()?.trim().orEmpty()
         val btClass = runCatching { device.bluetoothClass }.getOrNull()
         val uuids = runCatching {
@@ -240,7 +287,7 @@ class BluetoothAudioDetector(
             matchedAdapterId = match.adapterId,
             adapterBadgeLabel = match.badgeLabel,
             isBonded = isBonded,
-            isAudioConnected = isDeviceAudioConnected(mac),
+            isAudioConnected = isAudioConnected,
             rssi = rssi ?: existing?.rssi,
             advertisedUuids = existing?.advertisedUuids.orEmpty() + uuids,
             isAlreadyAdded = savedMacs.contains(mac)
@@ -479,6 +526,20 @@ class BluetoothAudioDetector(
                 return AudioFormFactor.TWS_EARBUDS
             }
             return AudioFormFactor.UNKNOWN_AUDIO
+        }
+
+        const val LIVE_SCAN_TTL_MS = 30_000L
+
+        fun filterLiveAudioCandidates(
+            candidates: List<BluetoothAudioCandidate>,
+            liveSightingEpochMsByMac: Map<String, Long>,
+            nowMs: Long = System.currentTimeMillis(),
+            ttlMs: Long = LIVE_SCAN_TTL_MS
+        ): List<BluetoothAudioCandidate> {
+            return candidates.filter { candidate ->
+                val seenAt = liveSightingEpochMsByMac[candidate.macAddress.uppercase()] ?: 0L
+                candidate.isAudioConnected || (seenAt > 0L && (nowMs - seenAt) <= ttlMs)
+            }
         }
     }
 }

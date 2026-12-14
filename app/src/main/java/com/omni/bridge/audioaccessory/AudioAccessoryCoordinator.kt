@@ -255,6 +255,7 @@ class AudioAccessoryCoordinator(
                         liveStatesByMac = state.liveStatesByMac + (normalized to prev.copy(
                             connectionState = AudioAccessoryConnectionState.DISCONNECTED,
                             battery = BatteryTelemetry.Unknown,
+                            isAncSwitchPending = false,
                             capabilities = AudioAccessoryCapabilities.GENERIC_BLUETOOTH,
                             isVendorControlSupported = false,
                             vendorUnsupportedNotice = null,
@@ -300,6 +301,7 @@ class AudioAccessoryCoordinator(
                     liveStatesByMac = state.liveStatesByMac + (normalized to prev.copy(
                         connectionState = AudioAccessoryConnectionState.DISCONNECTED,
                         battery = BatteryTelemetry.Unknown,
+                        isAncSwitchPending = false,
                         capabilities = AudioAccessoryCapabilities.GENERIC_BLUETOOTH,
                         isVendorControlSupported = false,
                         vendorUnsupportedNotice = null,
@@ -348,6 +350,7 @@ class AudioAccessoryCoordinator(
                 liveStatesByMac = state.liveStatesByMac + (normalized to prev.copy(
                     connectionState = AudioAccessoryConnectionState.DISCONNECTED,
                     battery = BatteryTelemetry.Unknown,
+                    isAncSwitchPending = false,
                     capabilities = AudioAccessoryCapabilities.GENERIC_BLUETOOTH,
                     isVendorControlSupported = false,
                     vendorUnsupportedNotice = null,
@@ -457,6 +460,7 @@ class AudioAccessoryCoordinator(
                 val live = if (rawLive.connectionState == AudioAccessoryConnectionState.DISCONNECTED) {
                     rawLive.copy(
                         battery = BatteryTelemetry.Unknown,
+                        isAncSwitchPending = false,
                         capabilities = AudioAccessoryCapabilities.GENERIC_BLUETOOTH,
                         isVendorControlSupported = false,
                         vendorUnsupportedNotice = null,
@@ -565,6 +569,7 @@ class AudioAccessoryCoordinator(
                 liveStatesByMac = state.liveStatesByMac + (normalizedMac to prev.copy(
                     connectionState = AudioAccessoryConnectionState.DISCONNECTED,
                     battery = BatteryTelemetry.Unknown,
+                    isAncSwitchPending = false,
                     capabilities = AudioAccessoryCapabilities.GENERIC_BLUETOOTH,
                     isVendorControlSupported = false,
                     vendorUnsupportedNotice = null,

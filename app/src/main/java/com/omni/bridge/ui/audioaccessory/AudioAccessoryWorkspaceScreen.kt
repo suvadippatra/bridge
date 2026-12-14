@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -274,6 +275,42 @@ fun AudioAccessoryWorkspaceScreen(
                             BatteryStrip(liveState.battery)
                         }
 
+                        if (isConnected && !liveState.isVendorControlSupported) {
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("accessory_vendor_offline_banner")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = liveState.vendorUnsupportedNotice ?: "Control channel offline",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    TextButton(
+                                        onClick = onRefresh,
+                                        modifier = Modifier
+                                            .height(48.dp)
+                                            .testTag("accessory_retry_vendor_control_btn")
+                                    ) {
+                                        Text("Retry", maxLines = 1)
+                                    }
+                                }
+                            }
+                        }
+
                         if (liveState.lastError != null) {
                             Surface(
                                 shape = RoundedCornerShape(14.dp),
@@ -373,23 +410,39 @@ fun AudioAccessoryWorkspaceScreen(
                             .fillMaxWidth()
                             .testTag("accessory_anc_card")
                     ) {
+                        val ancControlsEnabled = liveState.isVendorControlSupported && !liveState.isAncSwitchPending
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(16.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Text(
-                                text = "Noise Control",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Noise Control",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                if (liveState.isAncSwitchPending) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier
+                                            .size(16.dp)
+                                            .testTag("accessory_anc_pending_indicator"),
+                                        strokeWidth = 2.dp
+                                    )
+                                }
+                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 FilterChip(
                                     selected = isAncActive,
+                                    enabled = ancControlsEnabled,
                                     onClick = { onSetAncMode(lastAncLevel) },
                                     label = { Text("ANC On", maxLines = 1, softWrap = false) },
                                     shape = RoundedCornerShape(999.dp),
@@ -397,6 +450,7 @@ fun AudioAccessoryWorkspaceScreen(
                                 )
                                 FilterChip(
                                     selected = liveState.ancMode == AncMode.TRANSPARENCY,
+                                    enabled = ancControlsEnabled,
                                     onClick = { onSetAncMode(AncMode.TRANSPARENCY) },
                                     label = { Text("Transparency", maxLines = 1, softWrap = false) },
                                     shape = RoundedCornerShape(999.dp),
@@ -404,6 +458,7 @@ fun AudioAccessoryWorkspaceScreen(
                                 )
                                 FilterChip(
                                     selected = liveState.ancMode == AncMode.OFF,
+                                    enabled = ancControlsEnabled,
                                     onClick = { onSetAncMode(AncMode.OFF) },
                                     label = { Text("Normal", maxLines = 1, softWrap = false) },
                                     shape = RoundedCornerShape(999.dp),
@@ -424,6 +479,7 @@ fun AudioAccessoryWorkspaceScreen(
                                     ancLevels.forEach { (level, label) ->
                                         FilterChip(
                                             selected = liveState.ancMode == level,
+                                            enabled = ancControlsEnabled,
                                             onClick = { onSetAncMode(level) },
                                             label = { Text(label, maxLines = 1, softWrap = false) },
                                             shape = RoundedCornerShape(999.dp),

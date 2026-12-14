@@ -9,7 +9,12 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
 class TempNearbyAndSyncPlayTest {
 
     @Test
@@ -145,5 +150,56 @@ class TempNearbyAndSyncPlayTest {
             SynchronizedMediaPlayerController.DriftCorrectionMode.HARD_SEEK,
             SynchronizedMediaPlayerController.resolveDriftCorrectionMode(-400L)
         )
+    }
+
+    @Test
+    fun `temp nearby relay rejects sensitive packets and validates temp stream grants`() {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.app.Application>()
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Unconfined)
+        val engine = com.omni.bridge.transport.TempNearbyBroadcastEngine(
+            context = context,
+            scope = scope,
+            localDeviceId = "guest-dev",
+            localDeviceNameProvider = { "Guest" },
+            localIpv4Provider = { "192.168.1.50" }
+        )
+        assertFalse(engine.isValidTempStreamGrant("anything"))
+
+        val allowedSignalJson = PacketCodec.json.encodeToString(
+            com.omni.bridge.transport.TempGuestControlSignal.serializer(),
+            com.omni.bridge.transport.TempGuestControlSignal(
+                type = com.omni.bridge.transport.TempGuestControlSignal.TYPE_RELAY,
+                sessionId = "temp-1",
+                senderDeviceId = "host-1",
+                packetPayloadJson = PacketCodec.encodePacket(
+                    ControlPacket.MediaSyncCommand(
+                        action = MediaSyncAction.PLAY,
+                        executeAtSyncedTimeMs = 1234L,
+                        mediaPositionMs = 200L
+                    )
+                )
+            )
+        )
+        val decodedAllowed = engine.handleIncomingTempRelayEnvelopeForTest("host-1", allowedSignalJson)
+        assertTrue(decodedAllowed is ControlPacket.MediaSyncCommand)
+
+        val blockedSignalJson = PacketCodec.json.encodeToString(
+            com.omni.bridge.transport.TempGuestControlSignal.serializer(),
+            com.omni.bridge.transport.TempGuestControlSignal(
+                type = com.omni.bridge.transport.TempGuestControlSignal.TYPE_RELAY,
+                sessionId = "temp-1",
+                senderDeviceId = "host-1",
+                packetPayloadJson = PacketCodec.encodePacket(
+                    ControlPacket.CallEventPacket(
+                        state = CallSyncState.RINGING,
+                        phoneNumber = "+15550000",
+                        contactName = "Secret"
+                    )
+                )
+            )
+        )
+        assertNull(engine.handleIncomingTempRelayEnvelopeForTest("host-1", blockedSignalJson))
+        assertNull(engine.handleIncomingTempRelayEnvelopeForTest("other-host", allowedSignalJson))
+        engine.stopAll()
     }
 }

@@ -59,7 +59,8 @@ class AuthenticatedNanoHttpServer(
         session.headers["x-bridge-peer-id"]?.trim()?.takeIf { it.isNotBlank() }
     },
     private val tlsContextProvider: (() -> SSLContext?)? = null,
-    private val onAutoStopped: () -> Unit = {}
+    private val onAutoStopped: () -> Unit = {},
+    private val tempStreamGrantValidator: (String?) -> Boolean = { false }
 ) : NanoHTTPD(hostname, port) {
 
     private val mediaStoreEngine = OmniMediaStoreIndexEngine(appContext)
@@ -153,6 +154,12 @@ class AuthenticatedNanoHttpServer(
         return quickDropAuthValidator(candidate)
     }
 
+    private fun isTempStreamAuthorized(session: IHTTPSession): Boolean {
+        val candidate = session.headers["x-temp-auth"]?.trim()
+            ?: session.parameters?.get("tempAuth")?.firstOrNull()?.trim()
+        return tempStreamGrantValidator(candidate)
+    }
+
     override fun serve(session: IHTTPSession): Response = try {
         lastActivityMs.set(System.currentTimeMillis())
         val uri = session.uri ?: "/"
@@ -193,6 +200,12 @@ class AuthenticatedNanoHttpServer(
                 val sealedId = qp("id")
                 trackTransfer { handleSealedResource(session, sealedId) }
             }
+        } else if (session.method == Method.GET && uri == "/api/proxy-uri") {
+            if (!isAuthorized(session) && !isTempStreamAuthorized(session)) {
+                newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "403 Forbidden: Unauthorized")
+            } else {
+                trackTransfer { handleSealedProxyUriRequest(session, qp("id")) }
+            }
         } else if (!isAuthorized(session)) {
             newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "403 Forbidden: Unauthorized")
         } else {
@@ -202,7 +215,6 @@ class AuthenticatedNanoHttpServer(
                 session.method == Method.POST && uri == "/api/upload" -> trackTransfer { handleUpload(session, qp("path"), qp("filename")) }
                 session.method == Method.GET && uri == "/api/stream" -> trackTransfer { handleStream(session, qp("path")) }
                 session.method == Method.GET && uri == "/api/thumbnail" -> handleThumbnail(qp("path"))
-                session.method == Method.GET && uri == "/api/proxy-uri" -> trackTransfer { handleSealedProxyUriRequest(session, qp("id")) }
                 else -> newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Unknown: ${session.method} $uri")
             }
         }

@@ -6,4 +6,5 @@
     <exclude domain="sharedpref" path="omni_bridge_qr_session.xml"/>
     <exclude domain="sharedpref" path="bridge_offline_mesh_prefs.xml"/>
     <exclude domain="sharedpref" path="bridge_prefs.xml"/>
+    <exclude domain="sharedpref" path="bridge_settings.xml"/>
 </full-backup-content>

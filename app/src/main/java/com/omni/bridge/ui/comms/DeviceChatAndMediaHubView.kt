@@ -832,10 +832,11 @@ fun DeviceChatForwardAndExternalShareSheet(
         discoveredBtDevices.filter { it.deviceClass != com.omni.bridge.BtDeviceClassIcon.AUDIO }.forEach { bt ->
             val id = bt.peerDeviceId.ifBlank { bt.macAddress }
             if (id.isNotBlank() && !map.containsKey(id)) {
+                val rssiPart = if (bt.hasLiveRssi && bt.rssi < 0) " (${bt.rssi} dBm)" else ""
                 map[id] = ShareTargetOption(
                     peerId = id,
                     displayName = bt.name.ifBlank { bt.macAddress },
-                    statusLabel = "Available Nearby (Bluetooth ${bt.rssi} dBm) · Auto-Connect & Send",
+                    statusLabel = "Available Nearby (Bluetooth$rssiPart) · Auto-Connect & Send",
                     isConnected = false
                 )
             }

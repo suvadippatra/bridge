@@ -7,22 +7,33 @@ plugins {
 val rawAppVersionName: String =
   providers.gradleProperty("appVersionName")
     .orElse(providers.environmentVariable("APP_VERSION_NAME"))
-    .orElse("1.3.1")
+    .orElse("1.3.2")
     .get()
     .trim()
     .removePrefix("v")
 
+val explicitAppVersionCode: Int? =
+  providers.gradleProperty("appVersionCode")
+    .orElse(providers.environmentVariable("APP_VERSION_CODE"))
+    .orNull
+    ?.trim()
+    ?.toIntOrNull()
+
 fun computeVersionCode(versionName: String): Int {
+  val isPreRelease = versionName.contains('-')
   val core = versionName.substringBefore('-')
   val parts = core.split('.').mapNotNull { it.toIntOrNull() }
+  val stageOffset = if (isPreRelease) 1 else 500
   return when {
-    parts.size >= 3 -> (parts[0].coerceAtLeast(1) * 1_000_000) +
-      (parts[1].coerceIn(0, 999) * 1_000) +
-      (parts[2].coerceIn(0, 999))
-    parts.size == 2 -> (parts[0].coerceAtLeast(1) * 1_000_000) +
-      (parts[1].coerceIn(0, 999) * 1_000)
-    parts.size == 1 -> parts[0].coerceAtLeast(1) * 1_000_000
-    else -> 1_003_001
+    parts.size >= 3 -> (parts[0].coerceAtLeast(1) * 10_000_000) +
+      (parts[1].coerceIn(0, 99) * 100_000) +
+      (parts[2].coerceIn(0, 99) * 1_000) +
+      stageOffset
+    parts.size == 2 -> (parts[0].coerceAtLeast(1) * 10_000_000) +
+      (parts[1].coerceIn(0, 99) * 100_000) +
+      stageOffset
+    parts.size == 1 -> (parts[0].coerceAtLeast(1) * 10_000_000) + stageOffset
+    else -> 10_302_500
   }
 }
 
@@ -35,7 +46,7 @@ android {
     minSdk = 26
     targetSdk = 36
     versionName = rawAppVersionName
-    versionCode = computeVersionCode(rawAppVersionName)
+    versionCode = explicitAppVersionCode ?: computeVersionCode(rawAppVersionName)
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

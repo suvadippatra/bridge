@@ -136,7 +136,15 @@ internal class SynchronizedMediaPlayerController(
             },
             authHeadersProvider = { host ->
                 val fs = fileServerProvider() ?: routerProvider()?.fileAndStreamServer
-                fs?.buildAuthHeaders(host) ?: emptyMap()
+                val baseHeaders = fs?.buildAuthHeaders(host)?.toMutableMap() ?: mutableMapOf()
+                val guest = routerProvider()?.tempNearbyEngine?.state?.value?.activeGuestSession
+                if (guest != null &&
+                    guest.tempStreamGrant.isNotBlank() &&
+                    (guest.hostIp.equals(host, ignoreCase = true) || guest.hostIp.isBlank())
+                ) {
+                    baseHeaders["X-Temp-Auth"] = guest.tempStreamGrant
+                }
+                baseHeaders
             }
         )
         val created = ExoPlayer.Builder(context.applicationContext, renderersFactory)

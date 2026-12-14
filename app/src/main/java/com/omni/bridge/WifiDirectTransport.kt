@@ -27,7 +27,8 @@ data class WifiDirectPeerInfo(
     val deviceName: String,
     val peerDeviceId: String = "",
     val role: TopologyMode? = null,
-    val isBridgeVerified: Boolean = false
+    val isBridgeVerified: Boolean = false,
+    val lastSeenEpochMs: Long = System.currentTimeMillis()
 )
 
 /**
@@ -58,6 +59,7 @@ class WifiDirectTransport(
 
     private val dnsSdIdsByAddress = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val dnsSdNamesByAddress = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val dnsSdSeenAtByAddress = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     private val _discoveredBridgePeers = MutableStateFlow<List<WifiDirectPeerInfo>>(emptyList())
     val discoveredBridgePeers: StateFlow<List<WifiDirectPeerInfo>> = _discoveredBridgePeers.asStateFlow()
@@ -82,7 +84,7 @@ class WifiDirectTransport(
                     if (!hasP2pPermissions()) return
                     val ch = channel ?: return
                     manager?.requestPeers(ch) { peerList ->
-                        val devices = peerList?.deviceList?.toList().orEmpty()
+                        val devices = peerList?.deviceList?.filter(::isLiveWifiP2pDevice).orEmpty()
                         _discoveredPeers.value = devices
                         _status.value = _status.value.copy(discoveredPeerCount = devices.size)
                         publishDiscoveredBridgePeers()
@@ -120,41 +122,42 @@ class WifiDirectTransport(
         }
     }
 
-    private fun publishDiscoveredBridgePeers() {
-        val roles = _dnsSdRolesByAddress.value
-        val devices = _discoveredPeers.value
-        val mapped = devices.mapNotNull { dev ->
-            val addr = dev.deviceAddress?.uppercase()?.trim().orEmpty()
-            if (addr.isBlank()) return@mapNotNull null
-            val dnsRole = roles[addr]
-            val dnsId = dnsSdIdsByAddress[addr].orEmpty()
-            val dnsName = dnsSdNamesByAddress[addr]?.takeIf { it.isNotBlank() }
-                ?: dev.deviceName?.trim()?.takeIf { it.isNotBlank() }
-                ?: "Wi-Fi Direct Device"
-            WifiDirectPeerInfo(
-                deviceAddress = addr,
-                deviceName = dnsName,
-                peerDeviceId = dnsId,
-                role = dnsRole,
-                isBridgeVerified = dnsRole != null || dnsId.isNotBlank()
-            )
+    private fun publishDiscoveredBridgePeers(nowMs: Long = System.currentTimeMillis()) {
+        pruneStaleDnsSdCaches(nowMs)
+        val livePeers = buildLiveBridgePeers(
+            devices = _discoveredPeers.value,
+            rolesByAddress = _dnsSdRolesByAddress.value,
+            idsByAddress = dnsSdIdsByAddress,
+            namesByAddress = dnsSdNamesByAddress,
+            dnsSeenAtByAddress = dnsSdSeenAtByAddress,
+            nowMs = nowMs,
+            dnsTtlMs = DNS_SD_STALE_TTL_MS
+        )
+        _discoveredBridgePeers.value = livePeers
+    }
+
+    private fun pruneStaleDnsSdCaches(nowMs: Long = System.currentTimeMillis()) {
+        val expiredAddrs = dnsSdSeenAtByAddress.entries
+            .filter { (_, seenMs) -> nowMs - seenMs > DNS_SD_STALE_TTL_MS }
+            .map { it.key }
+        if (expiredAddrs.isNotEmpty()) {
+            expiredAddrs.forEach { addr ->
+                dnsSdSeenAtByAddress.remove(addr)
+                dnsSdIdsByAddress.remove(addr)
+                dnsSdNamesByAddress.remove(addr)
+            }
+            _dnsSdRolesByAddress.value = _dnsSdRolesByAddress.value - expiredAddrs.toSet()
         }
-        val dnsOnlyAddresses = (roles.keys + dnsSdIdsByAddress.keys).filter { addr ->
-            mapped.none { it.deviceAddress.equals(addr, ignoreCase = true) }
-        }
-        val extraFromDnsSd = dnsOnlyAddresses.map { addr ->
-            val role = roles[addr]
-            WifiDirectPeerInfo(
-                deviceAddress = addr,
-                deviceName = dnsSdNamesByAddress[addr]?.takeIf { it.isNotBlank() }
-                    ?: "Bridge ${role?.label ?: "Direct"}",
-                peerDeviceId = dnsSdIdsByAddress[addr].orEmpty(),
-                role = role,
-                isBridgeVerified = true
-            )
-        }
-        _discoveredBridgePeers.value = (mapped + extraFromDnsSd)
-            .sortedWith(compareByDescending<WifiDirectPeerInfo> { it.isBridgeVerified }.thenBy { it.deviceName.lowercase() })
+    }
+
+    private fun clearDiscoveredDiscoveryCaches() {
+        _discoveredPeers.value = emptyList()
+        _discoveredBridgePeers.value = emptyList()
+        _dnsSdRolesByAddress.value = emptyMap()
+        dnsSdIdsByAddress.clear()
+        dnsSdNamesByAddress.clear()
+        dnsSdSeenAtByAddress.clear()
+        _status.value = _status.value.copy(discoveredPeerCount = 0)
     }
 
     private val connectionInfoListener = WifiP2pManager.ConnectionInfoListener { info ->
@@ -209,6 +212,7 @@ class WifiDirectTransport(
     fun stop() {
         unregisterReceiver()
         clearDnsSdServices()
+        clearDiscoveredDiscoveryCaches()
         teardownGroup()
     }
 
@@ -461,6 +465,8 @@ class WifiDirectTransport(
         val ch = ensureChannelInitialized() ?: return onResult(false)
         if (!hasP2pPermissions()) return onResult(false)
 
+        clearDiscoveredDiscoveryCaches()
+
         runCatching {
             mgr.setDnsSdResponseListeners(
                 ch,
@@ -470,11 +476,13 @@ class WifiDirectTransport(
                         val roleStr = record["role"].orEmpty()
                         val role = runCatching { TopologyMode.valueOf(roleStr) }.getOrDefault(TopologyMode.HOST)
                         val addr = srcDevice?.deviceAddress?.uppercase()?.trim().orEmpty()
-                        if (addr.isNotBlank()) {
+                        if (addr.isNotBlank() && (srcDevice == null || isLiveWifiP2pDevice(srcDevice))) {
+                            val now = System.currentTimeMillis()
+                            dnsSdSeenAtByAddress[addr] = now
                             record["id"]?.trim()?.takeIf { it.isNotEmpty() }?.let { dnsSdIdsByAddress[addr] = it }
                             record["name"]?.trim()?.takeIf { it.isNotEmpty() }?.let { dnsSdNamesByAddress[addr] = it }
                             _dnsSdRolesByAddress.value = _dnsSdRolesByAddress.value + (addr to role)
-                            publishDiscoveredBridgePeers()
+                            publishDiscoveredBridgePeers(now)
                         }
                     }
                 }
@@ -628,6 +636,67 @@ class WifiDirectTransport(
         const val MAX_GROUP_OWNER_INTENT = 15
         const val HUB_GROUP_OWNER_INTENT = 14
         const val COMPANION_GROUP_OWNER_INTENT = 2
+        const val DNS_SD_STALE_TTL_MS = 25_000L
         private val GROUP_INFO_RETRY_DELAYS_MS = longArrayOf(300L, 400L, 500L, 500L, 500L, 500L)
+
+        fun isLiveWifiP2pDevice(device: WifiP2pDevice): Boolean {
+            return device.status == WifiP2pDevice.AVAILABLE ||
+                device.status == WifiP2pDevice.INVITED ||
+                device.status == WifiP2pDevice.CONNECTED
+        }
+
+        fun buildLiveBridgePeers(
+            devices: List<WifiP2pDevice>,
+            rolesByAddress: Map<String, TopologyMode>,
+            idsByAddress: Map<String, String>,
+            namesByAddress: Map<String, String>,
+            dnsSeenAtByAddress: Map<String, Long>,
+            nowMs: Long = System.currentTimeMillis(),
+            dnsTtlMs: Long = DNS_SD_STALE_TTL_MS
+        ): List<WifiDirectPeerInfo> {
+            val mapped = devices.filter(::isLiveWifiP2pDevice).mapNotNull { dev ->
+                val addr = dev.deviceAddress?.uppercase()?.trim().orEmpty()
+                if (addr.isBlank()) return@mapNotNull null
+                val dnsFresh = (dnsSeenAtByAddress[addr]?.let { nowMs - it <= dnsTtlMs }) == true
+                val dnsRole = if (dnsFresh) rolesByAddress[addr] else null
+                val dnsId = if (dnsFresh) idsByAddress[addr].orEmpty() else ""
+                val dnsName = (if (dnsFresh) namesByAddress[addr]?.takeIf { it.isNotBlank() } else null)
+                    ?: dev.deviceName?.trim()?.takeIf { it.isNotBlank() }
+                    ?: "Wi-Fi Direct Device"
+                WifiDirectPeerInfo(
+                    deviceAddress = addr,
+                    deviceName = dnsName,
+                    peerDeviceId = dnsId,
+                    role = dnsRole,
+                    isBridgeVerified = dnsRole != null || dnsId.isNotBlank(),
+                    lastSeenEpochMs = nowMs
+                )
+            }
+            val freshDnsOnly = (rolesByAddress.keys + idsByAddress.keys)
+                .map { it.uppercase().trim() }
+                .distinct()
+                .filter { addr ->
+                    val seenAt = dnsSeenAtByAddress[addr] ?: 0L
+                    (nowMs - seenAt) <= dnsTtlMs &&
+                        mapped.none { it.deviceAddress.equals(addr, ignoreCase = true) }
+                }
+                .map { addr ->
+                    val role = rolesByAddress[addr]
+                    WifiDirectPeerInfo(
+                        deviceAddress = addr,
+                        deviceName = namesByAddress[addr]?.takeIf { it.isNotBlank() }
+                            ?: "Bridge ${role?.label ?: "Direct"}",
+                        peerDeviceId = idsByAddress[addr].orEmpty(),
+                        role = role,
+                        isBridgeVerified = true,
+                        lastSeenEpochMs = dnsSeenAtByAddress[addr] ?: nowMs
+                    )
+                }
+            return (mapped + freshDnsOnly)
+                .sortedWith(
+                    compareByDescending<WifiDirectPeerInfo> { it.isBridgeVerified }
+                        .thenBy { it.deviceName.lowercase() }
+                )
+        }
     }
 }

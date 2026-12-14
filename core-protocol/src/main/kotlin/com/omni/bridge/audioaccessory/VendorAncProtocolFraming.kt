@@ -10,6 +10,7 @@ import java.util.UUID
 object VendorAncProtocolFraming {
 
     val RFCOMM_UUID: UUID = UUID.fromString("0000079A-D102-11E1-9B23-00025B00A5A5")
+    val SPP_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
     const val RFCOMM_CHANNEL_DEFAULT = 15
     const val FRAME_HEADER_BYTE: Byte = 0xAA.toByte()
 
@@ -386,4 +387,85 @@ object VendorAncProtocolFraming {
         val code = payload.firstOrNull()?.toInt()?.and(0xFF) ?: return false
         return code == 0x05 || code == 0x01
     }
+
+    enum class AncSetResponseStatus {
+        ACCEPTED,
+        NOT_IN_EAR,
+        REJECTED,
+        NO_RESPONSE
+    }
+
+    /**
+     * Builds ordered `CMD_ANC_SET (0x0404)` candidate payloads covering OPOv1 3-byte TLV
+     * `[0x01, 0x01, mode]`, dual-byte VENDOR_TL `[mode, subLevel]`, 2-byte `[0x01, mode]`,
+     * and legacy 1-byte `[mode]`.
+     */
+    fun buildAncSetCandidatePayloads(mode: AncMode): List<ByteArray> {
+        val subLevel: Byte = when (mode) {
+            AncMode.DEEP -> 0x03
+            AncMode.MODERATE -> 0x02
+            AncMode.LIGHT -> 0x01
+            AncMode.SMART -> 0x04
+            AncMode.TRANSPARENCY -> 0x02
+            AncMode.OFF -> 0x00
+        }
+        val m = mode.wireCode.toByte()
+        val list = mutableListOf(
+            byteArrayOf(0x01, 0x01, m),
+            byteArrayOf(m, subLevel),
+            byteArrayOf(0x01, m),
+            byteArrayOf(m)
+        )
+        if (mode == AncMode.OFF) {
+            list += byteArrayOf(0x01, 0x01, 0x00)
+        }
+        return list
+    }
+
+    fun evaluateAncSetResponse(frame: RealmeFrame?): AncSetResponseStatus {
+        if (frame == null) return AncSetResponseStatus.NO_RESPONSE
+        val payload = frame.payload
+        if (payload.isEmpty()) return AncSetResponseStatus.ACCEPTED
+        return when (payload[0]) {
+            ERR_OK -> AncSetResponseStatus.ACCEPTED
+            ERR_NOT_IN_EAR -> AncSetResponseStatus.NOT_IN_EAR
+            else -> AncSetResponseStatus.REJECTED
+        }
+    }
+
+    /**
+     * Decodes `CMD_ANC_STATE (0x810C)` or `PUSH_ANC (0x0204 03)` payloads across 2-byte, 3-byte
+     * (`[0x00, 0x01, mode]` or `[0x00, mode, subLevel]`), and 4-byte TLV (`[0x00, 0x01, 0x01, mode]`)
+     * variants. Returns null when the status byte indicates error or payload is malformed.
+     */
+    fun parseAncModeResponse(payload: ByteArray, isPushEvent: Boolean = false): AncMode? {
+        if (payload.size < 2) return null
+        if (!isPushEvent && payload[0] != ERR_OK) return null
+        if (isPushEvent && payload[0] != PUSH_ANC) return null
+
+        val rawCode: Int = when {
+            !isPushEvent && payload.size >= 4 &&
+                payload[1] == 0x01.toByte() && payload[2] == 0x01.toByte() ->
+                payload[3].toInt() and 0xFF
+            !isPushEvent && payload.size == 3 &&
+                (payload[1].toInt() and 0xFF) == 0x01 &&
+                (payload[2].toInt() and 0xFF) in ANC_NON_OFF_WIRE_CODES ->
+                payload[2].toInt() and 0xFF
+            !isPushEvent && payload.size == 3 &&
+                (payload[1].toInt() and 0xFF) == 0x01 &&
+                (payload[2].toInt() and 0xFF) == 0x00 ->
+                AncMode.OFF.wireCode
+            else -> payload[1].toInt() and 0xFF
+        }
+        if (rawCode == 0x00) return AncMode.OFF
+        return AncMode.entries.firstOrNull { it.wireCode == rawCode }
+    }
+
+    private val ANC_NON_OFF_WIRE_CODES = setOf(
+        AncMode.TRANSPARENCY.wireCode,
+        AncMode.LIGHT.wireCode,
+        AncMode.DEEP.wireCode,
+        AncMode.MODERATE.wireCode,
+        AncMode.SMART.wireCode
+    )
 }

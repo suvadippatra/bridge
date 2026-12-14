@@ -68,8 +68,9 @@ data class TempNearbyBeaconPacket(
     val title: String = "",
     val hostIp: String = "",
     val controlPort: Int = 45454,
-    val audioUdpPort: Int = 45455,
+    val audioUdpPort: Int = 45456,
     val quickShareUrl: String = "",
+    val hostCertFingerprint: String = "",
     val requiresPasscode: Boolean = false,
     val passcodeSalt: String = "",
     val passcodeDigestHex: String = "",
@@ -78,6 +79,27 @@ data class TempNearbyBeaconPacket(
 ) {
     companion object {
         const val MAGIC_HEADER = "BRIDGE_TEMP_V1"
+    }
+}
+
+@Serializable
+internal data class TempGuestControlSignal(
+    val magic: String = MAGIC,
+    val type: String,
+    val sessionId: String,
+    val senderDeviceId: String,
+    val senderName: String = "",
+    val passcodeProofHex: String = "",
+    val tempStreamGrant: String = "",
+    val packetPayloadJson: String = ""
+) {
+    companion object {
+        const val MAGIC = "BRIDGE_TEMP_CTRL_V1"
+        const val TYPE_JOIN = "JOIN"
+        const val TYPE_PING = "PING"
+        const val TYPE_LEAVE = "LEAVE"
+        const val TYPE_WELCOME = "WELCOME"
+        const val TYPE_RELAY = "RELAY"
     }
 }
 
@@ -91,6 +113,7 @@ data class DiscoveredTempBroadcast(
     val controlPort: Int,
     val audioUdpPort: Int,
     val quickShareUrl: String,
+    val hostCertFingerprint: String = "",
     val requiresPasscode: Boolean,
     val passcodeSalt: String,
     val passcodeDigestHex: String,
@@ -107,6 +130,7 @@ data class ActiveTempGuestSession(
     val kind: TempBroadcastKind,
     val title: String,
     val quickShareUrl: String = "",
+    val tempStreamGrant: String = "",
     val joinedAtMs: Long = System.currentTimeMillis()
 )
 
@@ -120,6 +144,7 @@ data class TempNearbyUiState(
     val activeSessionId: String = "",
     val discoveredBroadcasts: List<DiscoveredTempBroadcast> = emptyList(),
     val activeGuestSession: ActiveTempGuestSession? = null,
+    val connectedGuestCount: Int = 0,
     val statusNote: String = ""
 )
 
@@ -187,17 +212,32 @@ class TempNearbyBroadcastEngine(
     private val localIpv4Provider: () -> String,
     private val quickShareUrlProvider: () -> String = { "" },
     private val activeMemberCountProvider: () -> Int = { 1 },
-    private val isLowBatteryGatedProvider: () -> Boolean = { false }
+    private val isLowBatteryGatedProvider: () -> Boolean = { false },
+    private val localCertFingerprintProvider: () -> String = { "" },
+    private val onPinTempHostCert: (hostId: String, hostName: String, certFp: String) -> Unit = { _, _, _ -> },
+    private val onAllowedControlPacketReceived: (senderDeviceId: String, packet: ControlPacket) -> Unit = { _, _ -> }
 ) {
+    private data class VerifiedTempGuest(
+        val deviceId: String,
+        val ipAddress: String,
+        val lastSeenMs: Long
+    )
+
     private val _state = MutableStateFlow(TempNearbyUiState())
     val state: StateFlow<TempNearbyUiState> = _state.asStateFlow()
 
     private val discoveredMap = ConcurrentHashMap<String, DiscoveredTempBroadcast>()
     private val notifiedSessionIds = ConcurrentHashMap.newKeySet<String>()
+    private val verifiedGuestsByIp = ConcurrentHashMap<String, VerifiedTempGuest>()
 
     private var broadcastJob: Job? = null
     private var receiveSocket: DatagramSocket? = null
     private var receiveJob: Job? = null
+    private var hostControlSocket: DatagramSocket? = null
+    private var hostControlJob: Job? = null
+    private var guestControlSocket: DatagramSocket? = null
+    private var guestControlJob: Job? = null
+    private var guestKeepaliveJob: Job? = null
     private var pruneJob: Job? = null
     private var idleAutoOffJob: Job? = null
 
@@ -210,6 +250,26 @@ class TempNearbyBroadcastEngine(
     private var currentSalt: String = ""
     @Volatile
     private var currentDigestHex: String = ""
+    @Volatile
+    private var currentStreamGrant: String = ""
+    @Volatile
+    private var currentGuestPasscodeProofHex: String = ""
+
+    fun getVerifiedTempGuestIps(): Set<String> {
+        val now = System.currentTimeMillis()
+        verifiedGuestsByIp.entries.removeIf { now - it.value.lastSeenMs > GUEST_TTL_MS }
+        return verifiedGuestsByIp.keys.toSet()
+    }
+
+    fun isValidTempStreamGrant(candidate: String?): Boolean {
+        val expected = currentStreamGrant
+        val cleanCandidate = candidate?.trim().orEmpty()
+        if (!_state.value.isBroadcasting || expected.isBlank() || cleanCandidate.isBlank()) return false
+        return MessageDigest.isEqual(
+            expected.toByteArray(StandardCharsets.UTF_8),
+            cleanCandidate.toByteArray(StandardCharsets.UTF_8)
+        )
+    }
 
     fun startBroadcast(
         kind: TempBroadcastKind,
@@ -229,6 +289,8 @@ class TempNearbyBroadcastEngine(
         } else {
             ""
         }
+        currentStreamGrant = TempBroadcastPasscodeVerifier.generateSaltHex() + TempBroadcastPasscodeVerifier.generateSaltHex()
+        verifiedGuestsByIp.clear()
 
         _state.update {
             it.copy(
@@ -238,10 +300,12 @@ class TempNearbyBroadcastEngine(
                 passcodeEnabled = locked,
                 passcode = cleanPasscode,
                 activeSessionId = sessionId,
+                connectedGuestCount = 0,
                 statusNote = if (locked) "Broadcasting ${kind.label} (Locked)" else "Broadcasting ${kind.label}"
             )
         }
 
+        startHostControlRelayLoop()
         startUdpBroadcastLoop()
         startBleTempAdvertising(kind, locked)
         scheduleIdleAutoOff()
@@ -260,13 +324,20 @@ class TempNearbyBroadcastEngine(
     fun stopBroadcast() {
         broadcastJob?.cancel()
         broadcastJob = null
+        hostControlJob?.cancel()
+        hostControlJob = null
+        runCatching { hostControlSocket?.close() }
+        hostControlSocket = null
         stopBleTempAdvertising()
         currentSalt = ""
         currentDigestHex = ""
+        currentStreamGrant = ""
+        verifiedGuestsByIp.clear()
         _state.update {
             it.copy(
                 isBroadcasting = false,
                 activeSessionId = "",
+                connectedGuestCount = 0,
                 statusNote = if (it.isReceiving) "Listening for nearby broadcasts" else ""
             )
         }
@@ -336,6 +407,16 @@ class TempNearbyBroadcastEngine(
                 return Result.failure(IllegalArgumentException("Incorrect passcode"))
             }
         }
+        currentGuestPasscodeProofHex = if (broadcast.requiresPasscode) {
+            TempBroadcastPasscodeVerifier.computeDigestHex(broadcast.passcodeSalt, enteredPasscode)
+        } else {
+            ""
+        }
+        if (broadcast.hostCertFingerprint.isNotBlank()) {
+            runCatching {
+                onPinTempHostCert(broadcast.senderDeviceId, broadcast.senderName, broadcast.hostCertFingerprint)
+            }
+        }
         val guest = ActiveTempGuestSession(
             sessionId = broadcast.sessionId,
             hostDeviceId = broadcast.senderDeviceId,
@@ -352,10 +433,32 @@ class TempNearbyBroadcastEngine(
             )
         }
         cancelAvailableNotification()
+        if (broadcast.hostIp.isNotBlank()) {
+            startGuestControlRelayLoop(broadcast)
+        }
         return Result.success(guest)
     }
 
     fun leaveGuestSession() {
+        val active = _state.value.activeGuestSession
+        if (active != null && active.hostIp.isNotBlank()) {
+            sendGuestControlSignal(
+                hostIp = active.hostIp,
+                signal = TempGuestControlSignal(
+                    type = TempGuestControlSignal.TYPE_LEAVE,
+                    sessionId = active.sessionId,
+                    senderDeviceId = localDeviceId,
+                    senderName = localDeviceNameProvider()
+                )
+            )
+        }
+        guestKeepaliveJob?.cancel()
+        guestKeepaliveJob = null
+        guestControlJob?.cancel()
+        guestControlJob = null
+        runCatching { guestControlSocket?.close() }
+        guestControlSocket = null
+        currentGuestPasscodeProofHex = ""
         _state.update {
             it.copy(
                 activeGuestSession = null,
@@ -373,6 +476,49 @@ class TempNearbyBroadcastEngine(
         stopBroadcast()
         stopReceiving()
         leaveGuestSession()
+    }
+
+    fun relayControlPacketToTempGuests(packet: ControlPacket) {
+        val snapshot = _state.value
+        if (!snapshot.isBroadcasting) return
+        if (!TempPrivacySandbox.isPacketAllowedForTempGuest(packet)) return
+        val guestIps = getVerifiedTempGuestIps()
+        if (guestIps.isEmpty()) return
+        val encodedPacket = PacketCodec.encodePacket(packet)
+        val signal = TempGuestControlSignal(
+            type = TempGuestControlSignal.TYPE_RELAY,
+            sessionId = snapshot.activeSessionId,
+            senderDeviceId = localDeviceId,
+            senderName = localDeviceNameProvider().ifBlank { Build.MODEL },
+            packetPayloadJson = encodedPacket
+        )
+        val bytes = PacketCodec.json.encodeToString(signal).toByteArray(StandardCharsets.UTF_8)
+        scope.launch(Dispatchers.IO) {
+            val sock = hostControlSocket ?: return@launch
+            guestIps.forEach { ip ->
+                runCatching {
+                    sock.send(DatagramPacket(bytes, bytes.size, InetAddress.getByName(ip), TEMP_CONTROL_UDP_PORT))
+                }
+            }
+        }
+    }
+
+    internal fun handleIncomingTempRelayEnvelopeForTest(
+        expectedHostId: String,
+        rawSignalJson: String
+    ): ControlPacket? {
+        val signal = runCatching {
+            PacketCodec.json.decodeFromString<TempGuestControlSignal>(rawSignalJson)
+        }.getOrNull() ?: return null
+        if (signal.magic != TempGuestControlSignal.MAGIC ||
+            signal.type != TempGuestControlSignal.TYPE_RELAY ||
+            !signal.senderDeviceId.equals(expectedHostId, ignoreCase = true)
+        ) {
+            return null
+        }
+        val packet = PacketCodec.decodePacket(signal.packetPayloadJson)
+        if (!TempPrivacySandbox.isPacketAllowedForTempGuest(packet)) return null
+        return packet
     }
 
     private fun scheduleIdleAutoOff() {
@@ -403,17 +549,18 @@ class TempNearbyBroadcastEngine(
                         kind = snapshot.broadcastKind,
                         title = snapshot.broadcastTitle,
                         hostIp = hostIp,
-                        controlPort = 45454,
-                        audioUdpPort = 45455,
+                        controlPort = TEMP_CONTROL_UDP_PORT,
+                        audioUdpPort = 45456,
                         quickShareUrl = if (snapshot.broadcastKind == TempBroadcastKind.QUICK_SHARE) {
                             quickShareUrlProvider()
                         } else {
                             ""
                         },
+                        hostCertFingerprint = localCertFingerprintProvider(),
                         requiresPasscode = snapshot.passcodeEnabled,
                         passcodeSalt = currentSalt,
                         passcodeDigestHex = currentDigestHex,
-                        memberCount = activeMemberCountProvider().coerceAtLeast(1),
+                        memberCount = (activeMemberCountProvider() + getVerifiedTempGuestIps().size).coerceAtLeast(1),
                         timestampMs = System.currentTimeMillis()
                     )
                     val bytes = PacketCodec.json.encodeToString(beacon).toByteArray(StandardCharsets.UTF_8)
@@ -429,6 +576,180 @@ class TempNearbyBroadcastEngine(
                 Log.w(TAG, "Temp UDP broadcast loop stopped: ${t.message}")
             } finally {
                 runCatching { socket?.close() }
+            }
+        }
+    }
+
+    private fun startHostControlRelayLoop() {
+        hostControlJob?.cancel()
+        runCatching { hostControlSocket?.close() }
+        hostControlJob = scope.launch(Dispatchers.IO) {
+            try {
+                val sock = DatagramSocket(null).apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(TEMP_CONTROL_UDP_PORT))
+                    soTimeout = 3_000
+                }
+                hostControlSocket = sock
+                val buf = ByteArray(16_384)
+                while (isActive && _state.value.isBroadcasting) {
+                    val pkt = DatagramPacket(buf, buf.size)
+                    try {
+                        sock.receive(pkt)
+                        val senderIp = pkt.address?.hostAddress.orEmpty()
+                        if (senderIp.isBlank()) continue
+                        val jsonText = String(pkt.data, pkt.offset, pkt.length, StandardCharsets.UTF_8)
+                        val signal = runCatching {
+                            PacketCodec.json.decodeFromString<TempGuestControlSignal>(jsonText)
+                        }.getOrNull() ?: continue
+                        if (signal.magic != TempGuestControlSignal.MAGIC) continue
+                        val snapshot = _state.value
+                        if (signal.sessionId != snapshot.activeSessionId) continue
+                        when (signal.type) {
+                            TempGuestControlSignal.TYPE_JOIN, TempGuestControlSignal.TYPE_PING -> {
+                                val authOk = !snapshot.passcodeEnabled || (
+                                    currentDigestHex.isNotBlank() &&
+                                        MessageDigest.isEqual(
+                                            signal.passcodeProofHex.lowercase().toByteArray(StandardCharsets.UTF_8),
+                                            currentDigestHex.lowercase().toByteArray(StandardCharsets.UTF_8)
+                                        )
+                                    )
+                                if (!authOk) continue
+                                verifiedGuestsByIp[senderIp] = VerifiedTempGuest(
+                                    deviceId = signal.senderDeviceId,
+                                    ipAddress = senderIp,
+                                    lastSeenMs = System.currentTimeMillis()
+                                )
+                                _state.update { it.copy(connectedGuestCount = verifiedGuestsByIp.size) }
+                                if (signal.type == TempGuestControlSignal.TYPE_JOIN) {
+                                    val welcome = TempGuestControlSignal(
+                                        type = TempGuestControlSignal.TYPE_WELCOME,
+                                        sessionId = snapshot.activeSessionId,
+                                        senderDeviceId = localDeviceId,
+                                        senderName = localDeviceNameProvider().ifBlank { Build.MODEL },
+                                        tempStreamGrant = currentStreamGrant
+                                    )
+                                    val welcomeBytes = PacketCodec.json.encodeToString(welcome).toByteArray(StandardCharsets.UTF_8)
+                                    runCatching {
+                                        sock.send(DatagramPacket(welcomeBytes, welcomeBytes.size, pkt.address, pkt.port))
+                                    }
+                                }
+                            }
+                            TempGuestControlSignal.TYPE_LEAVE -> {
+                                verifiedGuestsByIp.remove(senderIp)
+                                _state.update { it.copy(connectedGuestCount = verifiedGuestsByIp.size) }
+                            }
+                        }
+                    } catch (_: java.net.SocketTimeoutException) {
+                        val now = System.currentTimeMillis()
+                        if (verifiedGuestsByIp.entries.removeIf { now - it.value.lastSeenMs > GUEST_TTL_MS }) {
+                            _state.update { it.copy(connectedGuestCount = verifiedGuestsByIp.size) }
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Temp Host control relay loop stopped: ${t.message}")
+            } finally {
+                runCatching { hostControlSocket?.close() }
+                hostControlSocket = null
+            }
+        }
+    }
+
+    private fun startGuestControlRelayLoop(broadcast: DiscoveredTempBroadcast) {
+        guestControlJob?.cancel()
+        guestKeepaliveJob?.cancel()
+        runCatching { guestControlSocket?.close() }
+        guestControlJob = scope.launch(Dispatchers.IO) {
+            try {
+                val sock = DatagramSocket().apply { soTimeout = 3_000 }
+                guestControlSocket = sock
+                val hostAddr = InetAddress.getByName(broadcast.hostIp)
+                val joinSignal = TempGuestControlSignal(
+                    type = TempGuestControlSignal.TYPE_JOIN,
+                    sessionId = broadcast.sessionId,
+                    senderDeviceId = localDeviceId,
+                    senderName = localDeviceNameProvider().ifBlank { Build.MODEL },
+                    passcodeProofHex = currentGuestPasscodeProofHex
+                )
+                val joinBytes = PacketCodec.json.encodeToString(joinSignal).toByteArray(StandardCharsets.UTF_8)
+                runCatching {
+                    sock.send(DatagramPacket(joinBytes, joinBytes.size, hostAddr, TEMP_CONTROL_UDP_PORT))
+                }
+
+                guestKeepaliveJob = scope.launch(Dispatchers.IO) {
+                    while (isActive && _state.value.activeGuestSession?.sessionId == broadcast.sessionId) {
+                        delay(GUEST_KEEPALIVE_MS)
+                        val ping = TempGuestControlSignal(
+                            type = TempGuestControlSignal.TYPE_PING,
+                            sessionId = broadcast.sessionId,
+                            senderDeviceId = localDeviceId,
+                            senderName = localDeviceNameProvider().ifBlank { Build.MODEL },
+                            passcodeProofHex = currentGuestPasscodeProofHex
+                        )
+                        val pingBytes = PacketCodec.json.encodeToString(ping).toByteArray(StandardCharsets.UTF_8)
+                        runCatching {
+                            sock.send(DatagramPacket(pingBytes, pingBytes.size, hostAddr, TEMP_CONTROL_UDP_PORT))
+                        }
+                    }
+                }
+
+                val buf = ByteArray(16_384)
+                while (isActive && _state.value.activeGuestSession?.sessionId == broadcast.sessionId) {
+                    val pkt = DatagramPacket(buf, buf.size)
+                    try {
+                        sock.receive(pkt)
+                        val sourceIp = pkt.address?.hostAddress.orEmpty()
+                        if (broadcast.hostIp.isNotBlank() && sourceIp != broadcast.hostIp) continue
+                        val jsonText = String(pkt.data, pkt.offset, pkt.length, StandardCharsets.UTF_8)
+                        val signal = runCatching {
+                            PacketCodec.json.decodeFromString<TempGuestControlSignal>(jsonText)
+                        }.getOrNull() ?: continue
+                        if (signal.magic != TempGuestControlSignal.MAGIC ||
+                            signal.sessionId != broadcast.sessionId
+                        ) {
+                            continue
+                        }
+                        when (signal.type) {
+                            TempGuestControlSignal.TYPE_WELCOME -> {
+                                if (signal.tempStreamGrant.isNotBlank()) {
+                                    _state.update { st ->
+                                        val cur = st.activeGuestSession
+                                        if (cur?.sessionId == broadcast.sessionId) {
+                                            st.copy(activeGuestSession = cur.copy(tempStreamGrant = signal.tempStreamGrant))
+                                        } else st
+                                    }
+                                }
+                            }
+                            TempGuestControlSignal.TYPE_RELAY -> {
+                                val decoded = PacketCodec.decodePacket(signal.packetPayloadJson)
+                                if (TempPrivacySandbox.isPacketAllowedForTempGuest(decoded)) {
+                                    onAllowedControlPacketReceived(signal.senderDeviceId, decoded)
+                                }
+                            }
+                        }
+                    } catch (_: java.net.SocketTimeoutException) {
+                        // Normal receive poll timeout
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Temp Guest control relay stopped: ${t.message}")
+            } finally {
+                guestKeepaliveJob?.cancel()
+                guestKeepaliveJob = null
+                runCatching { guestControlSocket?.close() }
+                guestControlSocket = null
+            }
+        }
+    }
+
+    private fun sendGuestControlSignal(hostIp: String, signal: TempGuestControlSignal) {
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val bytes = PacketCodec.json.encodeToString(signal).toByteArray(StandardCharsets.UTF_8)
+                DatagramSocket().use { sock ->
+                    sock.send(DatagramPacket(bytes, bytes.size, InetAddress.getByName(hostIp), TEMP_CONTROL_UDP_PORT))
+                }
             }
         }
     }
@@ -466,6 +787,7 @@ class TempNearbyBroadcastEngine(
                             controlPort = beacon.controlPort,
                             audioUdpPort = beacon.audioUdpPort,
                             quickShareUrl = beacon.quickShareUrl,
+                            hostCertFingerprint = beacon.hostCertFingerprint,
                             requiresPasscode = beacon.requiresPasscode,
                             passcodeSalt = beacon.passcodeSalt,
                             passcodeDigestHex = beacon.passcodeDigestHex,
@@ -733,8 +1055,11 @@ class TempNearbyBroadcastEngine(
     companion object {
         private const val TAG = "TempNearbyBroadcast"
         const val TEMP_BEACON_UDP_PORT = 45991
+        const val TEMP_CONTROL_UDP_PORT = 45992
         const val BEACON_INTERVAL_MS = 2_500L
         const val STALE_BEACON_TTL_MS = 12_000L
+        const val GUEST_KEEPALIVE_MS = 15_000L
+        const val GUEST_TTL_MS = 60_000L
         const val IDLE_AUTO_OFF_MS = 30L * 60L * 1000L
         const val TEMP_NOTIFICATION_CHANNEL_ID = "bridge_temp_nearby_broadcasts"
         const val TEMP_NOTIFICATION_ID = 4912
