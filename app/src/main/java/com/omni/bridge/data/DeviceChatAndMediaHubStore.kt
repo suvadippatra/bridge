@@ -150,7 +150,12 @@ class DeviceChatAndMediaHubStore(
     private val connectedPeerResolver: (String) -> PeerDeviceState?,
     private val fileServerProvider: () -> RemoteFileAndStreamServer,
     private val onSendPacket: (ControlPacket, String?) -> Boolean,
-    private val onTriggerContinuousDiscoveryForOfflineTarget: (String) -> Unit
+    private val onTriggerContinuousDiscoveryForOfflineTarget: (String) -> Unit,
+    private val autoSwitchWifiForFilesProvider: () -> Boolean = { true },
+    private val autoDownloadIncomingFilesProvider: () -> Boolean = { true },
+    private val onRequestInstantWifiForPeer: (String) -> Unit = {},
+    private val onAcquireChatWifiLease: (peerId: String, initialTransport: TransportType) -> Unit = { _, _ -> },
+    private val onReleaseChatWifiLease: (peerId: String) -> Unit = {}
 ) {
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -336,46 +341,89 @@ class DeviceChatAndMediaHubStore(
             }
             val server = fileServerProvider()
             server.startServer()
-            val localIp = server.state.value.boundIpAddress ?: RemoteFileAndStreamServer.resolveLocalHighSpeedIpv4()
-            val proxyUrl = if (!localIp.isNullOrBlank()) {
-                server.registerProxyUri(Uri.fromFile(localFile), localIp) ?: ""
-            } else ""
 
-            val packet = ControlPacket.DirectChatMessagePacket(
-                messageId = item.messageId,
-                senderDeviceId = item.senderDeviceId,
-                senderName = item.senderName,
-                targetDeviceId = item.peerDeviceId,
-                timestampMs = item.timestampMs,
-                kind = item.kind.name,
-                textBody = item.textBody,
-                fileName = item.fileName,
-                mimeType = item.mimeType,
-                fileSizeBytes = item.fileSizeBytes,
-                voiceDurationMs = item.voiceDurationMs,
-                remotePath = localFile.absolutePath,
-                downloadUrl = proxyUrl,
-                forwardedFromDeviceName = item.forwardedFromDeviceName
-            )
-            onSendPacket(packet, item.peerDeviceId)
+            var livePeer = connectedPeerResolver(item.peerDeviceId) ?: peer
+            val initialTransport = livePeer.activeTransport
+            var peerIp = livePeer.ipAddress?.takeIf { it.isNotBlank() }
+            var acquiredChatWifiLease = false
 
-            val peerIp = peer.ipAddress?.takeIf { it.isNotBlank() }
-            val peerPort = if (peer.httpStreamPort > 0) peer.httpStreamPort else RemoteFileAndStreamServer.HTTP_PORT
-            if (peerIp != null) {
-                val res = server.uploadFile(
-                    peerHost = peerIp,
-                    peerPort = peerPort,
-                    remoteTargetDir = "ChatMedia",
-                    localFile = localFile,
-                    explicitFileName = item.fileName,
-                    onProgressBytes = { sent ->
-                        val frac = if (item.fileSizeBytes > 0L) (sent.toFloat() / item.fileSizeBytes.toFloat()).coerceIn(0.05f, 0.99f) else 0.5f
-                        upsertItem(item.peerDeviceId, item.copy(status = DeviceChatDeliveryStatus.SENDING, progressFraction = frac))
+            // Instant BT -> Wi-Fi escalation for Chat files when enabled and currently on Bluetooth-only link
+            if (peerIp == null && autoSwitchWifiForFilesProvider()) {
+                acquiredChatWifiLease = true
+                onAcquireChatWifiLease(item.peerDeviceId, initialTransport)
+                _state.update {
+                    it.copy(statusBannerText = "Switching to Wi-Fi to send ${item.fileName}...")
+                }
+                upsertItem(item.peerDeviceId, item.copy(status = DeviceChatDeliveryStatus.SENDING, progressFraction = 0.08f))
+                runCatching { onRequestInstantWifiForPeer(item.peerDeviceId) }
+                var waitedMs = 0L
+                while (waitedMs < WIFI_ESCALATION_WAIT_TIMEOUT_MS) {
+                    delay(250L)
+                    waitedMs += 250L
+                    val refreshed = connectedPeerResolver(item.peerDeviceId)
+                    val refreshedIp = refreshed?.ipAddress?.takeIf { it.isNotBlank() }
+                    if (refreshed != null && refreshedIp != null) {
+                        livePeer = refreshed
+                        peerIp = refreshedIp
+                        break
                     }
+                }
+            }
+
+            val peerPort = if (livePeer.httpStreamPort > 0) livePeer.httpStreamPort else RemoteFileAndStreamServer.HTTP_PORT
+            try {
+                val localIp = server.state.value.boundIpAddress ?: RemoteFileAndStreamServer.resolveLocalHighSpeedIpv4()
+                val proxyUrl = if (!localIp.isNullOrBlank()) {
+                    server.registerProxyUri(Uri.fromFile(localFile), localIp) ?: ""
+                } else ""
+
+                val packet = ControlPacket.DirectChatMessagePacket(
+                    messageId = item.messageId,
+                    senderDeviceId = item.senderDeviceId,
+                    senderName = item.senderName,
+                    targetDeviceId = item.peerDeviceId,
+                    timestampMs = item.timestampMs,
+                    kind = item.kind.name,
+                    textBody = item.textBody,
+                    fileName = item.fileName,
+                    mimeType = item.mimeType,
+                    fileSizeBytes = item.fileSizeBytes,
+                    voiceDurationMs = item.voiceDurationMs,
+                    remotePath = localFile.absolutePath,
+                    downloadUrl = proxyUrl,
+                    forwardedFromDeviceName = item.forwardedFromDeviceName
                 )
-                if (res.isSuccess) {
-                    upsertItem(item.peerDeviceId, item.copy(status = DeviceChatDeliveryStatus.READY, progressFraction = 1f))
-                    return@launch
+                onSendPacket(packet, item.peerDeviceId)
+
+                if (peerIp != null) {
+                    val res = server.uploadFile(
+                        peerHost = peerIp,
+                        peerPort = peerPort,
+                        remoteTargetDir = "ChatMedia",
+                        localFile = localFile,
+                        explicitFileName = item.fileName,
+                        onProgressBytes = { sent ->
+                            val frac = if (item.fileSizeBytes > 0L) (sent.toFloat() / item.fileSizeBytes.toFloat()).coerceIn(0.05f, 0.99f) else 0.5f
+                            upsertItem(item.peerDeviceId, item.copy(status = DeviceChatDeliveryStatus.SENDING, progressFraction = frac))
+                        }
+                    )
+                    if (res.isSuccess) {
+                        upsertItem(item.peerDeviceId, item.copy(status = DeviceChatDeliveryStatus.READY, progressFraction = 1f))
+                        _state.update {
+                            it.copy(
+                                statusBannerText = if (acquiredChatWifiLease) {
+                                    "Sent ${item.fileName} over Wi-Fi · returning to Bluetooth"
+                                } else {
+                                    "Sent ${item.fileName} over Wi-Fi"
+                                }
+                            )
+                        }
+                        return@launch
+                    }
+                }
+            } finally {
+                if (acquiredChatWifiLease) {
+                    onReleaseChatWifiLease(item.peerDeviceId)
                 }
             }
 
@@ -395,7 +443,7 @@ class DeviceChatAndMediaHubStore(
                     upsertItem(item.peerDeviceId, item.copy(status = DeviceChatDeliveryStatus.QUEUED_OFFLINE, progressFraction = 0f))
                 }
             } else {
-                // Queue via file server for Wi-Fi elevation if > 4 MB on Bluetooth-only
+                // Queue via file server for Wi-Fi elevation if > 4 MB and Wi-Fi handover did not finish yet
                 server.enqueueOrSendUriToPeer(
                     peerId = item.peerDeviceId,
                     peerName = peerDisplayName,
@@ -406,7 +454,10 @@ class DeviceChatAndMediaHubStore(
                     destinationDir = "ChatMedia",
                     onSendBtPacket = { pkt -> onSendPacket(pkt, item.peerDeviceId) }
                 )
-                upsertItem(item.peerDeviceId, item.copy(status = DeviceChatDeliveryStatus.READY, progressFraction = 1f))
+                upsertItem(item.peerDeviceId, item.copy(status = DeviceChatDeliveryStatus.QUEUED_OFFLINE, progressFraction = 0f))
+                _state.update {
+                    it.copy(statusBannerText = "Queued '${item.fileName}' — will auto-send as soon as Wi-Fi connects")
+                }
             }
         }
     }
@@ -527,6 +578,41 @@ class DeviceChatAndMediaHubStore(
         }
     }
 
+    private fun finalizeDownloadedIncomingItem(
+        threadPeerId: String,
+        item: DeviceChatItem,
+        localFile: File
+    ) {
+        val readyItem = item.copy(
+            localFilePath = localFile.absolutePath,
+            status = DeviceChatDeliveryStatus.READY,
+            progressFraction = 1f
+        )
+        upsertItem(threadPeerId, readyItem)
+        if (autoDownloadIncomingFilesProvider()) {
+            saveItemToPublicDownloads(readyItem)
+        }
+        onSendPacket(
+            ControlPacket.ChatTransferCompleteAckPacket(
+                messageId = item.messageId,
+                senderDeviceId = threadPeerId,
+                receiverDeviceId = localDeviceIdProvider(),
+                fileName = item.fileName,
+                savedLocally = true
+            ),
+            threadPeerId
+        )
+        onReleaseChatWifiLease(threadPeerId)
+        postIncomingChatHubNotification(readyItem, isSilentUpdate = true)
+    }
+
+    fun onIncomingTransferCompleteAck(packet: ControlPacket.ChatTransferCompleteAckPacket) {
+        val peerId = packet.receiverDeviceId.ifBlank { packet.senderDeviceId }.trim()
+        if (peerId.isNotEmpty()) {
+            onReleaseChatWifiLease(peerId)
+        }
+    }
+
     private fun autoDownloadIncomingChatMedia(
         threadPeerId: String,
         item: DeviceChatItem,
@@ -535,60 +621,54 @@ class DeviceChatAndMediaHubStore(
         peerHttpPort: Int
     ) {
         scope.launch(Dispatchers.IO) {
-            // Check if the sender's upload already placed it in Downloads/Bridge or Downloads/Bridge/ChatMedia
             val dlRoot = RemoteFileAndStreamServer.defaultDownloadsDirectory(context)
             val candidates = listOf(
                 destinationFile,
                 File(File(dlRoot, "ChatMedia"), destinationFile.name),
                 File(dlRoot, destinationFile.name)
             )
-            for (waitStep in 0..8) {
+            var lastPullAttemptStep = -3
+            for (waitStep in 0..24) {
                 val found = candidates.firstOrNull { it.exists() && (item.fileSizeBytes <= 0L || it.length() >= item.fileSizeBytes) }
                 if (found != null) {
                     if (found.absolutePath != destinationFile.absolutePath) {
                         runCatching { found.copyTo(destinationFile, overwrite = true) }
                     }
                     val finalFile = if (destinationFile.exists()) destinationFile else found
-                    val readyItem = item.copy(
-                        localFilePath = finalFile.absolutePath,
-                        status = DeviceChatDeliveryStatus.READY,
-                        progressFraction = 1f
-                    )
-                    upsertItem(threadPeerId, readyItem)
-                    postIncomingChatHubNotification(readyItem, isSilentUpdate = true)
+                    finalizeDownloadedIncomingItem(threadPeerId, item, finalFile)
                     return@launch
                 }
-                if (waitStep == 1 && !peerIp.isNullOrBlank() && item.remotePath.isNotBlank()) {
+
+                // Dynamically re-resolve peer IP on each tick so if the sender auto-switched
+                // from Bluetooth to Wi-Fi right as the file was sent, we immediately pull over Wi-Fi!
+                val livePeer = connectedPeerResolver(threadPeerId)
+                val resolvedIp = livePeer?.ipAddress?.takeIf { it.isNotBlank() }
+                    ?: peerIp?.takeIf { it.isNotBlank() }
+                val resolvedPort = livePeer?.httpStreamPort?.takeIf { it > 0 } ?: peerHttpPort
+
+                if (!resolvedIp.isNullOrBlank() &&
+                    item.remotePath.isNotBlank() &&
+                    (waitStep - lastPullAttemptStep) >= 3
+                ) {
+                    lastPullAttemptStep = waitStep
                     val dlRes = fileServerProvider().downloadFile(
-                        peerHost = peerIp,
-                        peerPort = peerHttpPort,
+                        peerHost = resolvedIp,
+                        peerPort = resolvedPort,
                         remotePath = item.remotePath,
                         destinationFile = destinationFile
                     )
-                    if (dlRes.isSuccess && destinationFile.exists()) {
-                        val readyItem = item.copy(
-                            localFilePath = destinationFile.absolutePath,
-                            status = DeviceChatDeliveryStatus.READY,
-                            progressFraction = 1f
-                        )
-                        upsertItem(threadPeerId, readyItem)
-                        postIncomingChatHubNotification(readyItem, isSilentUpdate = true)
+                    if (dlRes.isSuccess && destinationFile.exists() && destinationFile.length() > 0L) {
+                        finalizeDownloadedIncomingItem(threadPeerId, item, destinationFile)
                         return@launch
                     }
                 }
-                delay(450L)
+                delay(500L)
             }
 
             // Final check or Bluetooth request fallback
             val finalFound = candidates.firstOrNull { it.exists() && it.length() > 0L }
             if (finalFound != null) {
-                val readyItem = item.copy(
-                    localFilePath = finalFound.absolutePath,
-                    status = DeviceChatDeliveryStatus.READY,
-                    progressFraction = 1f
-                )
-                upsertItem(threadPeerId, readyItem)
-                postIncomingChatHubNotification(readyItem, isSilentUpdate = true)
+                finalizeDownloadedIncomingItem(threadPeerId, item, finalFound)
             } else if (item.remotePath.isNotBlank() && item.fileSizeBytes <= RemoteFileAndStreamServer.MAX_BT_SMALL_FILE_BYTES) {
                 onSendPacket(
                     ControlPacket.BtSmallFileTransferPacket(
@@ -688,7 +768,7 @@ class DeviceChatAndMediaHubStore(
 
         val builder = NotificationCompat.Builder(appContext, CHAT_HUB_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification_bridge)
-            .setColor(0xFF4F46E5.toInt())
+            .setColor(com.omni.bridge.ui.theme.NotificationThemeResolver.resolveAccentArgb(appContext))
             .setSubText("Direct Chat")
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
@@ -790,13 +870,7 @@ class DeviceChatAndMediaHubStore(
                 it.fileName.equals(fileName, ignoreCase = true) &&
                     (it.status == DeviceChatDeliveryStatus.DOWNLOADING || it.localFilePath.isBlank())
             }.forEach { item ->
-                val readyItem = item.copy(
-                    localFilePath = savedFile.absolutePath,
-                    status = DeviceChatDeliveryStatus.READY,
-                    progressFraction = 1f
-                )
-                upsertItem(peerId, readyItem)
-                postIncomingChatHubNotification(readyItem, isSilentUpdate = true)
+                finalizeDownloadedIncomingItem(peerId, item, savedFile)
             }
         }
     }
@@ -1142,6 +1216,7 @@ class DeviceChatAndMediaHubStore(
         private const val PREFS_NAME = "bridge_device_chat_hub"
         private const val KEY_THREADS_JSON = "threads_by_peer_json"
         private const val MAX_ITEMS_PER_PEER = 150
+        const val WIFI_ESCALATION_WAIT_TIMEOUT_MS = 12_000L
         const val CHAT_HUB_CHANNEL_ID = "bridge_chat_hub_channel"
         const val CHAT_HUB_NOTIFICATION_BASE_ID = 7900
 

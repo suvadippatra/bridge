@@ -282,8 +282,17 @@ class StreamTouchInjector(
 
     private fun hypot(pxX: Float, py: Float): Float = kotlin.math.hypot(pxX, py)
 
+    fun onCursorWake(): Boolean =
+        cursorController?.wakeCursor() ?: false
+
+    fun onCursorHide(): Boolean =
+        cursorController?.hideCursorNow() ?: false
+
     fun onCursorMove(dxPx: Float, dyPx: Float): Boolean =
         cursorController?.moveCursorBy(dxPx, dyPx) ?: false
+
+    fun onCursorMoveDp(dxDp: Float, dyDp: Float): Boolean =
+        cursorController?.moveCursorByDp(dxDp, dyDp) ?: false
 
     fun onCursorClick(button: String = "left"): Boolean =
         cursorController?.dispatchCursorClick(button) ?: false
@@ -291,8 +300,17 @@ class StreamTouchInjector(
     fun onCursorDrag(phase: String, dxPx: Float = 0f, dyPx: Float = 0f): Boolean =
         cursorController?.dispatchCursorDrag(phase, dxPx, dyPx) ?: false
 
+    fun onCursorDragDp(phase: String, dxDp: Float = 0f, dyDp: Float = 0f): Boolean =
+        cursorController?.dispatchCursorDragDp(phase, dxDp, dyDp) ?: false
+
     fun onTrackpadScroll(phase: String, dxPx: Float, dyPx: Float): Boolean =
         cursorController?.dispatchTrackpadScroll(phase, dxPx, dyPx) ?: false
+
+    fun onTrackpadScrollDp(phase: String, dxDp: Float, dyDp: Float): Boolean =
+        cursorController?.dispatchTrackpadScrollDp(phase, dxDp, dyDp) ?: false
+
+    fun onTrackpadFlingDp(flingDxDp: Float, flingDyDp: Float): Boolean =
+        cursorController?.dispatchTrackpadFlingDp(flingDxDp, flingDyDp) ?: false
 
     fun onTwoFingerPinch(phase: String, scaleFactor: Float = 1.0f): Boolean =
         cursorController?.dispatchTwoFingerPinch(phase, scaleFactor) ?: false

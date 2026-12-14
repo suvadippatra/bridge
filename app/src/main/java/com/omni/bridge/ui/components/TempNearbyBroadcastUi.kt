@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -228,11 +229,23 @@ fun TempNearbyControlStrip(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            Text(
-                                text = "Temp Guest",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                if (state.isJoiningDirectGroup) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(12.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    )
+                                }
+                                Text(
+                                    text = if (state.isJoiningDirectGroup) "Connecting Wi-Fi Direct..." else "Temp Guest",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                                )
+                            }
                         }
                         TextButton(
                             onClick = onLeaveGuestSession,
@@ -241,6 +254,42 @@ fun TempNearbyControlStrip(
                             Text("Leave", fontWeight = FontWeight.Bold)
                         }
                     }
+                }
+            }
+        }
+
+        // Compact multi-channel scanning status pill while Receive Nearby is ON and searching
+        AnimatedVisibility(
+            visible = state.isReceiving && visibleBroadcasts.isEmpty(),
+            enter = fadeIn() + expandVertically(),
+            exit = fadeOut() + shrinkVertically()
+        ) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("temp_scanning_status_pill")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = "Scanning BLE · Wi-Fi Direct · LAN",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }
@@ -283,6 +332,7 @@ fun TempNearbyControlStrip(
                                         TempBroadcastKind.AUDIO_SHARE -> painterResource(R.drawable.ic_graphic_eq)
                                         TempBroadcastKind.STUDIO_GROUP -> painterResource(R.drawable.ic_speaker_group)
                                         TempBroadcastKind.QUICK_SHARE -> rememberVectorPainter(Icons.Default.Share)
+                                        TempBroadcastKind.CAST_STREAM -> painterResource(R.drawable.ic_cast)
                                     },
                                     contentDescription = item.kind.label,
                                     tint = MaterialTheme.colorScheme.primary,
@@ -441,6 +491,16 @@ private fun TempBroadcastSetupDialog(
                             )
                         }
                     }
+                    FilterChip(
+                        selected = selectedKind == TempBroadcastKind.CAST_STREAM,
+                        onClick = { selectedKind = TempBroadcastKind.CAST_STREAM },
+                        label = {
+                            Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                Text(TempBroadcastKind.CAST_STREAM.label, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth().height(44.dp)
+                    )
                 }
 
                 Row(

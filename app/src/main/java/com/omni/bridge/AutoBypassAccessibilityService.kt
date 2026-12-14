@@ -527,16 +527,19 @@ class AutoBypassAccessibilityService : AccessibilityService() {
             if (BankingAppPauseGuard.isPaused.value) return false
             val service = activeInstance ?: return false
             val root = runCatching { service.rootInActiveWindow }.getOrNull()
-            if (root == null) {
-                BankingAppPauseGuard.failClosed("null_root_on_remote_input")
-                return false
+            val windowPkg = root?.packageName?.toString()?.trim().orEmpty().ifEmpty {
+                runCatching {
+                    service.windows.orEmpty()
+                        .firstOrNull { it.isFocused || it.isActive }
+                        ?.root?.packageName?.toString()?.trim().orEmpty()
+                }.getOrDefault("")
             }
-            val activePkg = root.packageName?.toString()?.trim().orEmpty()
-            if (activePkg.isEmpty() ||
-                isProtectedSystemInstallerOrPermissionWindow(activePkg) ||
-                BankingAppPauseGuard.onForegroundWindowChanged(activePkg, service.applicationContext, hasRootNode = true)
-            ) {
-                return false
+            if (windowPkg.isNotEmpty()) {
+                if (isProtectedSystemInstallerOrPermissionWindow(windowPkg) ||
+                    BankingAppPauseGuard.onForegroundWindowChanged(windowPkg, service.applicationContext, hasRootNode = true)
+                ) {
+                    return false
+                }
             }
             val json = runCatching { JSONObject(jsonString) }.getOrNull() ?: return false
             val type = json.optString("type").lowercase().trim()
@@ -646,16 +649,36 @@ class AutoBypassAccessibilityService : AccessibilityService() {
                 }
 
                 "text" -> {
-                    val value = json.optString("value", "")
+                    val value = json.optString("value", json.optString("text", ""))
                     if (value.isEmpty()) false else injectRemoteText(service, value)
                 }
 
-                "cursor_move" -> {
-                    val dx = json.optDouble("dx", 0.0).toFloat()
-                    val dy = json.optDouble("dy", 0.0).toFloat()
-                    streamTouchInjector?.onCursorMove(dx, dy)
-                        ?: hostCursorController?.moveCursorBy(dx, dy)
+                "cursor_wake" -> {
+                    streamTouchInjector?.onCursorWake()
+                        ?: hostCursorController?.wakeCursor()
                         ?: false
+                }
+
+                "cursor_hide" -> {
+                    streamTouchInjector?.onCursorHide()
+                        ?: hostCursorController?.hideCursorNow()
+                        ?: false
+                }
+
+                "cursor_move" -> {
+                    if (json.has("dxDp") || json.has("dyDp")) {
+                        val dxDp = json.optDouble("dxDp", 0.0).toFloat()
+                        val dyDp = json.optDouble("dyDp", 0.0).toFloat()
+                        streamTouchInjector?.onCursorMoveDp(dxDp, dyDp)
+                            ?: hostCursorController?.moveCursorByDp(dxDp, dyDp)
+                            ?: false
+                    } else {
+                        val dx = json.optDouble("dx", 0.0).toFloat()
+                        val dy = json.optDouble("dy", 0.0).toFloat()
+                        streamTouchInjector?.onCursorMove(dx, dy)
+                            ?: hostCursorController?.moveCursorBy(dx, dy)
+                            ?: false
+                    }
                 }
 
                 "cursor_click" -> {
@@ -667,19 +690,43 @@ class AutoBypassAccessibilityService : AccessibilityService() {
 
                 "cursor_drag" -> {
                     val action = json.optString("action", json.optString("phase", "move")).lowercase().trim()
-                    val dx = json.optDouble("dx", 0.0).toFloat()
-                    val dy = json.optDouble("dy", 0.0).toFloat()
-                    streamTouchInjector?.onCursorDrag(action, dx, dy)
-                        ?: hostCursorController?.dispatchCursorDrag(action, dx, dy)
-                        ?: false
+                    if (json.has("dxDp") || json.has("dyDp")) {
+                        val dxDp = json.optDouble("dxDp", 0.0).toFloat()
+                        val dyDp = json.optDouble("dyDp", 0.0).toFloat()
+                        streamTouchInjector?.onCursorDragDp(action, dxDp, dyDp)
+                            ?: hostCursorController?.dispatchCursorDragDp(action, dxDp, dyDp)
+                            ?: false
+                    } else {
+                        val dx = json.optDouble("dx", 0.0).toFloat()
+                        val dy = json.optDouble("dy", 0.0).toFloat()
+                        streamTouchInjector?.onCursorDrag(action, dx, dy)
+                            ?: hostCursorController?.dispatchCursorDrag(action, dx, dy)
+                            ?: false
+                    }
                 }
 
                 "trackpad_scroll" -> {
                     val action = json.optString("action", json.optString("phase", "move")).lowercase().trim()
-                    val dx = json.optDouble("dx", 0.0).toFloat()
-                    val dy = json.optDouble("dy", 0.0).toFloat()
-                    streamTouchInjector?.onTrackpadScroll(action, dx, dy)
-                        ?: hostCursorController?.dispatchTrackpadScroll(action, dx, dy)
+                    if (json.has("dxDp") || json.has("dyDp")) {
+                        val dxDp = json.optDouble("dxDp", 0.0).toFloat()
+                        val dyDp = json.optDouble("dyDp", 0.0).toFloat()
+                        streamTouchInjector?.onTrackpadScrollDp(action, dxDp, dyDp)
+                            ?: hostCursorController?.dispatchTrackpadScrollDp(action, dxDp, dyDp)
+                            ?: false
+                    } else {
+                        val dx = json.optDouble("dx", 0.0).toFloat()
+                        val dy = json.optDouble("dy", 0.0).toFloat()
+                        streamTouchInjector?.onTrackpadScroll(action, dx, dy)
+                            ?: hostCursorController?.dispatchTrackpadScroll(action, dx, dy)
+                            ?: false
+                    }
+                }
+
+                "trackpad_fling" -> {
+                    val flingDxDp = json.optDouble("dxDp", 0.0).toFloat()
+                    val flingDyDp = json.optDouble("dyDp", 0.0).toFloat()
+                    streamTouchInjector?.onTrackpadFlingDp(flingDxDp, flingDyDp)
+                        ?: hostCursorController?.dispatchTrackpadFlingDp(flingDxDp, flingDyDp)
                         ?: false
                 }
 

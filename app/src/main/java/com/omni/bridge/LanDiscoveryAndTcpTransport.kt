@@ -100,6 +100,7 @@ class LanDiscoveryAndTcpTransport(
     private val localDeviceNameProvider: (() -> String)? = null,
     private val preferredNetworkProvider: ((host: String) -> Network?)? = null,
     private val isPeerPinnedProvider: (String) -> Boolean = { false },
+    private val isPeerForgottenProvider: (String) -> Boolean = { false },
     private val customTcpPort: Int = TCP_CONTROL_PORT
 ) {
     fun getBoundTcpPort(): Int = tcpServerSocket?.localPort?.takeIf { it > 0 } ?: customTcpPort
@@ -161,6 +162,7 @@ class LanDiscoveryAndTcpTransport(
         @Volatile var readerJob: Job? = null,
         @Volatile var isAuthenticated: Boolean = false,
         @Volatile var pendingChallengeNonceHex: String = "",
+        val connectedAtMs: Long = System.currentTimeMillis(),
         @Volatile var lastActivityAtMs: Long = System.currentTimeMillis()
     ) {
         private val writeLock = Any()
@@ -251,6 +253,32 @@ class LanDiscoveryAndTcpTransport(
         _discoveredLanPeers.value = emptyList()
         activeConnections.values.forEach { it.close() }
         activeConnections.clear()
+    }
+
+    /**
+     * Pauses active NSD discovery and periodic UDP beacons while preserving any live authenticated
+     * TCP sockets and server listener so background CPU and battery stay near zero when idle.
+     */
+    fun pauseIdleDiscovery() {
+        if (!isRunning) return
+        stopNsdDiscovery()
+        udpBeaconJob?.cancel()
+        udpBeaconJob = null
+        if (activeConnections.isEmpty()) {
+            releaseMulticastLock()
+        }
+    }
+
+    /**
+     * Resumes NSD discovery and UDP beacons when a scan or broadcast lease is acquired.
+     */
+    fun resumeDiscovery() {
+        if (!isRunning) return
+        fastBeaconWindowUntilMs = System.currentTimeMillis() + FAST_BEACON_WINDOW_MS
+        acquireMulticastLock()
+        if (udpListenJob?.isActive != true) startUdpListener()
+        if (discoveryListener == null) startNsdDiscovery()
+        if (udpBeaconJob?.isActive != true) startUdpBeaconSender()
     }
 
     private fun startStaleLanPeerPruner() {
@@ -734,6 +762,12 @@ class LanDiscoveryAndTcpTransport(
 
         var updatedKey = currentKey
         if (!canonicalId.isNullOrBlank()) {
+            if (isPeerForgottenProvider(canonicalId)) {
+                Log.w(TAG, "Closing TCP socket from forgotten peer $canonicalId ($remoteIp)")
+                runCatching { socket.close() }
+                removeConnection(currentKey, expectedConn = connRef)
+                return currentKey
+            }
             if (socket !is SSLSocket && tlsContextProvider?.invoke() != null && isPeerPinnedProvider(canonicalId)) {
                 Log.w(TAG, "Blocked plaintext TCP downgrade on fallback port for already-pinned peer $canonicalId ($remoteIp)")
                 runCatching { socket.close() }
@@ -741,39 +775,80 @@ class LanDiscoveryAndTcpTransport(
                 return currentKey
             }
             val allowed = peerAuthVerifier?.invoke(canonicalId, token) ?: false
-            if (!allowed) {
+            if (allowed) {
+                connRef.isAuthenticated = true
+                if (canonicalId != currentKey) {
+                    val kept = rekeySessionAtomically(oldKey = currentKey, newKey = canonicalId, conn = connRef)
+                    updatedKey = canonicalId
+                    if (!kept) return updatedKey
+                }
+                if (remoteIp.isNotBlank() && !remoteIp.startsWith("lan-")) {
+                    onPeerEndpointDiscovered(canonicalId, remoteIp, listeningPort, TransportType.LAN_MDNS)
+                }
+                publishDiscoveredLanPeers()
+            } else if (packet is ControlPacket.HandshakeHelloPacket) {
+                // First-time unpaired peer (or pairing in progress): keep socket open in pairing-only mode
+                // so PairRequest -> PairChallengeResponse -> PairConfirm can complete without closing early.
+                // Any non-pairing packet remains strictly blocked until connRef.isAuthenticated becomes true.
+                if (canonicalId != currentKey) {
+                    val kept = rekeySessionAtomically(oldKey = currentKey, newKey = canonicalId, conn = connRef)
+                    updatedKey = canonicalId
+                    if (!kept) return updatedKey
+                }
+            } else {
                 Log.w(TAG, "Closing unauthenticated TCP socket from $canonicalId ($remoteIp)")
                 runCatching { socket.close() }
                 removeConnection(currentKey, expectedConn = connRef)
                 return currentKey
             }
-            connRef.isAuthenticated = true
-            if (canonicalId != currentKey) {
-                val kept = rekeySessionAtomically(oldKey = currentKey, newKey = canonicalId, conn = connRef)
-                updatedKey = canonicalId
-                if (!kept) return updatedKey
-            }
-            if (remoteIp.isNotBlank() && !remoteIp.startsWith("lan-")) {
-                onPeerEndpointDiscovered(canonicalId, remoteIp, listeningPort, TransportType.LAN_MDNS)
-            }
-            publishDiscoveredLanPeers()
         } else if (isPairingPacket) {
             // Allow PairRequest / PairChallengeResponse / PairConfirm over live TCP sockets before full auth completes
-            if (!pairingPeerId.isNullOrBlank() && pairingPeerId != currentKey) {
-                val kept = rekeySessionAtomically(oldKey = currentKey, newKey = pairingPeerId, conn = connRef)
-                updatedKey = pairingPeerId
-                if (!kept) return updatedKey
+            if (!pairingPeerId.isNullOrBlank()) {
+                if (isPeerForgottenProvider(pairingPeerId)) {
+                    // Explicit QR or manual re-pair clears forgotten state on PairRequest when verified;
+                    // allow PairRequest through to TransportRouter so QR token validation can run.
+                    if (packet !is ControlPacket.PairRequestPacket) {
+                        Log.w(TAG, "Closing pairing socket from forgotten peer $pairingPeerId ($remoteIp)")
+                        runCatching { socket.close() }
+                        removeConnection(currentKey, expectedConn = connRef)
+                        return currentKey
+                    }
+                }
+                if (pairingPeerId != currentKey) {
+                    val kept = rekeySessionAtomically(oldKey = currentKey, newKey = pairingPeerId, conn = connRef)
+                    updatedKey = pairingPeerId
+                    if (!kept) return updatedKey
+                }
             }
             if ((packet is ControlPacket.PairConfirmPacket && packet.accepted) ||
                 (packet is ControlPacket.PairChallengeResponsePacket && packet.autoAcceptedSavedPeer)
             ) {
                 connRef.isAuthenticated = true
+                val promotedId = pairingPeerId ?: updatedKey.takeUnless { it.startsWith("lan-") }
+                if (!promotedId.isNullOrBlank() && remoteIp.isNotBlank() && !remoteIp.startsWith("lan-")) {
+                    onPeerEndpointDiscovered(promotedId, remoteIp, listeningPort, TransportType.LAN_MDNS)
+                }
+                publishDiscoveredLanPeers()
+            } else if (packet is ControlPacket.PairConfirmPacket && !packet.accepted && !connRef.isAuthenticated) {
+                onPacketReceived(updatedKey, packet, TransportType.LAN_MDNS)
+                runCatching { socket.close() }
+                removeConnection(updatedKey, expectedConn = connRef)
+                return updatedKey
             }
         } else if (!connRef.isAuthenticated) {
-            Log.w(TAG, "Closing unauthenticated TCP socket from $remoteIp: first packet must authenticate")
+            Log.w(TAG, "Closing unauthenticated TCP socket from $remoteIp: non-pairing packet ${packet::class.simpleName} blocked")
             runCatching { socket.close() }
             removeConnection(currentKey, expectedConn = connRef)
             return currentKey
+        }
+
+        if (!connRef.isAuthenticated &&
+            (System.currentTimeMillis() - connRef.connectedAtMs) > UNAUTH_PAIRING_TIMEOUT_MS
+        ) {
+            Log.w(TAG, "Closing timed-out unauthenticated pairing TCP socket from $remoteIp")
+            runCatching { socket.close() }
+            removeConnection(updatedKey, expectedConn = connRef)
+            return updatedKey
         }
 
         onPacketReceived(updatedKey, packet, TransportType.LAN_MDNS)
@@ -786,6 +861,11 @@ class LanDiscoveryAndTcpTransport(
             activeConnections.remove(oldKey, conn)
             val existing = activeConnections[newKey]
             if (existing != null && existing !== conn && !existing.socket.isClosed && existing.isAuthenticated) {
+                if (!conn.isAuthenticated) {
+                    // Never allow an unauthenticated socket to displace an already-authenticated session.
+                    conn.close()
+                    return@synchronized false
+                }
                 val now = System.currentTimeMillis()
                 val isSimultaneousCrossConnect =
                     existing.isInbound != conn.isInbound && (now - existing.lastActivityAtMs) < SIMULTANEOUS_CONNECT_WINDOW_MS
@@ -1214,6 +1294,7 @@ class LanDiscoveryAndTcpTransport(
         const val UDP_DISCOVERY_PORT = 45454
         const val NSD_SERVICE_TYPE = "_omnisync._tcp."
         const val HANDSHAKE_AUTH_TIMEOUT_MS = 7_000L
+        private const val UNAUTH_PAIRING_TIMEOUT_MS = 60_000L
         private const val TLS_HANDSHAKE_TIMEOUT_MS = 6_000
         private const val FAST_HOTSPOT_BEACON_MS = 650L
         private const val FAST_BEACON_WINDOW_MS = 20_000L

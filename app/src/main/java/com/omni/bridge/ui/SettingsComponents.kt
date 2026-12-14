@@ -764,12 +764,18 @@ fun NetworkAndHotspotSettingsCard(
     backgroundAutoReconnectDefault: Boolean = true,
     wakeOnDemandCommandsEnabled: Boolean = true,
     showDeviceLatencyTelemetry: Boolean = false,
+    autoSwitchSameWifiEnabled: Boolean = true,
+    chatAutoSwitchWifiForFiles: Boolean = true,
+    chatAutoDownloadIncomingFiles: Boolean = true,
     onHotspotAutoWakeChange: (Boolean) -> Unit,
     onAllowHotspotPasswordSharingChange: (Boolean) -> Unit,
     onLanHttpPortalChange: (Boolean) -> Unit = {},
     onBackgroundAutoReconnectChange: (Boolean) -> Unit = {},
     onWakeOnDemandCommandsChange: (Boolean) -> Unit = {},
-    onShowDeviceLatencyTelemetryChange: (Boolean) -> Unit = {}
+    onShowDeviceLatencyTelemetryChange: (Boolean) -> Unit = {},
+    onAutoSwitchSameWifiChange: (Boolean) -> Unit = {},
+    onChatAutoSwitchWifiForFilesChange: (Boolean) -> Unit = {},
+    onChatAutoDownloadIncomingFilesChange: (Boolean) -> Unit = {}
 ) {
     Surface(
         modifier = Modifier
@@ -782,6 +788,31 @@ fun NetworkAndHotspotSettingsCard(
             modifier = Modifier.padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            MinimalistSwitchRow(
+                icon = painterResource(R.drawable.ic_wifi),
+                title = "Auto-Switch Same Wi-Fi",
+                checked = autoSwitchSameWifiEnabled,
+                onCheckedChange = onAutoSwitchSameWifiChange,
+                switchTestTag = "auto_switch_same_wifi_switch"
+            )
+
+            MinimalistSwitchRow(
+                icon = painterResource(R.drawable.ic_swap_horiz),
+                title = "Chat Auto-Switch to Wi-Fi for Files",
+                checked = chatAutoSwitchWifiForFiles,
+                onCheckedChange = onChatAutoSwitchWifiForFilesChange,
+                switchTestTag = "chat_auto_switch_wifi_files_switch"
+            )
+
+            MinimalistSwitchRow(
+                icon = painterResource(R.drawable.ic_download),
+                title = "Auto-Download Chat Files",
+                checked = chatAutoDownloadIncomingFiles,
+                onCheckedChange = onChatAutoDownloadIncomingFilesChange,
+                switchTestTag = "chat_auto_download_incoming_files_switch"
+            )
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
 
             MinimalistSwitchRow(
                 icon = painterResource(R.drawable.ic_timeline),
@@ -795,7 +826,7 @@ fun NetworkAndHotspotSettingsCard(
 
             MinimalistSwitchRow(
                 icon = painterResource(R.drawable.ic_autorenew_outlined),
-                title = "Auto-Reconnect Default Device",
+                title = "Auto-Reconnect Saved Devices",
                 checked = backgroundAutoReconnectDefault,
                 onCheckedChange = onBackgroundAutoReconnectChange,
                 switchTestTag = "background_auto_reconnect_default_switch"

@@ -169,10 +169,17 @@ class MainActivity : ComponentActivity() {
 
             DisposableEffect(lifecycleOwner) {
                 val observer = LifecycleEventObserver { _, event ->
-                    if (event == Lifecycle.Event.ON_RESUME) {
-                        lifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
-                            bridgeViewModel.refreshSystemStatus()
+                    when (event) {
+                        Lifecycle.Event.ON_RESUME -> {
+                            bridgeViewModel.setAppForegroundState(true)
+                            lifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+                                bridgeViewModel.refreshSystemStatus()
+                            }
                         }
+                        Lifecycle.Event.ON_PAUSE -> {
+                            bridgeViewModel.setAppForegroundState(false)
+                        }
+                        else -> Unit
                     }
                 }
                 lifecycleOwner.lifecycle.addObserver(observer)

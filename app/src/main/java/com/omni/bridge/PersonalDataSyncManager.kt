@@ -29,6 +29,7 @@ import androidx.core.content.ContextCompat
 import com.omni.bridge.telephony.OmniContactsAndCallsEngine
 import com.omni.bridge.telephony.OmniSmsMmsEngine
 import com.omni.bridge.telephony.SmsProviderObserver
+import com.omni.bridge.ui.theme.NotificationThemeResolver
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -295,8 +296,50 @@ class PersonalDataSyncManager(
                 lastStatusNote = "Restored cached data for peer $cleanId"
             )
         } else {
-            _state.value = _state.value.copy(activePeerId = cleanId)
+            _state.value = _state.value.copy(
+                activePeerId = cleanId,
+                contacts = emptyList(),
+                callHistory = emptyList(),
+                smsThreads = emptyList(),
+                threadMessagesByThreadId = emptyMap(),
+                activeThreadId = null,
+                activeThreadMessages = emptyList(),
+                lastContactsSyncMs = 0L,
+                lastCallHistorySyncMs = 0L,
+                lastSmsSyncMs = 0L,
+                hasMoreContacts = false,
+                hasMoreCallHistory = false,
+                hasMoreSmsThreads = false,
+                lastStatusNote = if (cleanId.isNotEmpty()) "Waiting for sync from peer $cleanId" else "Ready"
+            )
         }
+    }
+
+    fun clearAllPeerCaches() {
+        perPeerSnapshots.clear()
+        sentViaBridgeCache.clear()
+        runCatching {
+            context.getSharedPreferences(PREFS_PERSONAL_DATA_CACHE, Context.MODE_PRIVATE)
+                .edit()
+                .clear()
+                .apply()
+        }
+        _state.value = _state.value.copy(
+            activePeerId = "",
+            contacts = emptyList(),
+            callHistory = emptyList(),
+            smsThreads = emptyList(),
+            threadMessagesByThreadId = emptyMap(),
+            activeThreadId = null,
+            activeThreadMessages = emptyList(),
+            lastContactsSyncMs = 0L,
+            lastCallHistorySyncMs = 0L,
+            lastSmsSyncMs = 0L,
+            hasMoreContacts = false,
+            hasMoreCallHistory = false,
+            hasMoreSmsThreads = false,
+            lastStatusNote = "Cleared cached personal data"
+        )
     }
 
     fun requestDeltaSync(
@@ -828,14 +871,16 @@ class PersonalDataSyncManager(
         } else {
             _state.value.callHistory
         }
+        val cleanedEntries = packet.entries
+            .filter { it.id > 0L && it.timestampMs > 0L }
+            .distinctBy { "${it.id}_${it.timestampMs}" }
+            .sortedByDescending { it.timestampMs }
         val merged = when {
             packet.pageOffset > 0 ->
-                (baseHistory + packet.entries).distinctBy { "${it.id}_${it.timestampMs}" }
-            packet.entries.isEmpty() -> baseHistory
-            else ->
-                (packet.entries + baseHistory)
+                (baseHistory + cleanedEntries)
                     .distinctBy { "${it.id}_${it.timestampMs}" }
                     .sortedByDescending { it.timestampMs }
+            else -> cleanedEntries
         }
         val now = if (packet.syncedAtMs > 0L) packet.syncedAtMs else System.currentTimeMillis()
         val canonicalPeerId = sourceId.ifBlank { _state.value.activePeerId }.trim()
@@ -1894,9 +1939,10 @@ class PersonalDataSyncManager(
             ?.let { (it.customAliasName ?: it.deviceName).takeIf(String::isNotBlank) }
         val smsSubText = if (!smsPeerName.isNullOrBlank()) "SMS • $smsPeerName" else "SMS"
 
+        val accentColor = NotificationThemeResolver.resolveAccentArgb(context)
         val publicRedactedNotification = NotificationCompat.Builder(context, OTP_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification_bridge)
-            .setColor(0xFF4F46E5.toInt())
+            .setColor(accentColor)
             .setContentTitle("Verification code received")
             .setContentText("Unlock device to view code")
             .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -1906,7 +1952,7 @@ class PersonalDataSyncManager(
 
         val notification = NotificationCompat.Builder(context, OTP_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification_bridge)
-            .setColor(0xFF4F46E5.toInt())
+            .setColor(accentColor)
             .setContentTitle("Code ${otp.code} · ${otp.sender}")
             .setContentText(otp.rawMessage)
             .setSubText(smsSubText)
@@ -2019,7 +2065,7 @@ class PersonalDataSyncManager(
 
         val notification = NotificationCompat.Builder(context, OTP_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification_bridge)
-            .setColor(0xFF4F46E5.toInt())
+            .setColor(NotificationThemeResolver.resolveAccentArgb(context))
             .setContentTitle(senderDisplayName.ifBlank { senderNumber })
             .setContentText(body)
             .setSubText(smsSubText)

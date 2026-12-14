@@ -66,11 +66,14 @@ import com.omni.bridge.AutoBypassAccessibilityService
 import com.omni.bridge.BuildConfig
 import com.omni.bridge.HeadphoneRoutingMode
 import com.omni.bridge.HotspotBand
+import com.omni.bridge.PeerDeviceState
 import com.omni.bridge.R
 import com.omni.bridge.TopologyMode
+import com.omni.bridge.TransportType
 import com.omni.bridge.data.ConnectionPriority
 import com.omni.bridge.data.NotificationFilterMode
 import com.omni.bridge.data.BridgeSettingsStore
+import com.omni.bridge.ui.components.TransportSwitchMenuCard
 import com.omni.bridge.ui.theme.AppFontPreset
 import com.omni.bridge.ui.theme.AppThemeMode
 import com.omni.bridge.ui.theme.JetBrainsMonoFamily
@@ -137,6 +140,13 @@ fun SettingsAndHelpScreen(
     onAnnounceCallerIdOnHostAccessoriesChange: (Boolean) -> Unit = {},
     onAutoReadIncomingSmsAloudChange: (Boolean) -> Unit = {},
     onHotspotBandChange: (HotspotBand) -> Unit = {},
+    connectedPeers: List<PeerDeviceState> = emptyList(),
+    activeTransport: TransportType = TransportType.NONE,
+    onSwitchToWifi: (String?) -> Unit = {},
+    onSwitchToBluetooth: (String?) -> Unit = {},
+    onAutoSwitchSameWifiChange: (Boolean) -> Unit = {},
+    onChatAutoSwitchWifiForFilesChange: (Boolean) -> Unit = {},
+    onChatAutoDownloadIncomingFilesChange: (Boolean) -> Unit = {},
     onToggleFtpServer: (() -> Unit)? = null,
     onConnectByIp: (String) -> Unit = {},
     onClearSavedDevices: () -> Unit = {},
@@ -204,12 +214,18 @@ fun SettingsAndHelpScreen(
                     backgroundAutoReconnectDefault = uiState.backgroundAutoReconnectDefault,
                     wakeOnDemandCommandsEnabled = uiState.wakeOnDemandCommandsEnabled,
                     showDeviceLatencyTelemetry = uiState.showDeviceLatencyTelemetry,
+                    autoSwitchSameWifiEnabled = uiState.autoSwitchSameWifiEnabled,
+                    chatAutoSwitchWifiForFiles = uiState.chatAutoSwitchWifiForFiles,
+                    chatAutoDownloadIncomingFiles = uiState.chatAutoDownloadIncomingFiles,
                     onHotspotAutoWakeChange = onHotspotAutoWakeChange,
                     onAllowHotspotPasswordSharingChange = onAllowHotspotPasswordSharingChange,
                     onLanHttpPortalChange = onLanHttpPortalChange,
                     onBackgroundAutoReconnectChange = onBackgroundAutoReconnectChange,
                     onWakeOnDemandCommandsChange = onWakeOnDemandCommandsChange,
-                    onShowDeviceLatencyTelemetryChange = onShowDeviceLatencyTelemetryChange
+                    onShowDeviceLatencyTelemetryChange = onShowDeviceLatencyTelemetryChange,
+                    onAutoSwitchSameWifiChange = onAutoSwitchSameWifiChange,
+                    onChatAutoSwitchWifiForFilesChange = onChatAutoSwitchWifiForFilesChange,
+                    onChatAutoDownloadIncomingFilesChange = onChatAutoDownloadIncomingFilesChange
                 )
             }
 
@@ -425,6 +441,17 @@ fun SettingsAndHelpScreen(
                 }
 
                 item {
+                    TransportSwitchMenuCard(
+                        peers = connectedPeers,
+                        activeTransport = activeTransport,
+                        autoSwitchSameWifiEnabled = uiState.autoSwitchSameWifiEnabled,
+                        onSwitchToWifi = onSwitchToWifi,
+                        onSwitchToBluetooth = onSwitchToBluetooth,
+                        onAutoSwitchSameWifiChange = onAutoSwitchSameWifiChange
+                    )
+                }
+
+                item {
                     AppearanceAndAudioCategoryCard(
                         themeMode = uiState.themeMode,
                         fontPreset = uiState.fontPreset,
@@ -576,6 +603,18 @@ fun SettingsAndHelpScreen(
                 HelpGuideTopCard(
                     isExpanded = false,
                     onClick = { showVisualHelpModal = true }
+                )
+            }
+
+            // 1b. Instant Wi-Fi / Bluetooth Transport Switcher Card
+            item {
+                TransportSwitchMenuCard(
+                    peers = connectedPeers,
+                    activeTransport = activeTransport,
+                    autoSwitchSameWifiEnabled = uiState.autoSwitchSameWifiEnabled,
+                    onSwitchToWifi = onSwitchToWifi,
+                    onSwitchToBluetooth = onSwitchToBluetooth,
+                    onAutoSwitchSameWifiChange = onAutoSwitchSameWifiChange
                 )
             }
 

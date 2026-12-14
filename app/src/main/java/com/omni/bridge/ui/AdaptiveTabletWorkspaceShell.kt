@@ -113,8 +113,6 @@ fun AdaptiveTabletWorkspaceShell(
     onSelectTab: (PrimaryTab) -> Unit,
     onSelectPeerWorkspace: (String) -> Unit,
     onReconnectSavedPeer: (String) -> Unit,
-    @Suppress("UNUSED_PARAMETER")
-    onMakeDefaultPeer: (String) -> Unit,
     onStartBluetoothScan: () -> Unit,
     @Suppress("UNUSED_PARAMETER")
     onInitiateStandaloneWifiDirect: () -> Unit,
@@ -135,14 +133,12 @@ fun AdaptiveTabletWorkspaceShell(
     onDismissMirroredNotification: (String) -> Unit = {},
     workspaceContent: @Composable () -> Unit
 ) {
-    val activePeer = remember(connectedPeers, uiState.selectedWorkspacePeerId, uiState.defaultPeerId) {
+    val activePeer = remember(connectedPeers, uiState.selectedWorkspacePeerId) {
         connectedPeers.firstOrNull { it.deviceId == uiState.selectedWorkspacePeerId }
-            ?: connectedPeers.firstOrNull { it.deviceId == uiState.defaultPeerId || it.isDefaultPeer }
             ?: connectedPeers.firstOrNull()
     }
-    val savedDefaultPeer = remember(uiState.savedPeers, uiState.defaultPeerId) {
-        uiState.savedPeers.firstOrNull { it.isDefault || it.deviceId == uiState.defaultPeerId }
-            ?: uiState.savedPeers.firstOrNull()
+    val savedDefaultPeer = remember(uiState.savedPeers) {
+        uiState.savedPeers.firstOrNull()
     }
     val activeTransport = activePeer?.activeTransport ?: uiState.localNode.activeTransport
     val hasConnectedPhone = connectedPeers.isNotEmpty()

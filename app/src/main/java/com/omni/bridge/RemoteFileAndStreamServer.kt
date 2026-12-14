@@ -103,7 +103,8 @@ class RemoteFileAndStreamServer(
     var canonicalPeerIdResolver: (String?) -> String = { _ -> "" },
     var tlsContextProvider: (() -> SSLContext?)? = null,
     var tlsSocketFactoryProvider: (() -> SSLSocketFactory?)? = null,
-    var tempStreamGrantValidator: (String?) -> Boolean = { false }
+    var tempStreamGrantValidator: (String?) -> Boolean = { false },
+    var onRemoteStoragePermissionNeeded: ((peerHost: String, remotePath: String) -> Unit)? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var embeddedServer: AuthenticatedNanoHttpServer? = null
@@ -793,7 +794,8 @@ class RemoteFileAndStreamServer(
                 val code = conn.responseCode
                 val body = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty()
                 if (code == 403) {
-                    throw SecurityException("Ask host or receiver to allow file access")
+                    onRemoteStoragePermissionNeeded?.invoke(cleanHost, remotePath)
+                    throw SecurityException("Sent storage access request to peer")
                 }
                 if (code !in 200..299) throw IOException("HTTP $code: $body")
                 val listing = PacketCodec.json.decodeFromString<RemoteDirectoryListing>(body)
@@ -801,8 +803,8 @@ class RemoteFileAndStreamServer(
                 listing
             } finally { conn.disconnect() }
         }.onFailure { err ->
-            if (err is SecurityException || (err.message?.contains("allow file access", ignoreCase = true) == true)) {
-                val friendly = "Ask host or receiver to allow file access"
+            if (err is SecurityException || (err.message?.contains("allow file access", ignoreCase = true) == true) || (err.message?.contains("storage access request", ignoreCase = true) == true)) {
+                val friendly = "Storage access requested on other device — waiting for approval"
                 _state.value = _state.value.copy(
                     isLoading = false,
                     lastError = friendly,

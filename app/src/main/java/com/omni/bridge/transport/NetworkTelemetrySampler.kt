@@ -195,7 +195,7 @@ class NetworkTelemetrySampler(
                 lastTotalTxBytes = totalTx
                 lastTotalRxBytes = totalRx
 
-                val primaryPeer = peers.firstOrNull { it.isDefaultPeer } ?: peers.firstOrNull()
+                val primaryPeer = peers.firstOrNull()
                 val activeTransport = primaryPeer?.activeTransport ?: TransportType.NONE
 
                 // Compute real live throughput solely from observed byte counters (0f when idle)

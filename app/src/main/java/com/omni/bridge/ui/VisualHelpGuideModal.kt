@@ -126,10 +126,10 @@ private val VISUAL_HELP_ITEMS = listOf(
     VisualHelpItem(
         id = "keep_alive_health",
         category = HelpCategory.POWER,
-        title = "Auto-Reconnect & Low-Battery Gate",
+        title = "Instant Wi-Fi Switch & Auto-Reconnect",
         badge = "Network",
-        summary = "Reconnects your Default Device automatically and queues calls, SMS, and files while waking idle peers. Inspect live signal health and pulse links from any Device Page.",
-        howToUse = "Device Page -> Connection Overview -> tap Pulse Now",
+        summary = "Switch any linked device instantly between Bluetooth, Same-Wi-Fi LAN, and Wi-Fi Direct from either phone. Auto-upgrades on the same Wi-Fi, auto-switches to Wi-Fi for Chat file sends, and auto-downloads incoming files.",
+        howToUse = "Menu -> Connection Mode -> tap Switch to Wi-Fi or Bluetooth",
         sketchType = HelpSketchType.KEEP_ALIVE_PULSE
     ),
     VisualHelpItem(
@@ -137,9 +137,54 @@ private val VISUAL_HELP_ITEMS = listOf(
         category = HelpCategory.STUDIO,
         title = "Headset ANC, Spatial Audio & EQ",
         badge = "Headsets",
-        summary = "Controls realme Buds Wireless 5 ANC and supported headsets directly with ANC, 360° Spatial Audio, Game Mode, Dual-Device Multipoint, and 10-band EQ.",
-        howToUse = "Add a Device -> Audio Accessory -> open connected headset",
+        summary = "Lists nearby Bluetooth headsets without auto-connecting—tap any accessory to connect manually and control ANC, 360° Spatial Audio, Game Mode, Multipoint, and 10-band EQ.",
+        howToUse = "Add a Device -> Audio Accessory -> tap headset to connect",
         sketchType = HelpSketchType.HEADPHONE_SWITCH
+    ),
+    VisualHelpItem(
+        id = "nearby_studio_discovery",
+        category = HelpCategory.STUDIO,
+        title = "Nearby Studio Broadcast & Discovery",
+        badge = "Studio",
+        summary = "Discover non-connected Studio sessions for Audio Share, Group, Sync Play, and Quick Share simultaneously over BLE beacons, Wi-Fi Direct DNS-SD, and LAN multicast.",
+        howToUse = "Studio tab -> Receive Nearby or start Broadcast directly",
+        sketchType = HelpSketchType.STUDIO_SYNC_GROUP
+    ),
+    VisualHelpItem(
+        id = "fullscreen_touchpad",
+        category = HelpCategory.ROLES,
+        title = "Laptop-Grade Touchpad & Click Bar",
+        badge = "Remote",
+        summary = "DPI-normalized 3-zone acceleration cursor with VSync smoothing, ballistic 2-finger scroll, dedicated Left/Right physical click bar (hold Left to drag), and a tappable banner to request Remote Accessibility.",
+        howToUse = "Device Page -> Trackpad -> move pointer, tap or hold Left Click to drag",
+        sketchType = HelpSketchType.ROLES_BRIDGE
+    ),
+    VisualHelpItem(
+        id = "bluetooth_speaker_mode",
+        category = HelpCategory.STUDIO,
+        title = "Bluetooth Speaker Mode (Android 8+)",
+        badge = "Audio",
+        summary = "Streams Media3 decoded audio over Bluetooth RFCOMM so any companion phone acts as a wireless speaker. Available on all Android versions and automatically selected on Android 8 and 9.",
+        howToUse = "Studio -> Send -> pick BT Speaker -> tap BT Speaker tile",
+        sketchType = HelpSketchType.HEADPHONE_SWITCH
+    ),
+    VisualHelpItem(
+        id = "wifi_style_broadcast_scanner",
+        category = HelpCategory.STUDIO,
+        title = "Wi-Fi-Style Broadcast Scanner",
+        badge = "Receive",
+        summary = "Unified Receive scanner merges Cast, Audio Cast, Sync Play, Studio Groups, and Quick Share into Connected, Saved Devices, and Available Nearby with real signal bars and passcode unlock.",
+        howToUse = "Studio -> Receive -> toggle Scan switch -> tap any broadcast to join",
+        sketchType = HelpSketchType.STUDIO_SYNC_GROUP
+    ),
+    VisualHelpItem(
+        id = "remote_action_prompts",
+        category = HelpCategory.POWER,
+        title = "Collaborative Remote Action Prompts",
+        badge = "Security",
+        summary = "When a paired peer requests storage access, remote hotspot activation, or touchpad Accessibility, the receiving phone displays an Allow/Deny dialog if open or a themed notification if backgrounded.",
+        howToUse = "Tap Allow or Deny in the prompt or notification; radios revert automatically when done",
+        sketchType = HelpSketchType.KEEP_ALIVE_PULSE
     ),
     VisualHelpItem(
         id = "remote_screen_anyscreen",

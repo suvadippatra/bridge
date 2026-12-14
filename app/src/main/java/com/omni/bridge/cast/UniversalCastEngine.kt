@@ -59,7 +59,8 @@ class UniversalCastEngine(
     private val context: Context,
     private val scope: CoroutineScope,
     private val isLowBatteryGatedProvider: () -> Boolean = { false },
-    private val tlsContextProvider: (() -> SSLContext?)? = null
+    private val tlsContextProvider: (() -> SSLContext?)? = null,
+    private val preferredNetworkProvider: ((String) -> android.net.Network?)? = null
 ) {
     private val nsdManager: NsdManager? =
         context.getSystemService(Context.NSD_SERVICE) as? NsdManager
@@ -201,6 +202,32 @@ class UniversalCastEngine(
         while (iter.hasNext()) {
             val key = iter.next()
             if (key.startsWith("bridge-") && !activeIds.contains(key)) {
+                iter.remove()
+            }
+        }
+        publishDiscoveredSinks()
+    }
+
+    /**
+     * Syncs nearby non-connected Temp Nearby Cast Display receivers into the Cast sink picker.
+     */
+    fun syncTempNearbyCastSinks(tempSinks: List<DiscoveredCastSink>) {
+        val localIps = collectLocalIpv4Addresses()
+        val activeIds = HashSet<String>()
+        tempSinks.forEach { rawSink ->
+            val ip = rawSink.ipAddress.trim()
+            if (ip.isNotBlank() && !ip.startsWith("127.") && !localIps.contains(ip)) {
+                val id = if (rawSink.id.startsWith("temp-")) rawSink.id else "temp-$ip"
+                activeIds.add(id)
+                if (!discoveredSinkMap.containsKey("bridge-$ip")) {
+                    discoveredSinkMap[id] = rawSink.copy(id = id, ipAddress = ip)
+                }
+            }
+        }
+        val iter = discoveredSinkMap.keys.iterator()
+        while (iter.hasNext()) {
+            val key = iter.next()
+            if (key.startsWith("temp-") && !activeIds.contains(key)) {
                 iter.remove()
             }
         }
@@ -443,6 +470,9 @@ class UniversalCastEngine(
             }
 
             val udpSocket = DatagramSocket()
+            preferredNetworkProvider?.invoke(cleanIp)?.let { net ->
+                runCatching { net.bindSocket(udpSocket) }
+            }
             senderUdpSocket = udpSocket
             val targetPort = if (protocol == CastProtocolType.MIRACAST_WFD) MIRACAST_RTP_PORT else CAST_RTP_PORT
             val targetAddress = InetAddress.getByName(cleanIp)
@@ -590,6 +620,9 @@ class UniversalCastEngine(
             val sessionId = UUID.randomUUID().toString()
             val status = runCatching {
                 (sslCtx.socketFactory.createSocket() as SSLSocket).use { socket ->
+                    preferredNetworkProvider?.invoke(cleanIp)?.let { net ->
+                        runCatching { net.bindSocket(socket) }
+                    }
                     socket.connect(InetSocketAddress(cleanIp, CAST_CONTROL_PORT), 2500)
                     socket.startHandshake()
                     val writer = PrintWriter(socket.getOutputStream(), true)
@@ -851,6 +884,9 @@ class UniversalCastEngine(
         return decision
     }
 
+    @Volatile
+    private var authorizedMiracastSourceIp: String? = null
+
     private suspend fun runMiracastRtspControlServer() {
         try {
             val server = ServerSocket()
@@ -865,7 +901,25 @@ class UniversalCastEngine(
         }
     }
 
-    private fun handleMiracastRtspClient(socket: Socket) {
+    private suspend fun handleMiracastRtspClient(socket: Socket) {
+        val remoteIp = socket.inetAddress?.hostAddress.orEmpty()
+        if (remoteIp.isBlank()) {
+            runCatching { socket.close() }
+            return
+        }
+        val approved = authorizedMiracastSourceIp == remoteIp || awaitPeerCastConsent(
+            PendingCastConsent(
+                sessionId = "miracast-$remoteIp-${System.currentTimeMillis()}",
+                peerName = "Miracast ($remoteIp)",
+                peerIp = remoteIp,
+                protocol = CastProtocolType.MIRACAST_WFD
+            )
+        )
+        if (!approved) {
+            runCatching { socket.close() }
+            return
+        }
+        authorizedMiracastSourceIp = remoteIp
         socket.use { client ->
             val reader = BufferedReader(InputStreamReader(client.getInputStream()))
             val out = client.getOutputStream()
@@ -944,6 +998,11 @@ class UniversalCastEngine(
             while (scope.isActive) {
                 val pkt = DatagramPacket(buf, buf.size)
                 socket.receive(pkt)
+                if (isMiracast) {
+                    val expectedIp = authorizedMiracastSourceIp
+                    val actualIp = pkt.address?.hostAddress.orEmpty()
+                    if (expectedIp.isNullOrBlank() || actualIp != expectedIp) continue
+                }
                 if (pkt.length <= 12) continue
                 val copy = pkt.data.copyOfRange(0, pkt.length)
                 val magic = ByteBuffer.wrap(copy, 0, 4).order(ByteOrder.BIG_ENDIAN).int
@@ -1034,6 +1093,9 @@ class UniversalCastEngine(
         val sslCtx = resolveMutualTlsContext() ?: return false
         return try {
             (sslCtx.socketFactory.createSocket() as SSLSocket).use { socket ->
+                preferredNetworkProvider?.invoke(targetIp)?.let { net ->
+                    runCatching { net.bindSocket(socket) }
+                }
                 socket.connect(InetSocketAddress(targetIp, CAST_CONTROL_PORT), 2500)
                 socket.startHandshake()
                 val writer = PrintWriter(socket.getOutputStream(), true)
@@ -1081,6 +1143,9 @@ class UniversalCastEngine(
     private fun performMiracastRtspSenderHandshake(targetIp: String): Boolean {
         return try {
             Socket().use { socket ->
+                preferredNetworkProvider?.invoke(targetIp)?.let { net ->
+                    runCatching { net.bindSocket(socket) }
+                }
                 socket.connect(InetSocketAddress(targetIp, MIRACAST_RTSP_PORT), 1500)
                 val out = socket.getOutputStream()
                 val reader = BufferedReader(InputStreamReader(socket.getInputStream()))

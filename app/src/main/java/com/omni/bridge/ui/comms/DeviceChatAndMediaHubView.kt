@@ -169,6 +169,8 @@ fun DeviceChatAndMediaHubView(
     onRequestForwardItem: (DeviceChatItem) -> Unit,
     onDeleteItem: (String) -> Unit,
     onDismissStatusBanner: () -> Unit,
+    chatAutoSwitchWifiForFiles: Boolean = true,
+    onToggleChatAutoSwitchWifi: ((Boolean) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -270,6 +272,33 @@ fun DeviceChatAndMediaHubView(
                 contentPadding = PaddingValues(horizontal = 4.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
+                if (onToggleChatAutoSwitchWifi != null) {
+                    item(key = "chat_auto_wifi_chip") {
+                        FilterChip(
+                            selected = chatAutoSwitchWifiForFiles,
+                            onClick = { onToggleChatAutoSwitchWifi(!chatAutoSwitchWifiForFiles) },
+                            shape = RoundedCornerShape(999.dp),
+                            leadingIcon = {
+                                Icon(
+                                    painter = painterResource(
+                                        if (chatAutoSwitchWifiForFiles) R.drawable.ic_wifi else R.drawable.ic_bluetooth
+                                    ),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = if (chatAutoSwitchWifiForFiles) "Auto Wi-Fi" else "BT Only",
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            },
+                            modifier = Modifier.testTag("chat_auto_wifi_toggle_chip")
+                        )
+                    }
+                }
                 items(DeviceChatFilter.entries) { filter ->
                     FilterChip(
                         selected = chatHubState.activeFilter == filter,

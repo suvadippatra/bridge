@@ -83,6 +83,9 @@ class WifiDirectQrPairingManager(
     private val _activeGroupPayload = MutableStateFlow<ControlPacket.QrPairingPayload?>(null)
     val activeGroupPayload: StateFlow<ControlPacket.QrPairingPayload?> = _activeGroupPayload.asStateFlow()
 
+    private val _isPreparingGroup = MutableStateFlow(false)
+    val isPreparingGroup: StateFlow<Boolean> = _isPreparingGroup.asStateFlow()
+
     private val _previewFrameBitmap = MutableStateFlow<Bitmap?>(null)
     val previewFrameBitmap: StateFlow<Bitmap?> = _previewFrameBitmap.asStateFlow()
 
@@ -144,30 +147,44 @@ class WifiDirectQrPairingManager(
             sessionAuthToken = token
         )
         _activeGroupPayload.value = initial
+        _isPreparingGroup.value = true
         onPayloadUpdated(initial)
 
         val sharedTransport = wifiDirectTransport
         if (sharedTransport != null) {
             sharedTransport.start()
-            sharedTransport.createGroupWithCredentials { ssid, pass, ip ->
-                val updated = initial.copy(
-                    btMac = "",
-                    wifiDirectSsid = ssid,
-                    wifiDirectPassphrase = pass,
-                    groupOwnerIp = ip.ifBlank { DEFAULT_GROUP_OWNER_IP },
-                    controlPort = LanDiscoveryAndTcpTransport.TCP_CONTROL_PORT,
-                    sessionAuthToken = token
-                )
-                _activeGroupPayload.value = updated
-                onPayloadUpdated(updated)
-            }
+            sharedTransport.createGroupWithCredentials(
+                onCredentialsReady = { ssid, pass, ip ->
+                    val updated = initial.copy(
+                        btMac = "",
+                        wifiDirectSsid = ssid,
+                        wifiDirectPassphrase = pass,
+                        groupOwnerIp = ip.ifBlank { DEFAULT_GROUP_OWNER_IP },
+                        controlPort = LanDiscoveryAndTcpTransport.TCP_CONTROL_PORT,
+                        sessionAuthToken = token
+                    )
+                    _activeGroupPayload.value = updated
+                    _isPreparingGroup.value = false
+                    onPayloadUpdated(updated)
+                },
+                onFailed = {
+                    _isPreparingGroup.value = false
+                }
+            )
+            mainHandler.postDelayed({ _isPreparingGroup.value = false }, 4_000L)
             return
         }
 
-        val manager = wifiP2pManager ?: return
+        val manager = wifiP2pManager ?: run {
+            _isPreparingGroup.value = false
+            return
+        }
         val channel = p2pChannel ?: runCatching {
             manager.initialize(appContext, Looper.getMainLooper(), null)
-        }.getOrNull()?.also { p2pChannel = it } ?: return
+        }.getOrNull()?.also { p2pChannel = it } ?: run {
+            _isPreparingGroup.value = false
+            return
+        }
 
         fun pollGroupInfo(attempt: Int) {
             runCatching {
@@ -182,12 +199,15 @@ class WifiDirectQrPairingManager(
                             sessionAuthToken = token
                         )
                         _activeGroupPayload.value = updated
+                        _isPreparingGroup.value = false
                         onPayloadUpdated(updated)
                     } else if (attempt < 6) {
                         mainHandler.postDelayed({ pollGroupInfo(attempt + 1) }, 400L)
+                    } else {
+                        _isPreparingGroup.value = false
                     }
                 }
-            }
+            }.onFailure { _isPreparingGroup.value = false }
         }
 
         runCatching {
@@ -198,13 +218,14 @@ class WifiDirectQrPairingManager(
                     createGroupWith5GhzFallback(manager, channel) { pollGroupInfo(0) }
                 }
             }
-        }
+        }.onFailure { _isPreparingGroup.value = false }
     }
 
     @SuppressLint("MissingPermission")
     fun joinScannedWifiDirectGroup(
         payload: ControlPacket.QrPairingPayload,
-        onGroupJoined: (groupOwnerIp: String, controlPort: Int) -> Unit
+        onGroupJoined: (groupOwnerIp: String, controlPort: Int) -> Unit,
+        onFailed: (String) -> Unit = {}
     ) {
         val targetIp = payload.groupOwnerIp.ifBlank { DEFAULT_GROUP_OWNER_IP }
         val targetPort = if (payload.controlPort > 0) payload.controlPort else LanDiscoveryAndTcpTransport.TCP_CONTROL_PORT
@@ -212,7 +233,16 @@ class WifiDirectQrPairingManager(
         val passphrase = payload.wifiDirectPassphrase.trim()
 
         if (ssid.isBlank() || passphrase.length < 8) {
-            onGroupJoined(targetIp, targetPort)
+            val lanFallback = payload.lanIpv4.trim().ifBlank { payload.lastKnownIp?.trim().orEmpty() }
+            if (lanFallback.isNotBlank()) {
+                onGroupJoined(lanFallback, targetPort)
+            } else if (targetIp.isNotBlank() && targetIp != DEFAULT_GROUP_OWNER_IP) {
+                onGroupJoined(targetIp, targetPort)
+            } else {
+                val msg = "Host Wi-Fi Direct group not ready — ask Host to refresh Wi-Fi QR"
+                _lastScanStatus.value = msg
+                onFailed(msg)
+            }
             return
         }
 
@@ -243,7 +273,7 @@ class WifiDirectQrPairingManager(
                     activeWifiDirectNetwork = null
                     runCatching { cm.bindProcessToNetwork(null) }
                     if (notified.compareAndSet(false, true)) {
-                        joinViaWifiP2pConfigFallback(ssid, passphrase, targetIp, targetPort, onGroupJoined)
+                        joinViaWifiP2pConfigFallback(ssid, passphrase, targetIp, targetPort, onGroupJoined, onFailed)
                     }
                 }
             }
@@ -253,11 +283,11 @@ class WifiDirectQrPairingManager(
                 cm.requestNetwork(request, callback, 35_000)
             }.onFailure {
                 if (notified.compareAndSet(false, true)) {
-                    joinViaWifiP2pConfigFallback(ssid, passphrase, targetIp, targetPort, onGroupJoined)
+                    joinViaWifiP2pConfigFallback(ssid, passphrase, targetIp, targetPort, onGroupJoined, onFailed)
                 }
             }
         } else {
-            joinViaWifiP2pConfigFallback(ssid, passphrase, targetIp, targetPort, onGroupJoined)
+            joinViaWifiP2pConfigFallback(ssid, passphrase, targetIp, targetPort, onGroupJoined, onFailed)
         }
     }
 
@@ -267,7 +297,8 @@ class WifiDirectQrPairingManager(
         passphrase: String,
         targetIp: String,
         targetPort: Int,
-        onGroupJoined: (String, Int) -> Unit
+        onGroupJoined: (String, Int) -> Unit,
+        onFailed: (String) -> Unit = {}
     ) {
         val sharedTransport = wifiDirectTransport
         if (sharedTransport != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -275,7 +306,7 @@ class WifiDirectQrPairingManager(
                 if (joined) {
                     mainHandler.post { onGroupJoined(targetIp, targetPort) }
                 } else {
-                    // Fallback direct WifiP2pManager.connect attempt before dialing
+                    // Fallback direct WifiP2pManager.connect attempt before reporting failure
                     val manager = wifiP2pManager
                     val channel = p2pChannel ?: manager?.initialize(appContext, Looper.getMainLooper(), null)?.also { p2pChannel = it }
                     val configAuto = if (manager != null && channel != null) {
@@ -290,10 +321,16 @@ class WifiDirectQrPairingManager(
                     if (manager != null && channel != null && configAuto != null) {
                         manager.connect(channel, configAuto, object : WifiP2pManager.ActionListener {
                             override fun onSuccess() { mainHandler.postDelayed({ onGroupJoined(targetIp, targetPort) }, 900L) }
-                            override fun onFailure(rAuto: Int) { mainHandler.post { onGroupJoined(targetIp, targetPort) } }
+                            override fun onFailure(rAuto: Int) {
+                                val msg = "Wi-Fi Direct join failed (code=$rAuto)"
+                                _lastScanStatus.value = msg
+                                mainHandler.post { onFailed(msg) }
+                            }
                         })
                     } else {
-                        mainHandler.post { onGroupJoined(targetIp, targetPort) }
+                        val msg = "Wi-Fi Direct unavailable on this device"
+                        _lastScanStatus.value = msg
+                        mainHandler.post { onFailed(msg) }
                     }
                 }
             }
@@ -324,10 +361,16 @@ class WifiDirectQrPairingManager(
                         if (config2g != null && configAuto != null) {
                             manager.connect(channel, configAuto, object : WifiP2pManager.ActionListener {
                                 override fun onSuccess() { mainHandler.postDelayed({ onGroupJoined(targetIp, targetPort) }, 900L) }
-                                override fun onFailure(rAuto: Int) { mainHandler.post { onGroupJoined(targetIp, targetPort) } }
+                                override fun onFailure(rAuto: Int) {
+                                    val msg = "Wi-Fi Direct join failed (code=$rAuto)"
+                                    _lastScanStatus.value = msg
+                                    mainHandler.post { onFailed(msg) }
+                                }
                             })
                         } else {
-                            mainHandler.post { onGroupJoined(targetIp, targetPort) }
+                            val msg = "Wi-Fi Direct join failed (code=$rPrimary)"
+                            _lastScanStatus.value = msg
+                            mainHandler.post { onFailed(msg) }
                         }
                     }
                 })
@@ -387,7 +430,9 @@ class WifiDirectQrPairingManager(
                 return
             }
         }
-        mainHandler.post { onGroupJoined(targetIp, targetPort) }
+        val msg = "Wi-Fi Direct join unavailable"
+        _lastScanStatus.value = msg
+        mainHandler.post { onFailed(msg) }
     }
 
     @SuppressLint("MissingPermission")

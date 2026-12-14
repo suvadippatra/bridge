@@ -290,33 +290,91 @@ sealed interface TouchpadAction {
 }
 
 /**
- * Rate-independent Virtual Trackpad gesture recognizer tuned for 60Hz/90Hz/120Hz/144Hz screens.
- * Clamps frame delta `dtMs` into `[4f, 50f]`, enforces a 1.8px jitter deadzone, applies smooth
- * velocity-based pointer acceleration, and classifies 1/2/3-finger trackpad gestures.
+ * Laptop-grade Virtual Trackpad gesture recognizer tuned for 60Hz/90Hz/120Hz/144Hz screens.
+ *
+ * Uses DPI-normalized 3-zone libinput-style acceleration (precision slow zone, linear cruise zone,
+ * ballistic flick zone) with sub-pixel remainder accumulation so slow precision movements never
+ * stall against a sticky deadzone, plus 2-finger scroll fling velocity computation.
  */
 class TouchpadGestureRecognizer(
     var sensitivity: Float = 1.35f,
-    var accelerationExponent: Float = 1.28f
+    var accelerationExponent: Float = 1.28f,
+    var naturalScroll: Boolean = true
 ) {
     companion object {
-        const val DEADZONE_PX = 1.8f
-        const val TAP_MAX_TRAVEL_PX = 12f
+        const val DEADZONE_PX = 0.35f
+        const val PRECISION_SPEED_DP_PER_MS = 0.08f
+        const val CRUISE_SPEED_DP_PER_MS = 0.45f
+        const val TAP_MAX_TRAVEL_PX = 14f
         const val TAP_MAX_DURATION_MS = 240L
         const val LONG_PRESS_MIN_DURATION_MS = 450L
         const val DOUBLE_TAP_WINDOW_MS = 280L
-        const val TWO_FINGER_TAP_MAX_TRAVEL_PX = 18f
+        const val TWO_FINGER_TAP_MAX_TRAVEL_PX = 20f
         const val TWO_FINGER_TAP_MAX_DURATION_MS = 280L
-        const val THREE_FINGER_FLICK_THRESHOLD_PX = 70f
+        const val THREE_FINGER_FLICK_THRESHOLD_PX = 68f
+        const val SCROLL_FLING_MIN_VELOCITY_DP_PER_SEC = 180f
     }
 
-    fun computeAcceleratedDelta(rawDx: Float, rawDy: Float, dtMs: Float): DesktopPoint {
+    private var remainderX: Float = 0f
+    private var remainderY: Float = 0f
+
+    fun resetAccumulators() {
+        remainderX = 0f
+        remainderY = 0f
+    }
+
+    /**
+     * DPI-normalized 3-zone libinput-style pointer acceleration with sub-pixel remainder carry.
+     * Returns accelerated displacement in dp so movement feels identical across phones & tablets.
+     */
+    fun computeAcceleratedDeltaDp(dxDp: Float, dyDp: Float, dtMs: Float): DesktopPoint {
         val clampedDt = dtMs.coerceIn(4f, 50f)
-        val distance = hypot(rawDx.toDouble(), rawDy.toDouble()).toFloat()
-        if (distance < DEADZONE_PX) return DesktopPoint(0f, 0f)
-        val velocity = distance / clampedDt
-        val accelGain = (1.0f + minOf(velocity / 0.8f, 2.5f)).coerceIn(1.0f, 3.5f)
-        val scale = sensitivity * accelGain
-        return DesktopPoint(rawDx * scale, rawDy * scale)
+        val distanceDp = hypot(dxDp.toDouble(), dyDp.toDouble()).toFloat()
+        if (distanceDp < 0.01f) return DesktopPoint(0f, 0f)
+
+        val speedDpPerMs = distanceDp / clampedDt
+        val curveGain = when {
+            speedDpPerMs < PRECISION_SPEED_DP_PER_MS -> {
+                // Zone 1: Precision micro-targeting
+                0.68f + (speedDpPerMs / PRECISION_SPEED_DP_PER_MS) * 0.27f
+            }
+            speedDpPerMs < CRUISE_SPEED_DP_PER_MS -> {
+                // Zone 2: Smooth linear cruise
+                val t = (speedDpPerMs - PRECISION_SPEED_DP_PER_MS) / (CRUISE_SPEED_DP_PER_MS - PRECISION_SPEED_DP_PER_MS)
+                0.95f + t * 0.80f
+            }
+            else -> {
+                // Zone 3: Fast cross-screen flick
+                val excess = (speedDpPerMs - CRUISE_SPEED_DP_PER_MS).coerceAtMost(2.5f)
+                (1.75f + excess * 0.62f).coerceAtMost(3.25f)
+            }
+        }
+
+        val scale = sensitivity * curveGain
+        val rawOutX = dxDp * scale + remainderX
+        val rawOutY = dyDp * scale + remainderY
+
+        // Emit quarter-dp quantized increments while preserving exact fractional remainder
+        val emitX = kotlin.math.truncate(rawOutX * 4f) / 4f
+        val emitY = kotlin.math.truncate(rawOutY * 4f) / 4f
+        remainderX = rawOutX - emitX
+        remainderY = rawOutY - emitY
+        return DesktopPoint(emitX, emitY)
+    }
+
+    fun computeAcceleratedDelta(rawDx: Float, rawDy: Float, dtMs: Float, density: Float = 1f): DesktopPoint {
+        val safeDensity = density.coerceAtLeast(0.5f)
+        val dpResult = computeAcceleratedDeltaDp(rawDx / safeDensity, rawDy / safeDensity, dtMs)
+        return DesktopPoint(dpResult.x * safeDensity, dpResult.y * safeDensity)
+    }
+
+    fun computeScrollFlingDelta(vxDpPerSec: Float, vyDpPerSec: Float): DesktopPoint? {
+        val speed = hypot(vxDpPerSec.toDouble(), vyDpPerSec.toDouble()).toFloat()
+        if (speed < SCROLL_FLING_MIN_VELOCITY_DP_PER_SEC) return null
+        val sign = if (naturalScroll) 1f else -1f
+        val flingX = (vxDpPerSec * 0.24f * sign).coerceIn(-360f, 360f)
+        val flingY = (vyDpPerSec * 0.24f * sign).coerceIn(-480f, 480f)
+        return DesktopPoint(flingX, flingY)
     }
 
     fun classifySingleFingerTap(elapsedMs: Long, totalTravelPx: Float): TouchpadAction? {
@@ -341,16 +399,17 @@ class TouchpadGestureRecognizer(
         }
     }
 
-    fun classifyTwoFingerScroll(rawDx: Float, rawDy: Float, scrollGain: Float = 1.6f): TouchpadAction.Scroll? {
+    fun classifyTwoFingerScroll(rawDx: Float, rawDy: Float, scrollGain: Float = 1.65f): TouchpadAction.Scroll? {
         val distance = hypot(rawDx.toDouble(), rawDy.toDouble()).toFloat()
         if (distance < DEADZONE_PX) return null
-        return TouchpadAction.Scroll(rawDx * scrollGain, rawDy * scrollGain)
+        val sign = if (naturalScroll) 1f else -1f
+        return TouchpadAction.Scroll(rawDx * scrollGain * sign, rawDy * scrollGain * sign)
     }
 
     fun classifyPinchZoom(previousSpanPx: Float, currentSpanPx: Float): TouchpadAction.PinchZoom? {
         if (previousSpanPx <= 24f || currentSpanPx <= 24f) return null
         val spanDelta = kotlin.math.abs(currentSpanPx - previousSpanPx)
-        if (spanDelta < 6f) return null
+        if (spanDelta < 5f) return null
         val ratio = (currentSpanPx / previousSpanPx).coerceIn(0.75f, 1.35f)
         return TouchpadAction.PinchZoom(ratio)
     }

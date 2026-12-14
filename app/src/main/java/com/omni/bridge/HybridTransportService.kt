@@ -257,6 +257,48 @@ class HybridTransportService : Service() {
                 return START_STICKY
             }
 
+            ACTION_REMOTE_ACTION_GRANT -> {
+                val reqId = intent.getStringExtra(EXTRA_REMOTE_ACTION_REQUEST_ID).orEmpty()
+                if (reqId.isNotBlank()) {
+                    router.remoteActionCoordinator.respondToRequest(reqId, granted = true)
+                }
+                return START_STICKY
+            }
+
+            ACTION_REMOTE_ACTION_DENY -> {
+                val reqId = intent.getStringExtra(EXTRA_REMOTE_ACTION_REQUEST_ID).orEmpty()
+                if (reqId.isNotBlank()) {
+                    router.remoteActionCoordinator.respondToRequest(reqId, granted = false)
+                }
+                return START_STICKY
+            }
+
+            ACTION_REFRESH_NOTIFICATION_THEME -> {
+                if (isInForeground) {
+                    val liveConnectedPeers = router.peers.value.filter {
+                        it.connectionLifecycleState == ConnectionLifecycleState.CONNECTED
+                    }
+                    val hasActiveWifiPeer = liveConnectedPeers.any {
+                        it.activeTransport == TransportType.WIFI_DIRECT ||
+                            it.activeTransport == TransportType.HOTSPOT_AP ||
+                            it.activeTransport == TransportType.LAN_MDNS
+                    }
+                    val (title, body) = formatCleanNotificationStatus(
+                        peerNames = liveConnectedPeers.map { (it.customAliasName ?: it.deviceName).ifBlank { "Device" } },
+                        hasWifiLink = hasActiveWifiPeer,
+                        hasBluetoothLink = router.health.value.bluetoothConnectedCount > 0,
+                        isBackpackMode = router.health.value.isBackpackMode
+                    )
+                    runCatching {
+                        getSystemService(NotificationManager::class.java)?.notify(
+                            NOTIFICATION_ID,
+                            buildNotification(title = title, statusText = body)
+                        )
+                    }
+                }
+                return START_STICKY
+            }
+
             else -> {
                 val defaultHub = router.settingsStore.resolveIsHubRole()
                 val hubMode = if (intent.hasExtra(EXTRA_HUB_MODE)) {
@@ -478,10 +520,27 @@ class HybridTransportService : Service() {
                         TransportType.BLUETOOTH_RFCOMM -> "Bluetooth"
                         else -> "Direct"
                     }
+                    val activeRadios = buildList {
+                        if (peer.isWifiConnected) add("Wi-Fi")
+                        if (peer.isMobileDataActive) {
+                            add(peer.cellularNetworkType.ifBlank { "Cellular" })
+                        }
+                        if (peer.isBluetoothActive) add("BT")
+                    }
+                    val radioPart = if (activeRadios.isNotEmpty()) " [${activeRadios.joinToString("+")}]" else ""
                     val battBucket = if (peer.batteryPct > 0) (peer.batteryPct / 5) * 5 else 0
-                    val battPart = if (battBucket > 0) " · ${battBucket}%" else ""
-                    val tempPart = if (peer.tempCelsius > 0f) " · ${peer.tempCelsius.toInt()}°C" else ""
-                    "• $name — $transportLabel$battPart$tempPart"
+                    val battPart = when {
+                        battBucket > 0 && peer.isCharging -> " · ${battBucket}% Charging"
+                        battBucket > 0 -> " · ${battBucket}%"
+                        else -> ""
+                    }
+                    val thermalPart = when (peer.thermalStatus) {
+                        ThermalStatusLevel.CRITICAL -> " · Overheating ${peer.tempCelsius.toInt()}°C"
+                        ThermalStatusLevel.HOT -> " · Hot ${peer.tempCelsius.toInt()}°C"
+                        ThermalStatusLevel.WARM -> if (peer.tempCelsius >= 38f) " · Warm ${peer.tempCelsius.toInt()}°C" else ""
+                        ThermalStatusLevel.NORMAL -> if (peer.tempCelsius > 0f) " · ${peer.tempCelsius.toInt()}°C" else ""
+                    }
+                    "• $name — $transportLabel$radioPart$battPart$thermalPart"
                 }.toMutableList()
                 if (!fileState.webDropUrl.isNullOrBlank()) {
                     peerLines.add("Quick Drop: ${fileState.webDropUrl}")
@@ -736,7 +795,7 @@ class HybridTransportService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification_bridge)
-            .setColor(0xFF4F46E5.toInt())
+            .setColor(com.omni.bridge.ui.theme.NotificationThemeResolver.resolveAccentArgb(this))
             .setContentTitle(groupName)
             .setContentText(collapsedText)
             .setSubText("Studio Audio Group")
@@ -799,7 +858,7 @@ class HybridTransportService : Service() {
         val formattedCode = PacketCodec.formatSixDigitCode(session.verificationCode)
         return NotificationCompat.Builder(this, MEDIA_ALERT_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification_bridge)
-            .setColor(0xFF4F46E5.toInt())
+            .setColor(com.omni.bridge.ui.theme.NotificationThemeResolver.resolveAccentArgb(this))
             .setContentTitle("Pair with ${session.peerDeviceName}")
             .setContentText("PIN: $formattedCode · ${session.peerRole.label}")
             .setSubText("Device Pairing")
@@ -838,7 +897,7 @@ class HybridTransportService : Service() {
         )
         return NotificationCompat.Builder(this, MEDIA_ALERT_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification_bridge)
-            .setColor(0xFF4F46E5.toInt())
+            .setColor(com.omni.bridge.ui.theme.NotificationThemeResolver.resolveAccentArgb(this))
             .setContentTitle("$hostName · Video Cast")
             .setContentText(videoTitle.ifBlank { groupName })
             .setSubText("Studio Cast")
@@ -1056,7 +1115,7 @@ class HybridTransportService : Service() {
             .setContentText(statusText)
             .setSubText(subText)
             .setSmallIcon(R.drawable.ic_notification_bridge)
-            .setColor(0xFF4F46E5.toInt())
+            .setColor(com.omni.bridge.ui.theme.NotificationThemeResolver.resolveAccentArgb(this))
             .setContentIntent(contentPendingIntent)
             .setOngoing(true)
             .setVisibility(
@@ -1116,6 +1175,10 @@ class HybridTransportService : Service() {
         const val ACTION_REMOTE_CALL_MUTE = "com.omni.bridge.action.REMOTE_CALL_MUTE"
         const val ACTION_REMOTE_CALL_TOGGLE_HOLD = "com.omni.bridge.action.REMOTE_CALL_TOGGLE_HOLD"
         const val ACTION_REMOTE_CALL_TOGGLE_SPEAKER = "com.omni.bridge.action.REMOTE_CALL_TOGGLE_SPEAKER"
+        const val ACTION_REMOTE_ACTION_GRANT = "com.omni.bridge.action.REMOTE_ACTION_GRANT"
+        const val ACTION_REMOTE_ACTION_DENY = "com.omni.bridge.action.REMOTE_ACTION_DENY"
+        const val EXTRA_REMOTE_ACTION_REQUEST_ID = "extra_remote_action_request_id"
+        const val ACTION_REFRESH_NOTIFICATION_THEME = "com.omni.bridge.action.REFRESH_NOTIFICATION_THEME"
         const val EXTRA_CALL_ID = "extra_remote_call_id"
 
         const val EXTRA_HUB_MODE = "extra_hub_mode"
@@ -1233,6 +1296,16 @@ class HybridTransportService : Service() {
             }
             safeRunLogged("StopService", category = AppErrorCategory.TRANSPORT) {
                 context.startService(intent)
+            }
+        }
+
+        fun refreshNotificationTheme(context: Context) {
+            if (!_isServiceRunning.value) return
+            val intent = Intent(context.applicationContext, HybridTransportService::class.java).apply {
+                action = ACTION_REFRESH_NOTIFICATION_THEME
+            }
+            safeRunLogged("RefreshNotificationTheme", category = AppErrorCategory.SYSTEM) {
+                context.applicationContext.startService(intent)
             }
         }
 

@@ -62,10 +62,9 @@ class BridgeSettingsStoreTest {
     }
 
     @Test
-    fun `saved peers management and default peer persistence`() {
+    fun `saved peers management removes default peer concept and persists peers`() {
         val store = BridgeSettingsStore(context)
         assertTrue(store.savedPeers.value.isEmpty())
-        assertNull(store.defaultPeerId.value)
 
         val peer1 = SavedPeerRecord(
             deviceId = "node-alpha",
@@ -78,8 +77,8 @@ class BridgeSettingsStoreTest {
         store.saveOrUpdatePeer(peer1)
 
         assertEquals(1, store.savedPeers.value.size)
-        // In Simultaneous mode, default peer resolves to null
-        assertNull(store.defaultPeerId.value)
+        // Default device concept is removed: isDefault is always normalized to false
+        assertFalse(store.savedPeers.value.first().isDefault)
 
         store.renamePeer("node-alpha", "Living Room Display")
         assertEquals("Living Room Display", store.savedPeers.value.first().customName)
@@ -98,6 +97,7 @@ class BridgeSettingsStoreTest {
         // Reload from SharedPreferences
         val reloaded = BridgeSettingsStore(context)
         assertEquals(1, reloaded.savedPeers.value.size)
+        assertFalse(reloaded.savedPeers.value.first().isDefault)
     }
 
     @Test
@@ -438,7 +438,6 @@ class BridgeSettingsStoreTest {
         // First initialization executes the one-time reset
         val store = BridgeSettingsStore(context)
         assertTrue(store.savedPeers.value.isEmpty())
-        assertNull(store.defaultPeerId.value)
         assertTrue(store.savedAudioAccessories.value.isEmpty())
         assertEquals("", store.savedHeadphoneMac.value)
         assertEquals(
@@ -463,7 +462,6 @@ class BridgeSettingsStoreTest {
         // Manual clear removes everything immediately
         reloaded.clearAllSavedDevicesAndAccessories()
         assertTrue(reloaded.savedPeers.value.isEmpty())
-        assertNull(reloaded.defaultPeerId.value)
         assertTrue(reloaded.savedAudioAccessories.value.isEmpty())
         assertEquals("", reloaded.savedHeadphoneMac.value)
     }

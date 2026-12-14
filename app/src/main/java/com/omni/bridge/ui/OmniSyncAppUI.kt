@@ -203,7 +203,6 @@ fun OmniSyncAppUI(
     }
 
     val activeTargetPeer: PeerDeviceState? = connectedPeers.singleOrNull()
-        ?: connectedPeers.find { it.deviceId == uiState.defaultPeerId || it.isDefaultPeer }
         ?: connectedPeers.firstOrNull()
 
     val visibleTabs = remember {
@@ -485,7 +484,6 @@ fun OmniSyncAppUI(
                             UltraSlimTopAppBar(
                                 currentTabTitle = stringResource(currentTab.titleRes),
                                 activeTransport = activeTransport,
-                                defaultPeerId = uiState.defaultPeerId,
                                 peers = connectedPeers,
                                 savedPeers = uiState.savedPeers,
                                 onOpenPeerQuickSheet = { showPeerQuickSheet = true },
@@ -764,7 +762,6 @@ fun OmniSyncAppUI(
                                         onSetTopologyMode = { viewModel.setTopologyMode(it) },
                                         onOpenQrPairing = openQr,
                                         onOpenDeviceWorkspace = { viewModel.openDeviceWorkspace(it) },
-                                        onMakeDefaultPeer = { viewModel.setDefaultSavedPeer(it) },
                                         onRenamePeer = { id, name -> viewModel.renameSavedPeer(id, name) },
                                         onDisconnectPeerKeepSaved = { viewModel.disconnectPeerKeepSaved(it) },
                                         onRemoveSavedPeer = { viewModel.removeSavedPeer(it) },
@@ -835,12 +832,17 @@ fun OmniSyncAppUI(
                                             when (transport) {
                                                 TransportType.BLUETOOTH_RFCOMM -> {
                                                     viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_BLUETOOTH) {
-                                                        viewModel.connectSavedOrScannedPeer(peerId)
+                                                        viewModel.switchPeerToBluetooth(peerId)
+                                                    }
+                                                }
+                                                TransportType.LAN_MDNS -> {
+                                                    viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_WIFI) {
+                                                        viewModel.switchPeerToWifi(peerId, preferWifiDirect = false)
                                                     }
                                                 }
                                                 TransportType.WIFI_DIRECT -> {
                                                     viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_WIFI) {
-                                                        viewModel.escalateToWifiDirect()
+                                                        viewModel.switchPeerToWifi(peerId, preferWifiDirect = true)
                                                     }
                                                 }
                                                 TransportType.HOTSPOT_AP -> {
@@ -853,7 +855,7 @@ fun OmniSyncAppUI(
                                                 }
                                                 else -> {
                                                     viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_WIFI) {
-                                                        viewModel.connectSavedOrScannedPeer(peerId)
+                                                        viewModel.switchPeerToWifi(peerId, preferWifiDirect = false)
                                                     }
                                                 }
                                             }
@@ -1038,7 +1040,20 @@ fun OmniSyncAppUI(
                                 onJoinTempBroadcast = { broadcast, passcode ->
                                     viewModel.joinTempNearbyBroadcast(broadcast, passcode)
                                 },
-                                onLeaveTempGuestSession = { viewModel.leaveTempGuestSession() }
+                                onLeaveTempGuestSession = { viewModel.leaveTempGuestSession() },
+                                studioScannerState = uiState.studioScannerState,
+                                onToggleStudioScan = { enabled -> viewModel.setStudioScannerActive(enabled) },
+                                onRefreshStudioScan = { viewModel.refreshStudioBroadcastScan() },
+                                onSelectStudioScanCategory = { cat -> viewModel.selectStudioBroadcastCategory(cat) },
+                                onConnectUnifiedSource = { src, passcode ->
+                                    viewModel.connectUnifiedBroadcastSource(src, passcode)
+                                },
+                                onDisconnectUnifiedSource = { src ->
+                                    viewModel.disconnectUnifiedBroadcastSource(src)
+                                },
+                                onSelectAudioShareMode = { mode -> viewModel.setAudioShareMode(mode) },
+                                onStartBluetoothSpeakerMode = { viewModel.startBluetoothSpeakerMode() },
+                                onStopBluetoothSpeakerMode = { viewModel.stopBluetoothSpeakerMode() }
                             )
 
                             PrimaryTab.COMMS -> {
@@ -1266,6 +1281,27 @@ fun OmniSyncAppUI(
                                 onAutoReadIncomingSmsAloudChange = { enabled ->
                                     viewModel.setAutoReadIncomingSmsAloud(enabled)
                                 },
+                                connectedPeers = connectedPeers,
+                                activeTransport = activeTransport,
+                                onSwitchToWifi = { targetPeerId ->
+                                    viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_WIFI) {
+                                        viewModel.switchPeerToWifi(targetPeerId, preferWifiDirect = false)
+                                    }
+                                },
+                                onSwitchToBluetooth = { targetPeerId ->
+                                    viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_BLUETOOTH) {
+                                        viewModel.switchPeerToBluetooth(targetPeerId)
+                                    }
+                                },
+                                onAutoSwitchSameWifiChange = { enabled ->
+                                    viewModel.setAutoSwitchSameWifiEnabled(enabled)
+                                },
+                                onChatAutoSwitchWifiForFilesChange = { enabled ->
+                                    viewModel.setChatAutoSwitchWifiForFiles(enabled)
+                                },
+                                onChatAutoDownloadIncomingFilesChange = { enabled ->
+                                    viewModel.setChatAutoDownloadIncomingFiles(enabled)
+                                },
                                 onConnectByIp = { ip ->
                                     viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_WIFI) {
                                         viewModel.connectByIp(ip)
@@ -1303,7 +1339,6 @@ fun OmniSyncAppUI(
                             viewModel.connectSavedOrScannedPeer(id)
                         }
                     },
-                    onMakeDefaultPeer = { viewModel.setDefaultSavedPeer(it) },
                     onStartBluetoothScan = {
                         viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_BLUETOOTH) {
                             viewModel.startBluetoothDiscoveryScan()
@@ -1440,6 +1475,7 @@ fun OmniSyncAppUI(
                 isScanningCamera = uiState.isQrCameraScanning,
                 scanStatus = uiState.qrScanStatus,
                 isConnecting = uiState.isConnectingPeerId != null,
+                isPreparingWifiGroup = uiState.isQrGroupPreparing,
                 onStartCameraScan = {
                     viewModel.startCameraQrScanner { payload ->
                         viewModel.stopCameraQrScanner()
@@ -1496,14 +1532,24 @@ fun OmniSyncAppUI(
                     localNode = uiState.localNode,
                     peers = connectedPeers,
                     savedPeers = uiState.savedPeers,
-                    defaultPeerId = uiState.defaultPeerId,
                     activeTransport = activeTransport,
+                    autoSwitchSameWifiEnabled = uiState.autoSwitchSameWifiEnabled,
                     backpackScopeMode = uiState.backpackScopeMode,
                     selectedHotspotBand = uiState.selectedHotspotBand,
                     networkTelemetry = uiState.networkTelemetry,
                     onClose = { showPeerQuickSheet = false },
-                    onSelectDefaultPeer = { peerId ->
-                        viewModel.setDefaultSavedPeer(peerId)
+                    onSwitchToWifi = { targetPeerId ->
+                        viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_WIFI) {
+                            viewModel.switchPeerToWifi(targetPeerId, preferWifiDirect = false)
+                        }
+                    },
+                    onSwitchToBluetooth = { targetPeerId ->
+                        viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_BLUETOOTH) {
+                            viewModel.switchPeerToBluetooth(targetPeerId)
+                        }
+                    },
+                    onAutoSwitchSameWifiChange = { enabled ->
+                        viewModel.setAutoSwitchSameWifiEnabled(enabled)
                     },
                     onWakeOrReconnectPeer = { peerId ->
                         viewModel.wakeDefaultPeerNow(peerId)
@@ -1572,7 +1618,6 @@ fun OmniSyncAppUI(
             ) {
                 BackpackModeQuickSheet(
                     peers = connectedPeers,
-                    defaultPeerId = uiState.defaultPeerId,
                     backpackScopeMode = uiState.backpackScopeMode,
                     speakerFirewallEnabled = uiState.backpackSpeakerFirewallEnabled,
                     onSelectBackpackScope = { mode ->
@@ -1766,6 +1811,14 @@ fun OmniSyncAppUI(
             )
         }
 
+        uiState.pendingRemoteActionRequest?.let { pendingReq ->
+            com.omni.bridge.ui.modals.RemoteActionRequestDialog(
+                request = pendingReq,
+                onGrant = { reqId -> viewModel.respondToRemoteAction(reqId, granted = true) },
+                onDeny = { reqId -> viewModel.respondToRemoteAction(reqId, granted = false) }
+            )
+        }
+
         AnimatedVisibility(
             visible = offlineToastMessage != null,
             enter = fadeIn(),
@@ -1811,19 +1864,16 @@ fun OmniSyncAppUI(
 private fun UltraSlimTopAppBar(
     currentTabTitle: String,
     activeTransport: TransportType,
-    defaultPeerId: String,
     peers: List<PeerDeviceState>,
     savedPeers: List<SavedPeerRecord>,
     onOpenPeerQuickSheet: () -> Unit,
     onOpenQuickShare: () -> Unit
 ) {
-    val singleOrDefaultPeer: PeerDeviceState? = remember(peers, defaultPeerId) {
+    val singleOrPrimaryPeer: PeerDeviceState? = remember(peers) {
         peers.singleOrNull()
-            ?: peers.find { it.deviceId == defaultPeerId || it.isDefaultPeer }
     }
-    val savedDefaultPeer: SavedPeerRecord? = remember(savedPeers, defaultPeerId) {
-        savedPeers.firstOrNull { it.isDefault || (defaultPeerId.isNotBlank() && it.deviceId == defaultPeerId) }
-            ?: savedPeers.firstOrNull()
+    val primarySavedPeer: SavedPeerRecord? = remember(savedPeers) {
+        savedPeers.firstOrNull()
     }
     val semanticColors = LocalBridgeSemanticColors.current
     val statusDotColor = when {
@@ -1835,7 +1885,7 @@ private fun UltraSlimTopAppBar(
         peers.isNotEmpty() ||
             activeTransport == TransportType.BLUETOOTH_RFCOMM ||
             activeTransport == TransportType.BLE_GATT -> semanticColors.statusBluetooth
-        savedDefaultPeer != null -> MaterialTheme.colorScheme.tertiary
+        primarySavedPeer != null -> MaterialTheme.colorScheme.tertiary
         else -> MaterialTheme.colorScheme.outline
     }
 
@@ -1873,16 +1923,16 @@ private fun UltraSlimTopAppBar(
             }
         },
         actions = {
-            val showPeerStatusChip = singleOrDefaultPeer != null || peers.size > 1 || savedDefaultPeer != null
+            val showPeerStatusChip = singleOrPrimaryPeer != null || peers.size > 1 || primarySavedPeer != null
             AnimatedVisibility(
                 visible = showPeerStatusChip,
                 enter = fadeIn() + expandHorizontally(),
                 exit = fadeOut() + shrinkHorizontally()
             ) {
-                if (singleOrDefaultPeer != null) {
-                    val isTablet = singleOrDefaultPeer.isTablet
-                    val displayName = singleOrDefaultPeer.customAliasName?.takeIf { it.isNotBlank() }
-                        ?: singleOrDefaultPeer.deviceName
+                if (singleOrPrimaryPeer != null) {
+                    val isTablet = singleOrPrimaryPeer.isTablet
+                    val displayName = singleOrPrimaryPeer.customAliasName?.takeIf { it.isNotBlank() }
+                        ?: singleOrPrimaryPeer.deviceName
                     Surface(
                         shape = RoundedCornerShape(999.dp),
                         color = MaterialTheme.colorScheme.secondaryContainer,
@@ -1948,7 +1998,7 @@ private fun UltraSlimTopAppBar(
                             )
                         }
                     }
-                } else if (savedDefaultPeer != null) {
+                } else if (primarySavedPeer != null) {
                     Surface(
                         shape = RoundedCornerShape(999.dp),
                         color = MaterialTheme.colorScheme.tertiaryContainer,
@@ -1966,14 +2016,14 @@ private fun UltraSlimTopAppBar(
                         ) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_bolt),
-                                contentDescription = "Wake Default Device",
+                                contentDescription = "Reconnect Saved Device",
                                 modifier = Modifier.size(14.dp),
                                 tint = MaterialTheme.colorScheme.onTertiaryContainer
                             )
-                            val defaultPeerLabel = savedDefaultPeer.customName?.takeIf { it.isNotBlank() }
-                                ?: savedDefaultPeer.deviceId
+                            val savedPeerLabel = primarySavedPeer.customName?.takeIf { it.isNotBlank() }
+                                ?: primarySavedPeer.deviceId
                             Text(
-                                text = defaultPeerLabel,
+                                text = savedPeerLabel,
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onTertiaryContainer,
@@ -2100,13 +2150,15 @@ private fun PeerAndBackpackQuickSheet(
     localNode: PeerDeviceState,
     peers: List<PeerDeviceState>,
     savedPeers: List<SavedPeerRecord>,
-    defaultPeerId: String,
     activeTransport: TransportType,
+    autoSwitchSameWifiEnabled: Boolean = true,
     backpackScopeMode: BackpackScopeMode,
     selectedHotspotBand: HotspotBand,
     networkTelemetry: NetworkTelemetryDashboardState = NetworkTelemetryDashboardState(),
     onClose: () -> Unit,
-    onSelectDefaultPeer: (String) -> Unit,
+    onSwitchToWifi: (String?) -> Unit = {},
+    onSwitchToBluetooth: (String?) -> Unit = {},
+    onAutoSwitchSameWifiChange: (Boolean) -> Unit = {},
     onWakeOrReconnectPeer: (String?) -> Unit,
     onOpenQuickShare: () -> Unit,
     onOpenQrPairing: () -> Unit = {},
@@ -2116,9 +2168,8 @@ private fun PeerAndBackpackQuickSheet(
     onWakeHotspot: () -> Unit,
     onStopHotspot: () -> Unit
 ) {
-    val primaryPeer = peers.firstOrNull { it.deviceId == defaultPeerId || it.isDefaultPeer } ?: peers.firstOrNull()
-    val savedDefaultPeer = savedPeers.firstOrNull { it.isDefault || (defaultPeerId.isNotBlank() && it.deviceId == defaultPeerId) }
-        ?: savedPeers.firstOrNull()
+    val primaryPeer = peers.firstOrNull()
+    val primarySavedPeer = savedPeers.firstOrNull()
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -2136,8 +2187,8 @@ private fun PeerAndBackpackQuickSheet(
                 Text(
                     text = primaryPeer?.customAliasName?.takeIf { it.isNotBlank() }
                         ?: primaryPeer?.deviceName
-                        ?: savedDefaultPeer?.customName?.takeIf { it.isNotBlank() }
-                        ?: savedDefaultPeer?.deviceId
+                        ?: primarySavedPeer?.customName?.takeIf { it.isNotBlank() }
+                        ?: primarySavedPeer?.deviceId
                         ?: localNode.deviceName,
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
@@ -2147,7 +2198,7 @@ private fun PeerAndBackpackQuickSheet(
                 Text(
                     text = when {
                         primaryPeer != null -> "Connected · ${transportLabel(activeTransport)}"
-                        savedDefaultPeer != null -> "Offline · Saved Default"
+                        primarySavedPeer != null -> "Offline · Saved"
                         else -> "Standby · Ready to Pair"
                     },
                     style = MaterialTheme.typography.bodySmall,
@@ -2207,6 +2258,16 @@ private fun PeerAndBackpackQuickSheet(
             }
         }
 
+        // Instant Wi-Fi / Bluetooth Transport Switcher inside Quick Menu Sheet
+        com.omni.bridge.ui.components.TransportSwitchMenuCard(
+            peers = peers,
+            activeTransport = activeTransport,
+            autoSwitchSameWifiEnabled = autoSwitchSameWifiEnabled,
+            onSwitchToWifi = onSwitchToWifi,
+            onSwitchToBluetooth = onSwitchToBluetooth,
+            onAutoSwitchSameWifiChange = onAutoSwitchSameWifiChange
+        )
+
         // Embedded Interactive Live Throughput & Latency Chart (only when connected or WebSocket active)
         if (peers.isNotEmpty() || networkTelemetry.isWebSocketSessionActive) {
             TelemetryChartDashboardCard(
@@ -2222,7 +2283,7 @@ private fun PeerAndBackpackQuickSheet(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             FilledTonalButton(
-                onClick = { onWakeOrReconnectPeer(savedDefaultPeer?.deviceId) },
+                onClick = { onWakeOrReconnectPeer(primarySavedPeer?.deviceId) },
                 modifier = Modifier
                     .weight(1f)
                     .testTag("quick_sheet_wake_default_peer_button"),
@@ -2235,7 +2296,7 @@ private fun PeerAndBackpackQuickSheet(
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = if (primaryPeer != null) "Refresh Link" else "Wake Default",
+                    text = if (primaryPeer != null) "Refresh Link" else "Reconnect",
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -2310,17 +2371,16 @@ private fun PeerAndBackpackQuickSheet(
         if (savedPeers.isNotEmpty()) {
             HorizontalDivider()
             Text(
-                text = "Default Device Switcher",
+                text = "Saved Devices",
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.SemiBold
             )
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 savedPeers.forEach { saved ->
-                    val isDefault = saved.isDefault || (defaultPeerId.isNotBlank() && saved.deviceId == defaultPeerId)
                     val isConnected = peers.any { it.deviceId == saved.deviceId }
                     Surface(
                         shape = RoundedCornerShape(16.dp),
-                        color = if (isDefault) {
+                        color = if (isConnected) {
                             MaterialTheme.colorScheme.secondaryContainer
                         } else {
                             MaterialTheme.colorScheme.surfaceContainerLow
@@ -2329,12 +2389,11 @@ private fun PeerAndBackpackQuickSheet(
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(16.dp))
                             .clickable {
-                                onSelectDefaultPeer(saved.deviceId)
                                 if (!isConnected) {
                                     onWakeOrReconnectPeer(saved.deviceId)
                                 }
                             }
-                            .testTag("quick_sheet_default_peer_${saved.deviceId}")
+                            .testTag("quick_sheet_saved_peer_${saved.deviceId}")
                     ) {
                         Row(
                             modifier = Modifier
@@ -2349,26 +2408,21 @@ private fun PeerAndBackpackQuickSheet(
                                 modifier = Modifier.weight(1f)
                             ) {
                                 Icon(
-                                    painter = if (isDefault) rememberVectorPainter(Icons.Default.Star) else painterResource(R.drawable.ic_phone_android),
+                                    painter = painterResource(R.drawable.ic_phone_android),
                                     contentDescription = null,
-                                    tint = if (isDefault) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    tint = if (isConnected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Text(
                                     text = saved.customName?.takeIf { it.isNotBlank() } ?: saved.deviceId,
                                     style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = if (isDefault) FontWeight.Bold else FontWeight.Medium,
+                                    fontWeight = if (isConnected) FontWeight.Bold else FontWeight.Medium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
                             Text(
-                                text = when {
-                                    isConnected && isDefault -> "Default · Active"
-                                    isConnected -> "Active"
-                                    isDefault -> "Default · Tap to Wake"
-                                    else -> "Set Default"
-                                },
+                                text = if (isConnected) "Active" else "Connect",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = if (isConnected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
@@ -2458,14 +2512,13 @@ private fun PeerAndBackpackQuickSheet(
 @Composable
 private fun BackpackModeQuickSheet(
     peers: List<PeerDeviceState>,
-    defaultPeerId: String,
     backpackScopeMode: BackpackScopeMode,
     speakerFirewallEnabled: Boolean,
     onSelectBackpackScope: (BackpackScopeMode) -> Unit,
     onToggleSpeakerFirewall: (Boolean) -> Unit,
     onClose: () -> Unit
 ) {
-    val primaryPeer = peers.firstOrNull { it.deviceId == defaultPeerId || it.isDefaultPeer } ?: peers.firstOrNull()
+    val primaryPeer = peers.firstOrNull()
     val peerDisplayName = primaryPeer?.customAliasName?.takeIf { it.isNotBlank() }
         ?: primaryPeer?.deviceName
         ?: "Connected Peer"
@@ -2785,17 +2838,24 @@ private fun WorkspacePaneForPeer(
         },
         onConnectBluetooth = {
             viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_BLUETOOTH) {
-                viewModel.connectSavedOrScannedPeer(peerId)
+                if (peer != null) {
+                    viewModel.switchPeerToBluetooth(peerId)
+                } else {
+                    viewModel.connectSavedOrScannedPeer(peerId)
+                }
             }
         },
-        onEscalateWifiDirect = { viewModel.escalateToWifiDirect() },
+        onEscalateWifiDirect = {
+            viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_WIFI) {
+                viewModel.switchPeerToWifi(peerId, preferWifiDirect = false)
+            }
+        },
         onEscalateHotspot = { band -> viewModel.escalateToSystemHotspot(band, peerId) },
         onAskHostHotspotPassword = { viewModel.requestHotspotPasswordFromHost(peerId) },
         onToggleBtOnHotspot = { enabled -> viewModel.setBluetoothEnabledWhileOnHotspot(enabled, peerId) },
         onToggleRemoteBackpackMode = { enabled -> viewModel.toggleRemoteBackpackMode(peerId, enabled) },
         onSetAllowHotspotPasswordSharing = { allowed -> viewModel.setAllowHotspotPasswordSharing(allowed) },
         onSetAllowReceiverStudioBroadcast = { allowed -> viewModel.setAllowReceiverStudioBroadcast(allowed) },
-        onMakeDefaultPeer = { viewModel.setDefaultSavedPeer(peerId) },
         onRenamePeer = { alias -> viewModel.renameSavedPeer(peerId, alias) },
         onDisconnectKeepSaved = { viewModel.disconnectPeerKeepSaved(peerId) },
         onRemovePeerPermanently = { viewModel.removeSavedPeer(peerId) },
@@ -2840,6 +2900,7 @@ private fun WorkspacePaneForPeer(
         onSendRemoteInputJson = { json -> viewModel.sendRemoteInputJsonForPeer(peerId, json) },
         onSendDtmf = { digit -> viewModel.sendCallDtmf(digit) },
         onRequestHostStorageAccess = { viewModel.requestHostStoragePermission(peerId) },
+        onRequestHostAccessibility = { targetPeerId -> viewModel.requestRemoteAccessibilityPermission(targetPeerId) },
         showDeviceLatencyTelemetry = uiState.showDeviceLatencyTelemetry,
         networkTelemetry = uiState.networkTelemetry,
         activeSpeakingSmsMessageId = uiState.activeSpeakingSmsMessageId,
@@ -2872,7 +2933,13 @@ private fun WorkspacePaneForPeer(
         onOpenChatForwardSheet = { item -> viewModel.requestForwardDeviceChatItem(item) },
         onDeleteChatItem = { msgId -> viewModel.deleteDeviceChatItem(peerId, msgId) },
         onDismissChatStatusBanner = { viewModel.clearDeviceChatBanner() },
+        chatAutoSwitchWifiForFiles = uiState.chatAutoSwitchWifiForFiles,
+        onToggleChatAutoSwitchWifi = { enabled -> viewModel.setChatAutoSwitchWifiForFiles(enabled) },
         onPulseConnectionNow = { viewModel.sendHeartbeatPulseAndRefreshStatus() },
-        onSyncNotificationsNow = { viewModel.requestInstantNotificationSync(peerId) }
+        onSyncNotificationsNow = { viewModel.requestInstantNotificationSync(peerId) },
+        appThemeMode = uiState.themeMode,
+        appFontPreset = uiState.fontPreset,
+        dynamicColor = uiState.dynamicColor,
+        materialPalette = uiState.materialPalette
     )
 }

@@ -31,6 +31,22 @@ data class WifiDirectPeerInfo(
     val lastSeenEpochMs: Long = System.currentTimeMillis()
 )
 
+data class WifiDirectTempBroadcastRecord(
+    val sessionId: String,
+    val kindName: String,
+    val senderName: String,
+    val hostIp: String,
+    val directSsid: String,
+    val directPassphrase: String,
+    val passcodeRequired: Boolean,
+    val passcodeHash: String,
+    val httpPort: Int,
+    val audioUdpPort: Int,
+    val mediaTitle: String,
+    val peerAddress: String,
+    val lastSeenEpochMs: Long = System.currentTimeMillis()
+)
+
 /**
  * Layer 2 Transport: Wi-Fi Direct P2P via [WifiP2pManager].
  * Supports both on-demand autonomous group creation and concurrent peer discovery +
@@ -64,9 +80,15 @@ class WifiDirectTransport(
     private val _discoveredBridgePeers = MutableStateFlow<List<WifiDirectPeerInfo>>(emptyList())
     val discoveredBridgePeers: StateFlow<List<WifiDirectPeerInfo>> = _discoveredBridgePeers.asStateFlow()
 
+    private val _discoveredTempBroadcasts = MutableStateFlow<List<WifiDirectTempBroadcastRecord>>(emptyList())
+    val discoveredTempBroadcasts: StateFlow<List<WifiDirectTempBroadcastRecord>> = _discoveredTempBroadcasts.asStateFlow()
+    private val tempBroadcastMap = java.util.concurrent.ConcurrentHashMap<String, WifiDirectTempBroadcastRecord>()
+
     private var activeDnsSdService: android.net.wifi.p2p.nsd.WifiP2pDnsSdServiceInfo? = null
+    private var activeTempDnsSdService: android.net.wifi.p2p.nsd.WifiP2pDnsSdServiceInfo? = null
     private var receiverRegistered = false
     private var lastConnectingAddress: String? = null
+    private var clearConnectingRunnable: Runnable? = null
 
     private val p2pReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -94,12 +116,22 @@ class WifiDirectTransport(
 
                 WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
                     val ch = channel ?: return
+                    val p2pInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableExtra(WifiP2pManager.EXTRA_WIFI_P2P_INFO, android.net.wifi.p2p.WifiP2pInfo::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(WifiP2pManager.EXTRA_WIFI_P2P_INFO)
+                    }
                     @Suppress("DEPRECATION")
                     val netInfo = intent.getParcelableExtra<android.net.NetworkInfo>(WifiP2pManager.EXTRA_NETWORK_INFO)
                     @Suppress("DEPRECATION")
-                    val isNetConnected = netInfo?.isConnected == true
+                    val isNetConnected = (p2pInfo?.groupFormed == true) || (netInfo?.isConnected == true)
                     if (isNetConnected) {
-                        manager?.requestConnectionInfo(ch, connectionInfoListener)
+                        if (p2pInfo?.groupFormed == true && p2pInfo.groupOwnerAddress != null) {
+                            connectionInfoListener.onConnectionInfoAvailable(p2pInfo)
+                        } else {
+                            manager?.requestConnectionInfo(ch, connectionInfoListener)
+                        }
                         if (hasP2pPermissions()) {
                             manager?.requestGroupInfo(ch) { group ->
                                 _status.value = _status.value.copy(
@@ -108,7 +140,7 @@ class WifiDirectTransport(
                             }
                         }
                     } else {
-                        lastConnectingAddress = null
+                        clearConnectingState()
                         _status.value = _status.value.copy(
                             isGroupFormed = false,
                             isGroupOwner = false,
@@ -120,6 +152,12 @@ class WifiDirectTransport(
                 }
             }
         }
+    }
+
+    private fun clearConnectingState() {
+        clearConnectingRunnable?.let { mainHandler.removeCallbacks(it) }
+        clearConnectingRunnable = null
+        lastConnectingAddress = null
     }
 
     private fun publishDiscoveredBridgePeers(nowMs: Long = System.currentTimeMillis()) {
@@ -170,7 +208,7 @@ class WifiDirectTransport(
                     mainHandler.postDelayed({
                         mgr.requestConnectionInfo(ch) { retryInfo ->
                             val retryIp = retryInfo?.groupOwnerAddress?.hostAddress ?: "192.168.49.1"
-                            lastConnectingAddress = null
+                            clearConnectingState()
                             _status.value = _status.value.copy(
                                 isGroupFormed = true,
                                 isGroupOwner = retryInfo?.isGroupOwner ?: false,
@@ -183,7 +221,7 @@ class WifiDirectTransport(
                 }
             }
             val ownerIp = ownerAddress ?: "192.168.49.1"
-            lastConnectingAddress = null
+            clearConnectingState()
             _status.value = _status.value.copy(
                 isGroupFormed = true,
                 isGroupOwner = info.isGroupOwner,
@@ -227,7 +265,7 @@ class WifiDirectTransport(
         role: TopologyMode
     ) {
         val mgr = manager ?: return
-        val ch = channel ?: return
+        val ch = ensureChannelInitialized() ?: return
         if (!hasP2pPermissions()) return
 
         runCatching {
@@ -250,12 +288,68 @@ class WifiDirectTransport(
         }
     }
 
+    fun registerTempNearbyDnsSdService(
+        sessionId: String,
+        kindName: String,
+        senderName: String,
+        hostIp: String,
+        directSsid: String,
+        directPassphrase: String,
+        passcodeRequired: Boolean,
+        passcodeHash: String,
+        httpPort: Int,
+        audioUdpPort: Int,
+        mediaTitle: String = ""
+    ) {
+        val mgr = manager ?: return
+        val ch = ensureChannelInitialized() ?: return
+        if (!hasP2pPermissions()) return
+
+        runCatching {
+            activeTempDnsSdService?.let { prev ->
+                mgr.removeLocalService(ch, prev, null)
+            }
+            val record = buildMap {
+                put("app", "omnitemp")
+                put("sid", sessionId.take(20))
+                put("k", kindName.take(16))
+                put("n", senderName.take(24))
+                if (hostIp.isNotBlank()) put("ip", hostIp.take(24))
+                if (directSsid.isNotBlank()) put("ss", directSsid.take(36))
+                if (directPassphrase.isNotBlank()) put("pw", directPassphrase.take(32))
+                put("lk", if (passcodeRequired) "1" else "0")
+                if (passcodeHash.isNotBlank()) put("ph", passcodeHash.take(24))
+                put("hp", httpPort.toString())
+                put("ap", audioUdpPort.toString())
+                if (mediaTitle.isNotBlank()) put("mt", mediaTitle.take(24))
+            }
+            val serviceInfo = android.net.wifi.p2p.nsd.WifiP2pDnsSdServiceInfo.newInstance(
+                "_omnitemp",
+                "_tcp",
+                record
+            )
+            activeTempDnsSdService = serviceInfo
+            mgr.addLocalService(ch, serviceInfo, null)
+        }
+    }
+
+    fun clearTempNearbyDnsSdService() {
+        val mgr = manager ?: return
+        val ch = channel ?: return
+        runCatching {
+            activeTempDnsSdService?.let { mgr.removeLocalService(ch, it, null) }
+            activeTempDnsSdService = null
+        }
+    }
+
     private fun clearDnsSdServices() {
         val mgr = manager ?: return
         val ch = channel ?: return
         runCatching {
             activeDnsSdService?.let { mgr.removeLocalService(ch, it, null) }
             activeDnsSdService = null
+            activeTempDnsSdService?.let { mgr.removeLocalService(ch, it, null) }
+            activeTempDnsSdService = null
             mgr.clearServiceRequests(ch, null)
         }
     }
@@ -265,7 +359,7 @@ class WifiDirectTransport(
      */
     fun createGroupOnDemand(onResult: (Boolean) -> Unit = {}) {
         val mgr = manager ?: return onResult(false)
-        val ch = channel ?: return onResult(false)
+        val ch = ensureChannelInitialized() ?: return onResult(false)
         if (!hasP2pPermissions()) return onResult(false)
 
         mgr.requestConnectionInfo(ch) { existingInfo ->
@@ -340,14 +434,15 @@ class WifiDirectTransport(
      * Android 13–15 takes >350ms to populate [WifiP2pManager.requestGroupInfo].
      */
     fun createGroupWithCredentials(
+        onFailed: () -> Unit = {},
         onCredentialsReady: (ssid: String, passphrase: String, groupOwnerIp: String) -> Unit
     ) {
-        val mgr = manager ?: return
-        val ch = ensureChannelInitialized() ?: return
-        if (!hasP2pPermissions()) return
+        val mgr = manager ?: return onFailed()
+        val ch = ensureChannelInitialized() ?: return onFailed()
+        if (!hasP2pPermissions()) return onFailed()
 
         fun pollGroupInfoWithRetry(attempt: Int) {
-            if (!hasP2pPermissions()) return
+            if (!hasP2pPermissions()) return onFailed()
             mgr.requestGroupInfo(ch) { group ->
                 val ssid = group?.networkName.orEmpty()
                 val pass = group?.passphrase.orEmpty()
@@ -365,6 +460,7 @@ class WifiDirectTransport(
                     mainHandler.postDelayed({ pollGroupInfoWithRetry(attempt + 1) }, delayMs)
                 } else {
                     Log.w(TAG, "requestGroupInfo did not populate SSID/passphrase after ${attempt + 1} attempts")
+                    onFailed()
                 }
             }
         }
@@ -385,6 +481,8 @@ class WifiDirectTransport(
                 createGroupOnDemand { ok ->
                     if (ok) {
                         mainHandler.postDelayed({ pollGroupInfoWithRetry(0) }, 250L)
+                    } else {
+                        onFailed()
                     }
                 }
             }
@@ -409,7 +507,7 @@ class WifiDirectTransport(
                         connectionInfoListener.onConnectionInfoAvailable(info)
                     }
                     if (info?.groupFormed == true || attempt >= 8) {
-                        onResult(info?.groupFormed == true || attempt >= 8)
+                        onResult(info?.groupFormed == true)
                     } else {
                         mainHandler.postDelayed({ pollGroupFormed(attempt + 1) }, 450L)
                     }
@@ -472,17 +570,41 @@ class WifiDirectTransport(
                 ch,
                 { _, _, _ -> },
                 { _, record, srcDevice ->
-                    if (record["app"] == "omnisync") {
+                    val appTag = record["app"].orEmpty()
+                    val addr = srcDevice?.deviceAddress?.uppercase()?.trim().orEmpty()
+                    val now = System.currentTimeMillis()
+                    if (appTag == "omnisync") {
                         val roleStr = record["role"].orEmpty()
                         val role = runCatching { TopologyMode.valueOf(roleStr) }.getOrDefault(TopologyMode.HOST)
-                        val addr = srcDevice?.deviceAddress?.uppercase()?.trim().orEmpty()
                         if (addr.isNotBlank() && (srcDevice == null || isLiveWifiP2pDevice(srcDevice))) {
-                            val now = System.currentTimeMillis()
                             dnsSdSeenAtByAddress[addr] = now
                             record["id"]?.trim()?.takeIf { it.isNotEmpty() }?.let { dnsSdIdsByAddress[addr] = it }
                             record["name"]?.trim()?.takeIf { it.isNotEmpty() }?.let { dnsSdNamesByAddress[addr] = it }
                             _dnsSdRolesByAddress.value = _dnsSdRolesByAddress.value + (addr to role)
                             publishDiscoveredBridgePeers(now)
+                        }
+                    } else if (appTag == "omnitemp") {
+                        val sid = record["sid"].orEmpty().trim()
+                        if (sid.isNotBlank()) {
+                            val item = WifiDirectTempBroadcastRecord(
+                                sessionId = sid,
+                                kindName = record["k"].orEmpty().ifBlank { "SYNC_PLAY" },
+                                senderName = record["n"].orEmpty().ifBlank { srcDevice?.deviceName ?: "Nearby Host" },
+                                hostIp = record["ip"].orEmpty(),
+                                directSsid = record["ss"].orEmpty(),
+                                directPassphrase = record["pw"].orEmpty(),
+                                passcodeRequired = record["lk"] == "1",
+                                passcodeHash = record["ph"].orEmpty(),
+                                httpPort = record["hp"]?.toIntOrNull() ?: RemoteFileAndStreamServer.HTTP_PORT,
+                                audioUdpPort = record["ap"]?.toIntOrNull() ?: MultiSpeakerAudioEngine.UDP_AUDIO_PORT,
+                                mediaTitle = record["mt"].orEmpty(),
+                                peerAddress = addr,
+                                lastSeenEpochMs = now
+                            )
+                            tempBroadcastMap[sid] = item
+                            val cutoff = now - DNS_SD_STALE_TTL_MS
+                            tempBroadcastMap.entries.removeIf { it.value.lastSeenEpochMs < cutoff }
+                            _discoveredTempBroadcasts.value = tempBroadcastMap.values.sortedByDescending { it.lastSeenEpochMs }
                         }
                     }
                 }
@@ -490,7 +612,14 @@ class WifiDirectTransport(
             val req = android.net.wifi.p2p.nsd.WifiP2pDnsSdServiceRequest.newInstance()
             mgr.clearServiceRequests(ch, object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {
-                    mgr.addServiceRequest(ch, req, null)
+                    mgr.addServiceRequest(ch, req, object : WifiP2pManager.ActionListener {
+                        override fun onSuccess() {
+                            if (hasP2pPermissions()) {
+                                runCatching { mgr.discoverServices(ch, null) }
+                            }
+                        }
+                        override fun onFailure(reason: Int) {}
+                    })
                 }
                 override fun onFailure(reason: Int) {
                     mgr.addServiceRequest(ch, req, null)
@@ -504,7 +633,7 @@ class WifiDirectTransport(
                     if (hasP2pPermissions()) {
                         runCatching { mgr.discoverServices(ch, null) }
                     }
-                }, 300L)
+                }, 450L)
                 onResult(true)
             }
 
@@ -532,7 +661,7 @@ class WifiDirectTransport(
         if (lastConnectingAddress == cleanAddress) return onResult(true)
 
         val mgr = manager ?: return onResult(false)
-        val ch = channel ?: return onResult(false)
+        val ch = ensureChannelInitialized() ?: return onResult(false)
         if (!hasP2pPermissions()) return onResult(false)
 
         val config = WifiP2pConfig().apply {
@@ -540,7 +669,15 @@ class WifiDirectTransport(
             this.wps.setup = WpsInfo.PBC
             this.groupOwnerIntent = groupOwnerIntent.coerceIn(MIN_GROUP_OWNER_INTENT, MAX_GROUP_OWNER_INTENT)
         }
+        clearConnectingState()
         lastConnectingAddress = cleanAddress
+        val resetRunnable = Runnable {
+            if (lastConnectingAddress == cleanAddress && !_status.value.isGroupFormed) {
+                lastConnectingAddress = null
+            }
+        }
+        clearConnectingRunnable = resetRunnable
+        mainHandler.postDelayed(resetRunnable, 15_000L)
         mgr.connect(ch, config, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
                 Log.d(TAG, "WifiP2pManager.connect initiated to $cleanAddress (intent=${config.groupOwnerIntent})")
@@ -548,7 +685,7 @@ class WifiDirectTransport(
             }
 
             override fun onFailure(reason: Int) {
-                lastConnectingAddress = null
+                clearConnectingState()
                 Log.w(TAG, "connectToWifiP2pPeer($cleanAddress) failed: reason=$reason")
                 onResult(false)
             }
@@ -562,9 +699,22 @@ class WifiDirectTransport(
         connectToWifiP2pPeer(deviceAddress = deviceAddress, groupOwnerIntent = groupOwnerIntent)
     }
 
+    /**
+     * Explicitly stops ongoing Wi-Fi Direct peer and DNS-SD service discovery so the Wi-Fi radio
+     * returns to low power and does not starve STA Wi-Fi throughput when idle.
+     */
+    fun stopPeerDiscovery() {
+        val mgr = manager ?: return
+        val ch = channel ?: return
+        clearConnectingState()
+        runCatching { mgr.stopPeerDiscovery(ch, null) }
+        runCatching { mgr.clearServiceRequests(ch, null) }
+    }
+
     fun teardownGroup() {
         val mgr = manager ?: return
         val ch = channel ?: return
+        stopPeerDiscovery()
         lastConnectingAddress = null
         unbindProcessNetwork()
         runCatching {
@@ -590,21 +740,21 @@ class WifiDirectTransport(
         }
     }
 
-    private fun hasP2pPermissions(): Boolean {
+    internal fun hasP2pPermissions(): Boolean {
         val fineLocation = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.ACCESS_FINE_LOCATION
         ) == PackageManager.PERMISSION_GRANTED
 
-        val nearbyWifi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            ContextCompat.checkSelfPermission(
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val nearbyWifi = ContextCompat.checkSelfPermission(
                 context,
                 Manifest.permission.NEARBY_WIFI_DEVICES
             ) == PackageManager.PERMISSION_GRANTED
+            nearbyWifi || fineLocation
         } else {
-            true
+            fineLocation
         }
-        return fineLocation || nearbyWifi
     }
 
     private fun registerReceiver() {

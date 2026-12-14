@@ -50,21 +50,7 @@ class AudioAccessoryCoordinator(
         onAudioConnectionChanged = { mac, isConnected ->
             val normalized = mac.uppercase()
             scope.launch(Dispatchers.IO) {
-                if (isConnected) {
-                    val isSaved = settingsStore.savedAudioAccessories.value.any {
-                        it.macAddress.equals(normalized, ignoreCase = true)
-                    }
-                    if (isSaved) {
-                        connectAccessory(normalized)
-                    } else {
-                        val candidate = detector.candidates.value.firstOrNull {
-                            it.macAddress.equals(normalized, ignoreCase = true)
-                        }
-                        if (candidate != null) {
-                            autoRegisterConnectedCandidateIfNeeded(candidate)
-                        }
-                    }
-                } else {
+                if (!isConnected) {
                     val isSaved = settingsStore.savedAudioAccessories.value.any {
                         it.macAddress.equals(normalized, ignoreCase = true)
                     }
@@ -72,6 +58,7 @@ class AudioAccessoryCoordinator(
                         clearDisconnectedAccessoryState(normalized)
                     }
                 }
+                detector.refreshBondedCandidates()
             }
         }
     )
@@ -103,10 +90,8 @@ class AudioAccessoryCoordinator(
                 detector.candidates.collect { candidates ->
                     _uiState.update { it.copy(detectedCandidates = candidates) }
                     val candidateByMac = candidates.associateBy { it.macAddress.uppercase() }
-                    // Automatically detect & register currently connected Bluetooth audio headsets
-                    candidates.filter { it.isAudioConnected }.forEach { connectedCandidate ->
-                        autoRegisterConnectedCandidateIfNeeded(connectedCandidate)
-                    }
+                    // Tap-to-connect only: never auto-register or auto-connect accessories on detection.
+                    // Only clean up state when a previously connected accessory disconnects from OS audio.
                     settingsStore.savedAudioAccessories.value.forEach { saved ->
                         val mac = saved.macAddress.uppercase()
                         val cand = candidateByMac[mac]
@@ -115,13 +100,6 @@ class AudioAccessoryCoordinator(
                             (liveConn == AudioAccessoryConnectionState.CONNECTED || liveConn == AudioAccessoryConnectionState.CONNECTING)
                         ) {
                             scope.launch(Dispatchers.IO) { clearDisconnectedAccessoryState(mac) }
-                        } else if (cand != null && cand.isAudioConnected &&
-                            saved.autoReconnect &&
-                            !userDisconnectedMacs.contains(mac) &&
-                            (liveConn == null || liveConn == AudioAccessoryConnectionState.DISCONNECTED) &&
-                            !activeAdapters.containsKey(mac)
-                        ) {
-                            scope.launch(Dispatchers.IO) { connectAccessory(mac) }
                         }
                     }
                 }
@@ -133,20 +111,6 @@ class AudioAccessoryCoordinator(
                     detector.refreshBondedCandidates()
                 }
             }
-        }
-
-        // Auto-connect any saved accessory already linked over A2DP/HFP
-        scope.launch(Dispatchers.IO) {
-            settingsStore.savedAudioAccessories.value
-                .filter { it.autoReconnect }
-                .forEach { saved ->
-                    val candidate = detector.candidates.value.firstOrNull {
-                        it.macAddress.equals(saved.macAddress, ignoreCase = true)
-                    }
-                    if (candidate?.isAudioConnected == true) {
-                        connectAccessory(saved.macAddress)
-                    }
-                }
         }
     }
 

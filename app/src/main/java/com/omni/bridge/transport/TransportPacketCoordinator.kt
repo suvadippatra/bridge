@@ -151,6 +151,7 @@ class TransportPacketCoordinator(
             is ControlPacket.HotspotPasswordRequestPacket,
             is ControlPacket.HotspotPasswordResponsePacket,
             is ControlPacket.P2pGroupCredentialPacket,
+            is ControlPacket.TransportSwitchCommand,
             is ControlPacket.RemoteInputCommandPacket,
             is ControlPacket.RemoteAppCatalogRequestPacket,
             is ControlPacket.RemoteAppCatalogResponsePacket,
@@ -164,6 +165,9 @@ class TransportPacketCoordinator(
             is ControlPacket.DeltaSyncRequestPacket,
             is ControlPacket.ClipboardSyncPacket,
             is ControlPacket.RemotePermissionRequestPacket,
+            is ControlPacket.RemoteActionRequestPacket,
+            is ControlPacket.RemoteActionResponsePacket,
+            is ControlPacket.ChatTransferCompleteAckPacket,
             is ControlPacket.DirectChatMessagePacket,
             is ControlPacket.DirectChatDeletePacket,
             is ControlPacket.ModeToggleCommand,
@@ -236,6 +240,9 @@ class TransportPacketCoordinator(
         is ControlPacket.CapabilityMatrixPacket -> packet.senderDeviceId
         is ControlPacket.PeerLifecycleSignalPacket -> packet.senderDeviceId
         is ControlPacket.RemotePermissionRequestPacket -> packet.requesterDeviceId
+        is ControlPacket.RemoteActionRequestPacket -> packet.requesterDeviceId
+        is ControlPacket.RemoteActionResponsePacket -> packet.responderDeviceId
+        is ControlPacket.ChatTransferCompleteAckPacket -> packet.receiverDeviceId
         is ControlPacket.RemoteInputCommandPacket -> packet.senderDeviceId
         else -> null
     }?.takeIf { it.isNotBlank() }
@@ -687,6 +694,9 @@ class TransportPacketCoordinator(
             is ControlPacket.P2pGroupCredentialPacket -> {
                 router.handleIncomingP2pGroupCredential(peerKey, btAddress, rawPacket)
             }
+            is ControlPacket.TransportSwitchCommand -> {
+                router.handleIncomingTransportSwitchCommand(peerKey, btAddress, rawPacket)
+            }
             is ControlPacket.SmsDeliveryUpdatePacket -> {
                 val cleanPeer = peerKey.takeUnless { it.startsWith("bt-") || it.startsWith("lan-") }.orEmpty()
                 router.personalDataSyncManager.onRemoteSmsDeliveryUpdateReceived(rawPacket, cleanPeer)
@@ -724,6 +734,20 @@ class TransportPacketCoordinator(
                 val enriched = if (rawPacket.senderDeviceId.isBlank()) rawPacket.copy(senderDeviceId = cleanPeer) else rawPacket
                 router.deviceChatHubStore.onIncomingDirectChatDelete(enriched, cleanPeer)
                 effectivePacket = enriched
+            }
+            is ControlPacket.RemoteActionRequestPacket -> {
+                val cleanPeer = peerKey.takeUnless {
+                    it.startsWith("bt-", ignoreCase = true) || it.startsWith("lan-", ignoreCase = true)
+                }.orEmpty().ifBlank { rawPacket.requesterDeviceId }
+                val enriched = if (rawPacket.requesterDeviceId.isBlank()) rawPacket.copy(requesterDeviceId = cleanPeer) else rawPacket
+                router.remoteActionCoordinator.onIncomingRemoteActionRequest(enriched)
+                effectivePacket = enriched
+            }
+            is ControlPacket.RemoteActionResponsePacket -> {
+                router.remoteActionCoordinator.onIncomingRemoteActionResponse(rawPacket)
+            }
+            is ControlPacket.ChatTransferCompleteAckPacket -> {
+                router.deviceChatHubStore.onIncomingTransferCompleteAck(rawPacket)
             }
             else -> Unit
         }
@@ -882,7 +906,6 @@ class TransportPacketCoordinator(
             ?: btAddress?.let { mac ->
                 router.settingsStore.savedPeers.value.firstOrNull { it.btMac.equals(mac, ignoreCase = true) }
             }
-        val defaultId = router.settingsStore.defaultPeerId.value
         val measuredBt = router.signalMonitor.getPeerBtSignalPercent(btAddress ?: state.deviceId)
         val btPct = when {
             measuredBt > 0 -> measuredBt
@@ -891,7 +914,7 @@ class TransportPacketCoordinator(
         }
         return state.copy(
             isSavedPeer = saved != null,
-            isDefaultPeer = (!defaultId.isNullOrBlank() && defaultId == state.deviceId) || (saved?.isDefault == true),
+            isDefaultPeer = false,
             customAliasName = saved?.customName?.takeIf { it.isNotBlank() },
             hasSimCard = state.hasSimCard || (saved?.hasSimCard == true),
             topologyMode = if (state.topologyMode != TopologyMode.SIMULTANEOUS) state.topologyMode else (saved?.topologyMode ?: TopologyMode.HOST),
@@ -913,7 +936,6 @@ class TransportPacketCoordinator(
         val existing = router.settingsStore.getSavedPeer(peerState.deviceId)
         if (resolvedBtMac.isBlank() && existing == null && peerState.ipAddress.isNullOrBlank()) return
 
-        val isFirstSaved = router.settingsStore.savedPeers.value.isEmpty()
         router.settingsStore.upsertSavedPeer(
             SavedPeerRecord(
                 deviceId = peerState.deviceId,
@@ -921,7 +943,7 @@ class TransportPacketCoordinator(
                 btMac = resolvedBtMac.ifBlank { existing?.btMac.orEmpty() },
                 wifiDirectMac = existing?.wifiDirectMac.orEmpty(),
                 lastIp = peerState.ipAddress ?: existing?.lastIp,
-                isDefault = existing?.isDefault ?: isFirstSaved,
+                isDefault = false,
                 savedHotspotSsid = existing?.savedHotspotSsid,
                 savedHotspotPassword = existing?.savedHotspotPassword,
                 hasSimCard = peerState.hasSimCard || (existing?.hasSimCard == true),

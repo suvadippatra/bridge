@@ -14,6 +14,7 @@ import com.omni.bridge.TransportType
 import com.omni.bridge.security.LinkCipherSuite
 import com.omni.bridge.security.LinkRole
 import com.omni.bridge.security.LinkSeal
+import com.omni.bridge.security.PasswordStreamCrypto
 import com.omni.bridge.transport.TransportRouter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -41,14 +42,15 @@ import java.util.concurrent.atomic.AtomicLong
  * `WifiManager.MulticastLock` acquisition/release) / Unicast transport, Bluetooth RFCOMM
  * 16kHz Mono fallback streaming, Packet-Loss Concealment (PLC), and jitter-buffer `AudioTrack` playout.
  */
-internal class UdpAndBtAudioTransport(
+class UdpAndBtAudioTransport(
     private val context: Context,
     private val localDeviceId: String,
     private val scope: CoroutineScope,
     private val routerProvider: () -> TransportRouter?,
     private val groupCoordinatorProvider: () -> StudioGroupCoordinator,
     private val stateReader: () -> AudioEngineState,
-    private val stateUpdater: (AudioEngineState.() -> AudioEngineState) -> Unit
+    private val stateUpdater: (AudioEngineState.() -> AudioEngineState) -> Unit,
+    private val onLocalBtFrameObserver: ((ByteArray) -> Unit)? = null
 ) {
     val clockSyncController = AudioClockSyncController(routerProvider, stateUpdater)
     val perDeviceOffsetsMs: ConcurrentHashMap<String, Long> get() = clockSyncController.perDeviceOffsetsMs
@@ -66,6 +68,19 @@ internal class UdpAndBtAudioTransport(
 
     @Volatile
     private var sessionLinkSeal: LinkSeal? = null
+
+    @Volatile
+    private var passwordStreamSessionId: String = ""
+
+    @Volatile
+    private var passwordStreamKey: ByteArray? = null
+
+    private val encryptedAudioSeq = AtomicLong(1L)
+
+    fun configurePasswordAudioKey(sessionId: String, key32: ByteArray?) {
+        passwordStreamSessionId = if (key32 != null && key32.size == 32) sessionId else ""
+        passwordStreamKey = key32?.copyOf()
+    }
 
     private var udpTxSocket: DatagramSocket? = null
     private var udpRxSocket: MulticastSocket? = null
@@ -113,7 +128,25 @@ internal class UdpAndBtAudioTransport(
         }
     }
 
+    private fun resolveActivePasswordStream(): Pair<String, ByteArray>? {
+        val localKey = passwordStreamKey
+        val localSid = passwordStreamSessionId
+        if (localKey != null && localKey.size == 32 && localSid.isNotBlank()) {
+            return localSid to localKey
+        }
+        return routerProvider()?.tempNearbyEngine?.getActivePasswordStreamKey()
+    }
+
     private fun sealUdpPacketIfConfigured(plainBytes: ByteArray): ByteArray? {
+        val pw = resolveActivePasswordStream()
+        if (pw != null) {
+            return PasswordStreamCrypto.sealAudioFrame(
+                derivedKey = pw.second,
+                sessionId = pw.first,
+                frameSequence = encryptedAudioSeq.getAndIncrement(),
+                plainFrame = plainBytes
+            )
+        }
         val seal = sessionLinkSeal ?: return plainBytes
         return runCatching { seal.seal(plainBytes, UDP_AUDIO_SEAL_AAD) }.getOrNull()
     }
@@ -204,6 +237,7 @@ internal class UdpAndBtAudioTransport(
                     }
                 }
                 val peerIpSet = wifiPeers.mapNotNull { it.ipAddress }.toSet()
+                val activeTempPw = router?.tempNearbyEngine?.getActivePasswordStreamKey()
                 for (guestIp in tempGuestIps) {
                     if (peerIpSet.contains(guestIp)) continue
                     val plainPacketBytes = MultiSpeakerAudioEngine.encodeWireAudioFrame(
@@ -211,10 +245,23 @@ internal class UdpAndBtAudioTransport(
                         sequence = sequence,
                         pcmBytes = pcm48kStereoBytes
                     )
+                    // Zero plaintext leakage: when password lock is enabled, ALWAYS AEAD-encrypt guest UDP frames
+                    val guestPacketBytes = when {
+                        isTempLocked -> {
+                            val (sid, key) = activeTempPw ?: continue
+                            PasswordStreamCrypto.sealAudioFrame(
+                                derivedKey = key,
+                                sessionId = sid,
+                                frameSequence = encryptedAudioSeq.getAndIncrement(),
+                                plainFrame = plainPacketBytes
+                            )
+                        }
+                        else -> plainPacketBytes
+                    }
                     runCatching {
                         val dp = DatagramPacket(
-                            plainPacketBytes,
-                            plainPacketBytes.size,
+                            guestPacketBytes,
+                            guestPacketBytes.size,
                             cachedInetAddresses.getOrPut(guestIp) { InetAddress.getByName(guestIp) },
                             MultiSpeakerAudioEngine.UDP_AUDIO_PORT
                         )
@@ -227,7 +274,11 @@ internal class UdpAndBtAudioTransport(
                     sequence = sequence,
                     pcmBytes = pcm48kStereoBytes
                 )
-                val packetBytes = sealUdpPacketIfConfigured(plainPacketBytes)
+                val packetBytes = if (isTempBroadcasting) {
+                    plainPacketBytes
+                } else {
+                    sealUdpPacketIfConfigured(plainPacketBytes)
+                }
                 if (packetBytes != null) {
                     runCatching {
                         val group = cachedInetAddresses.getOrPut(MultiSpeakerAudioEngine.UDP_AUDIO_MULTICAST_GROUP) {
@@ -251,10 +302,21 @@ internal class UdpAndBtAudioTransport(
             if (isPasswordGroup && btPeer == null) return
             val peerOffset = btPeer?.let { perDeviceOffsetsMs[it.deviceId] } ?: 0L
             val downsampledMono16k = MultiSpeakerAudioEngine.downsample48kStereoTo16kMono(pcm48kStereoBytes)
+            val activePw = resolveActivePasswordStream()
+            val payloadPcm = if (activePw != null) {
+                PasswordStreamCrypto.sealAudioFrame(
+                    derivedKey = activePw.second,
+                    sessionId = activePw.first,
+                    frameSequence = encryptedAudioSeq.getAndIncrement(),
+                    plainFrame = downsampledMono16k
+                )
+            } else {
+                downsampledMono16k
+            }
             val btPayload = MultiSpeakerAudioEngine.encodeBluetoothStreamFrame(
                 playAtSyncedTimestampMs = basePlayAtSyncedMs + peerOffset,
                 sequence = sequence,
-                pcmBytes = downsampledMono16k
+                pcmBytes = payloadPcm
             )
             if (router.sendBtAudioFrame(btPayload, allowedTargets)) {
                 val txCount = txFramesCounter.incrementAndGet()
@@ -265,6 +327,49 @@ internal class UdpAndBtAudioTransport(
                 }
             }
         }
+    }
+
+    /**
+     * Transmits an already-resampled 16 kHz mono PCM16 frame for Android 8+ Bluetooth Speaker Mode
+     * directly over the active Bluetooth RFCOMM audio stream (AEAD-encrypted when password locked).
+     */
+    fun sendBluetoothSpeakerMono16kFrame(
+        basePlayAtSyncedMs: Long,
+        sequence: Int,
+        mono16kPcmBytes: ByteArray
+    ): Boolean {
+        val activePw = resolveActivePasswordStream()
+        val payloadPcm = if (activePw != null) {
+            PasswordStreamCrypto.sealAudioFrame(
+                derivedKey = activePw.second,
+                sessionId = activePw.first,
+                frameSequence = encryptedAudioSeq.getAndIncrement(),
+                plainFrame = mono16kPcmBytes
+            )
+        } else {
+            mono16kPcmBytes
+        }
+        val btPayload = MultiSpeakerAudioEngine.encodeBluetoothStreamFrame(
+            playAtSyncedTimestampMs = basePlayAtSyncedMs,
+            sequence = sequence,
+            pcmBytes = payloadPcm
+        )
+        onLocalBtFrameObserver?.invoke(btPayload)
+        val router = routerProvider() ?: return onLocalBtFrameObserver != null
+        val coordinator = groupCoordinatorProvider()
+        val allowedTargets = coordinator.resolveActiveBroadcastTargetIds()
+        val isPasswordGroup = stateReader().isGroupPasswordProtected
+        if (isPasswordGroup && allowedTargets.isEmpty()) return false
+        val sent = router.sendBtAudioFrame(btPayload, allowedTargets)
+        if (sent) {
+            val txCount = txFramesCounter.incrementAndGet()
+            if (txCount % 50L == 0L) {
+                stateUpdater {
+                    copy(txFramesSent = txCount, activeTransportMode = AudioTransportMode.BLUETOOTH_RFCOMM_MONO16)
+                }
+            }
+        }
+        return sent
     }
 
     fun startSecondaryReceiver(engineEnabled: Boolean) {
@@ -333,8 +438,19 @@ internal class UdpAndBtAudioTransport(
                     val seq = dataIn.readInt()
                     val pcmLen = dataIn.readInt()
                     if (pcmLen <= 0 || pcmLen > MultiSpeakerAudioEngine.PCM_FRAME_BYTES_48K_STEREO * 2) break
-                    val pcm = ByteArray(pcmLen)
-                    dataIn.readFully(pcm)
+                    val rawPcm = ByteArray(pcmLen)
+                    dataIn.readFully(rawPcm)
+
+                    val activePw = resolveActivePasswordStream()
+                    val pcm = if (rawPcm.isNotEmpty() && rawPcm[0] == PasswordStreamCrypto.AUDIO_FRAME_WIRE_TAG) {
+                        val (sid, key) = activePw ?: continue
+                        PasswordStreamCrypto.openAudioFrame(key, sid, rawPcm) ?: continue
+                    } else if (activePw != null) {
+                        // Drop unencrypted frames when password encryption is active
+                        continue
+                    } else {
+                        rawPcm
+                    }
 
                     val frame = TimestampedAudioFrame(
                         playAtSyncedTimestampMs = playAtMs,
@@ -415,25 +531,42 @@ internal class UdpAndBtAudioTransport(
                     while (isActive) {
                         val packet = DatagramPacket(rxBuf, rxBuf.size)
                         socket.receive(packet)
+                        val activePw = resolveActivePasswordStream()
                         val seal = sessionLinkSeal
-                        val decoded = if (seal != null) {
-                            val raw = packet.data.copyOfRange(packet.offset, packet.offset + packet.length)
-                            val plain = seal.open(raw, UDP_AUDIO_SEAL_AAD) ?: continue
-                            MultiSpeakerAudioEngine.decodeWireAudioFrame(
-                                buffer = plain,
-                                offset = 0,
-                                length = plain.size,
-                                sampleRateHz = MultiSpeakerAudioEngine.SAMPLE_RATE_WIFI_HZ,
-                                channelCount = 2
-                            )
-                        } else {
-                            MultiSpeakerAudioEngine.decodeWireAudioFrame(
-                                buffer = packet.data,
-                                offset = packet.offset,
-                                length = packet.length,
-                                sampleRateHz = MultiSpeakerAudioEngine.SAMPLE_RATE_WIFI_HZ,
-                                channelCount = 2
-                            )
+                        val isPwTagged = packet.length > 0 && packet.data[packet.offset] == PasswordStreamCrypto.AUDIO_FRAME_WIRE_TAG
+                        val decoded = when {
+                            activePw != null -> {
+                                val raw = packet.data.copyOfRange(packet.offset, packet.offset + packet.length)
+                                val plain = PasswordStreamCrypto.openAudioFrame(activePw.second, activePw.first, raw) ?: continue
+                                MultiSpeakerAudioEngine.decodeWireAudioFrame(
+                                    buffer = plain,
+                                    offset = 0,
+                                    length = plain.size,
+                                    sampleRateHz = MultiSpeakerAudioEngine.SAMPLE_RATE_WIFI_HZ,
+                                    channelCount = 2
+                                )
+                            }
+                            isPwTagged -> continue
+                            seal != null -> {
+                                val raw = packet.data.copyOfRange(packet.offset, packet.offset + packet.length)
+                                val plain = seal.open(raw, UDP_AUDIO_SEAL_AAD) ?: continue
+                                MultiSpeakerAudioEngine.decodeWireAudioFrame(
+                                    buffer = plain,
+                                    offset = 0,
+                                    length = plain.size,
+                                    sampleRateHz = MultiSpeakerAudioEngine.SAMPLE_RATE_WIFI_HZ,
+                                    channelCount = 2
+                                )
+                            }
+                            else -> {
+                                MultiSpeakerAudioEngine.decodeWireAudioFrame(
+                                    buffer = packet.data,
+                                    offset = packet.offset,
+                                    length = packet.length,
+                                    sampleRateHz = MultiSpeakerAudioEngine.SAMPLE_RATE_WIFI_HZ,
+                                    channelCount = 2
+                                )
+                            }
                         } ?: continue
                         enqueueReceivedAudioFrame(decoded, AudioTransportMode.WIFI_UDP_PCM48)
                     }

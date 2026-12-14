@@ -9,6 +9,7 @@ import com.omni.bridge.SpeakerPosition
 import com.omni.bridge.StudioGroupSummary
 import com.omni.bridge.StudioStreamType
 import com.omni.bridge.TransportRouter
+import com.omni.bridge.security.PasswordStreamCrypto
 import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Base64
@@ -31,7 +32,7 @@ import javax.crypto.spec.SecretKeySpec
  *      app UI is open or closed), while video (`LOCAL_VIDEO`) waits for the user to open the app.
  * - Manages per-device volume, channel assignment (`L / C / R / Surround`), and mute state.
  */
-internal class StudioGroupCoordinator(
+class StudioGroupCoordinator(
     private val localDeviceId: String,
     private val routerProvider: () -> TransportRouter?,
     private val getSyncedTimeMs: () -> Long,
@@ -40,7 +41,8 @@ internal class StudioGroupCoordinator(
     private val onLocalSpeakerConfigChanged: (SpeakerConfig) -> Unit,
     private val onStartSecondaryReceiverRequested: () -> Unit,
     private val onPushLoadUrlToPeer: (peerId: String, proxyUrl: String) -> Unit,
-    private val onAllPeersReady: (ControlPacket.MediaSyncCommand) -> Unit
+    private val onAllPeersReady: (ControlPacket.MediaSyncCommand) -> Unit,
+    private val onPasswordStreamKeyChanged: (sessionId: String, key32: ByteArray?) -> Unit = { _, _ -> }
 ) {
     private val groupSequence = AtomicInteger(0)
     private val secureRandom = SecureRandom()
@@ -115,6 +117,16 @@ internal class StudioGroupCoordinator(
         activeGroupSecretPassword = cleanPassword
         activeGroupSalt = randomBase64(12)
         activeGroupNonce = randomBase64(12)
+        if (locked) {
+            val key32 = PasswordStreamCrypto.deriveStreamKey(
+                passcode = cleanPassword,
+                saltHex = activeGroupSalt,
+                sessionId = groupId
+            )
+            onPasswordStreamKeyChanged(groupId, key32)
+        } else {
+            onPasswordStreamKeyChanged("", null)
+        }
 
         invitedGroupPeers.clear()
         joinedGroupMembers.clear()
@@ -258,6 +270,7 @@ internal class StudioGroupCoordinator(
         expectedReadyPeers.clear()
         readyPeers.clear()
         activeGroupSecretPassword = ""
+        onPasswordStreamKeyChanged("", null)
         stateUpdater {
             copy(
                 activeGroupId = null,
@@ -409,6 +422,16 @@ internal class StudioGroupCoordinator(
         router?.sendPacket(response, targetDeviceId = invite.hostDeviceId)
 
         if (accept) {
+            if (invite.isPasswordProtected && cleanPw.isNotEmpty()) {
+                val key32 = PasswordStreamCrypto.deriveStreamKey(
+                    passcode = cleanPw,
+                    saltHex = invite.saltBase64.ifBlank { invite.groupId },
+                    sessionId = invite.groupId
+                )
+                onPasswordStreamKeyChanged(invite.groupId, key32)
+            } else {
+                onPasswordStreamKeyChanged("", null)
+            }
             val isVideo = invite.streamType == StudioStreamType.LOCAL_VIDEO
             val resolvedName = invite.groupName.ifBlank { "Group" }
             ongoingGroups[invite.groupId]?.let { existing ->

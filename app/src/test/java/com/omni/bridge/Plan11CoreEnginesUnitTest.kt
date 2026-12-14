@@ -778,11 +778,11 @@ class Plan11CoreEnginesUnitTest {
         assertEquals(332f, bottomSnap!!.top, 0.1f)
         assertEquals(332f, bottomSnap.height, 0.1f)
 
-        // Trackpad curve: 1.0 + min(v / 0.8, 2.5) with sensitivity = 1.0f
+        // Upgraded 3-zone libinput curve with sensitivity = 1.0f:
+        // rawDx = 8f, dtMs = 10f -> v = 0.8 dp/ms (Zone 3) -> curveGain = 1.75 + 0.35*0.62 = 1.967 -> quarter-dp quantized 15.5f
         val recognizer = TouchpadGestureRecognizer(sensitivity = 1.0f)
-        // rawDx = 8f, rawDy = 0f, dtMs = 10f -> v = 0.8 px/ms -> accelGain = 1.0 + (0.8 / 0.8) = 2.0
         val moved = recognizer.computeAcceleratedDelta(8f, 0f, dtMs = 10f)
-        assertEquals(16.0f, moved.x, 1e-3f)
+        assertEquals(15.5f, moved.x, 1e-3f)
 
         // SmartWebcamTracker default targetFaceFraction = 0.35f -> for face width 0.175f, converges to zoom = 2.0f
         val webcam = SmartWebcamTracker()
@@ -828,9 +828,10 @@ class Plan11CoreEnginesUnitTest {
         assertEquals(0.5f, resetTransform.panX, 1e-4f)
         assertEquals(0.5f, resetTransform.panY, 1e-4f)
 
-        // TouchpadGestureRecognizer deadzone, taps, scroll, 3-finger horizontal swipes & drag
+        // TouchpadGestureRecognizer sub-pixel deadzone (<0.01dp), precision zone, taps, scroll, 3-finger horizontal swipes & drag
         val recognizer = TouchpadGestureRecognizer()
-        assertEquals(DesktopPoint(0f, 0f), recognizer.computeAcceleratedDelta(1.0f, 1.0f, dtMs = 16f))
+        assertEquals(DesktopPoint(0f, 0f), recognizer.computeAcceleratedDelta(0.005f, 0.005f, dtMs = 16f))
+        assertTrue(recognizer.computeAcceleratedDelta(1.0f, 1.0f, dtMs = 16f).x > 0f)
         assertEquals(TouchpadAction.PrimaryClick, recognizer.classifySingleFingerTap(elapsedMs = 150L, totalTravelPx = 5f))
         assertEquals(TouchpadAction.LongPressClick, recognizer.classifySingleFingerTap(elapsedMs = 500L, totalTravelPx = 5f))
         assertNull(recognizer.classifySingleFingerTap(elapsedMs = 150L, totalTravelPx = 20f))
@@ -841,17 +842,17 @@ class Plan11CoreEnginesUnitTest {
         assertEquals(TouchpadAction.SecondaryClick, recognizer.classifyTwoFingerTap(elapsedMs = 200L, maxTravelPx = 10f))
         assertNull(recognizer.classifyTwoFingerTap(elapsedMs = 200L, maxTravelPx = 25f))
 
-        assertNull(recognizer.classifyTwoFingerScroll(0.5f, 0.5f))
+        assertNull(recognizer.classifyTwoFingerScroll(0.15f, 0.15f))
         val scroll = recognizer.classifyTwoFingerScroll(4f, -5f)
         assertNotNull(scroll)
-        assertEquals(6.4f, scroll!!.dx, 1e-3f)
-        assertEquals(-8.0f, scroll.dy, 1e-3f)
+        assertEquals(6.6f, scroll!!.dx, 1e-3f)
+        assertEquals(-8.25f, scroll.dy, 1e-3f)
 
         assertEquals(TouchpadAction.ThreeFingerBack, recognizer.classifyThreeFingerSwipe(-80f, 0f))
         assertEquals(TouchpadAction.ThreeFingerAppSwitch, recognizer.classifyThreeFingerSwipe(80f, 0f))
         assertNull(recognizer.classifyThreeFingerSwipe(30f, -20f))
 
-        assertNull(recognizer.classifyThreeFingerDrag(1.0f, 1.0f))
+        assertNull(recognizer.classifyThreeFingerDrag(0.15f, 0.15f))
         assertEquals(TouchpadAction.ThreeFingerDrag(10f, -4f), recognizer.classifyThreeFingerDrag(10f, -4f))
     }
 

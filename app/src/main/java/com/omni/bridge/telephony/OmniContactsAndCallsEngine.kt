@@ -177,15 +177,28 @@ class OmniContactsAndCallsEngine(
                 val durIdx = c.getColumnIndex(CallLog.Calls.DURATION)
                 val accIdx = c.getColumnIndex(CallLog.Calls.PHONE_ACCOUNT_ID)
 
+                val activeSimSlots = loadActiveSimSlots()
+                val subIdToSlot = activeSimSlots
+                    .filter { it.subscriptionId >= 0 && it.slotIndex in 0..1 }
+                    .associate { it.subscriptionId.toString() to it.slotIndex }
+
                 var count = 0
                 while (c.moveToNext() && count < limit) {
-                    val id = if (idIdx >= 0) c.getLong(idIdx) else count.toLong()
+                    val id = if (idIdx >= 0) c.getLong(idIdx) else -1L
+                    val timestampMs = if (dateIdx >= 0) c.getLong(dateIdx) else 0L
+                    if (id <= 0L || timestampMs <= 0L) continue
+
                     val number = (if (numIdx >= 0) c.getString(numIdx) else null)?.ifBlank { "Unknown" } ?: "Unknown"
                     val cachedName = (if (nameIdx >= 0) c.getString(nameIdx) else null)?.takeIf { it.isNotBlank() }
                     val rawType = if (typeIdx >= 0) c.getInt(typeIdx) else CallLog.Calls.INCOMING_TYPE
-                    val timestampMs = if (dateIdx >= 0) c.getLong(dateIdx) else 0L
-                    val durationSec = if (durIdx >= 0) c.getLong(durIdx) else 0L
-                    val accountId = (if (accIdx >= 0) c.getString(accIdx) else null)?.takeIf { it.isNotBlank() }
+                    val durationSec = (if (durIdx >= 0) c.getLong(durIdx) else 0L).coerceAtLeast(0L)
+                    val accountId = (if (accIdx >= 0) c.getString(accIdx) else null)?.trim()?.takeIf { it.isNotBlank() }
+
+                    val resolvedSimSlot = when {
+                        accountId == null -> -1
+                        subIdToSlot.containsKey(accountId) -> subIdToSlot.getValue(accountId)
+                        else -> -1
+                    }
 
                     val mappedType = when (rawType) {
                         CallLog.Calls.INCOMING_TYPE -> CallLogEntryType.INCOMING
@@ -204,7 +217,7 @@ class OmniContactsAndCallsEngine(
                             callType = mappedType,
                             timestampMs = timestampMs,
                             durationSec = durationSec,
-                            simSlotIndex = accountId?.toIntOrNull() ?: -1,
+                            simSlotIndex = resolvedSimSlot,
                             phoneAccountId = accountId
                         )
                     )

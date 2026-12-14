@@ -54,6 +54,65 @@ class TransportRouter(
         get() = cachedPreferredLocalDeviceName ?: resolveLocalDeviceName()
 
     val signalMonitor: HeartbeatAndSignalMonitor = HeartbeatAndSignalMonitor(context.applicationContext)
+    val hardwareTelemetryProvider: RealHardwareTelemetryProvider = RealHardwareTelemetryProvider(context.applicationContext)
+    val radioLeaseManager: CollaborativeRadioLeaseManager by lazy {
+        CollaborativeRadioLeaseManager(
+            onStopIdleWifiDirectSearch = {
+                wifiDirectTransport.stopPeerDiscovery()
+            },
+            onQuiesceIdleLanDiscovery = {
+                lanTransport.pauseIdleDiscovery()
+            },
+            onResumeDiscovery = {
+                lanTransport.resumeDiscovery()
+            },
+            onRevertPeerToInitialTransport = { peerId, initialTransport ->
+                if (initialTransport == TransportType.BLUETOOTH_RFCOMM || initialTransport == TransportType.BLE_GATT) {
+                    switchPeerToBluetooth(peerId = peerId, reason = "chat_transfer_complete_return_initial")
+                }
+            }
+        )
+    }
+    val remoteActionCoordinator: RemoteActionCoordinator by lazy {
+        RemoteActionCoordinator(
+            appContext = context.applicationContext,
+            localDeviceId = localDeviceId,
+            localDeviceNameProvider = { localDeviceName },
+            onSendPacketToPeer = { peerId, pkt ->
+                sendPacket(pkt, targetDeviceId = peerId, preferLowPowerBt = true)
+            },
+            onPostBackgroundNotification = { req ->
+                MirroredNotificationPoster.postRemoteActionRequestNotification(context.applicationContext, req)
+            },
+            onDismissBackgroundNotification = { reqId ->
+                MirroredNotificationPoster.cancelRemoteActionRequestNotification(context.applicationContext, reqId)
+            },
+            onRemoteActionGrantedByPeer = { resp ->
+                when (resp.actionType) {
+                    RemoteActionType.STORAGE_PERMISSION -> {
+                        val peerHost = peerMap[resp.responderDeviceId]?.ipAddress
+                        if (!peerHost.isNullOrBlank()) {
+                            scope.launch(Dispatchers.IO) {
+                                delay(900L)
+                                fileAndStreamServer.fetchRemoteDirectory(peerHost, remotePath = resp.targetPath)
+                            }
+                        }
+                    }
+                    RemoteActionType.ACCESSIBILITY_SERVICE -> {
+                        refreshHealthInternal("Other device opened Accessibility settings for Touchpad control")
+                    }
+                    RemoteActionType.REMOTE_HOTSPOT -> {
+                        refreshHealthInternal("Other device activated High-Speed Hotspot")
+                    }
+                    else -> Unit
+                }
+            },
+            onRequestLocalHotspotActivation = {
+                requestHighBandwidthLink()
+                true
+            }
+        )
+    }
     val internetProxyServer: com.omni.bridge.network.InternetShareProxyServer =
         com.omni.bridge.network.InternetShareProxyServer(context.applicationContext)
     val notificationFilterManager: AppNotificationFilterManager =
@@ -86,7 +145,10 @@ class TransportRouter(
             context = context.applicationContext,
             scope = scope,
             isLowBatteryGatedProvider = { powerTaskGateMonitor.shouldPauseNonCriticalSync() },
-            tlsContextProvider = { deviceTlsKeystore.buildMutualTlsContext() }
+            tlsContextProvider = { deviceTlsKeystore.buildMutualTlsContext() },
+            preferredNetworkProvider = { targetIp ->
+                if (targetIp.startsWith("192.168.49.")) qrPairingManager.activeWifiDirectNetwork else null
+            }
         )
     }
     val deviceTlsKeystore: com.omni.bridge.security.DeviceTlsKeystore by lazy {
@@ -432,6 +494,9 @@ class TransportRouter(
         },
         isPeerPinnedProvider = { peerId ->
             deviceTlsKeystore.state.value.pinnedPeers.containsKey(peerId)
+        },
+        isPeerForgottenProvider = { peerId ->
+            isPeerForgotten(peerId, null)
         }
     )
 
@@ -656,7 +721,11 @@ class TransportRouter(
             scope = scope,
             localDeviceId = localDeviceId,
             localDeviceNameProvider = { localDeviceName },
-            localIpv4Provider = { _health.value.localIpv4.orEmpty() },
+            localIpv4Provider = {
+                _health.value.localIpv4?.takeIf { it.isNotBlank() }
+                    ?: _health.value.wifiDirectStatus.groupOwnerIp?.takeIf { it.isNotBlank() }
+                    ?: lanTransport.getPrimaryLocalIpv4().orEmpty()
+            },
             quickShareUrlProvider = {
                 clipboardAndQuickShareManager.uiState.value.activeShareUrl
                     .ifBlank { clipboardAndQuickShareManager.uiState.value.authenticatedWebDropUrl }
@@ -681,7 +750,9 @@ class TransportRouter(
                     is ControlPacket.StudioMemberMuteCommand -> audioEngine.handleIncomingMemberMuteCommand(packet)
                     else -> Unit
                 }
-            }
+            },
+            wifiDirectTransport = wifiDirectTransport,
+            qrPairingManager = qrPairingManager
         )
     }
     val headphoneController: HeadphoneMultipointController by lazy {
@@ -784,15 +855,29 @@ class TransportRouter(
             onRequestHighBandwidthElevation = { requestHighBandwidthLink() },
             sessionTokenProvider = { qrPairingManager.getOrCreateSessionAuthToken() },
             authorizedPeerIpsProvider = {
-                val liveIps = peerMap.values.mapNotNull { it.ipAddress }
-                val savedIps = settingsStore.savedPeers.value.mapNotNull { it.lastIp }
+                // Public Wi-Fi isolation: allow ONLY currently connected & authenticated peer IPs, never stale saved IPs
+                val liveIps = peerMap.values
+                    .filter { it.connectionLifecycleState == ConnectionLifecycleState.CONNECTED }
+                    .mapNotNull { it.ipAddress }
                 val activeTcpIps = lanTransport.connectedRemoteIps()
-                (liveIps + savedIps + activeTcpIps).toSet()
+                (liveIps + activeTcpIps).toSet()
             },
             requireUserApprovalProvider = { settingsStore.requireFileAcceptConfirmation.value },
             tlsContextProvider = { deviceTlsKeystore.buildMutualTlsContext() },
             tlsSocketFactoryProvider = { deviceTlsKeystore.buildMutualTlsContext()?.socketFactory },
-            tempStreamGrantValidator = { token -> tempNearbyEngine.isValidTempStreamGrant(token) }
+            tempStreamGrantValidator = { token -> tempNearbyEngine.isValidTempStreamGrant(token) },
+            onRemoteStoragePermissionNeeded = { peerHost, remotePath ->
+                val targetPeerId = peerMap.values.firstOrNull { it.ipAddress == peerHost }?.deviceId
+                    ?: peerMap.keys.firstOrNull()
+                if (!targetPeerId.isNullOrBlank()) {
+                    remoteActionCoordinator.sendSilentActionRequest(
+                        peerId = targetPeerId,
+                        actionType = RemoteActionType.STORAGE_PERMISSION,
+                        reason = "Requested access to browse files on this device",
+                        targetPath = remotePath
+                    )
+                }
+            }
         ).apply {
             setLanHttpPortalEnabled(settingsStore.lanHttpPortalEnabled.value)
             quickShareResolver = { token -> clipboardAndQuickShareManager.resolveQuickShareToken(token) }
@@ -826,6 +911,28 @@ class TransportRouter(
             },
             onTriggerContinuousDiscoveryForOfflineTarget = { targetPeerId ->
                 wakeAndReconnectDefaultPeer(targetPeerId)
+            },
+            autoSwitchWifiForFilesProvider = { settingsStore.chatAutoSwitchWifiForFiles.value },
+            autoDownloadIncomingFilesProvider = { settingsStore.chatAutoDownloadIncomingFiles.value },
+            onRequestInstantWifiForPeer = { targetPeerId ->
+                switchPeerToWifi(
+                    peerId = targetPeerId,
+                    preferWifiDirect = false,
+                    reason = "chat_file_transfer"
+                )
+            },
+            onAcquireChatWifiLease = { targetPeerId, initialTransport ->
+                radioLeaseManager.acquireLease(
+                    reason = RadioLeaseReason.CHAT_FILE_TRANSFER,
+                    peerId = targetPeerId,
+                    initialTransport = initialTransport
+                )
+            },
+            onReleaseChatWifiLease = { targetPeerId ->
+                radioLeaseManager.releaseLease(
+                    reason = RadioLeaseReason.CHAT_FILE_TRANSFER,
+                    peerId = targetPeerId
+                )
             }
         )
     }
@@ -1214,7 +1321,7 @@ class TransportRouter(
         if (savedList.isEmpty()) return false
         val targetRecord = preferredPeerId?.takeIf { it.isNotBlank() }?.let { id ->
             savedList.firstOrNull { it.deviceId == id }
-        } ?: settingsStore.resolveDefaultSavedPeer() ?: return false
+        } ?: settingsStore.resolvePrimarySavedPeer() ?: return false
 
         var wokeAny = false
         if (targetRecord.btMac.isNotBlank() && !_health.value.isBluetoothPausedOnHotspot) {
@@ -1420,7 +1527,270 @@ class TransportRouter(
      *   encrypted [ControlPacket.P2pGroupCredentialPacket] over Bluetooth so the companion joins
      *   without any user prompt.
      */
-    fun autoBootstrapWifiDirectOverBt(peerId: String) {
+    private val manualBluetoothPinnedPeers = ConcurrentHashMap<String, Long>()
+    private val lastSameWifiAutoUpgradeAttemptMs = ConcurrentHashMap<String, Long>()
+
+    internal fun isSameIpv4Subnet(ipA: String?, ipB: String?): Boolean {
+        val a = ipA?.trim().orEmpty()
+        val b = ipB?.trim().orEmpty()
+        if (a.isBlank() || b.isBlank()) return false
+        if (a.startsWith("127.") || b.startsWith("127.")) return false
+        val partsA = a.split(".")
+        val partsB = b.split(".")
+        if (partsA.size != 4 || partsB.size != 4) return false
+        return partsA[0] == partsB[0] && partsA[1] == partsB[1] && partsA[2] == partsB[2]
+    }
+
+    /**
+     * Instantly switches [peerId] (or the active connected peer if null) from Bluetooth to high-speed Wi-Fi:
+     * 1. Clears any manual Bluetooth-only pin for this peer.
+     * 2. Checks if the peer is already reachable on the same Wi-Fi LAN (via UDP/NSD discovery or same /24 subnet)
+     *    and exchanges live LAN IPv4 via [ControlPacket.TransportSwitchCommand] for sub-second TCP handover.
+     * 3. If not on the same Wi-Fi (or [preferWifiDirect] is true), initiates a bidirectional Wi-Fi Direct
+     *    handover where EITHER device (Host or Receiver) can trigger immediate P2P group creation & join.
+     */
+    fun switchPeerToWifi(
+        peerId: String? = null,
+        preferWifiDirect: Boolean = false,
+        reason: String = "manual"
+    ): Boolean {
+        val resolvedPeerId = peerId?.takeIf { it.isNotBlank() }
+            ?: peerMap.keys.firstOrNull()
+            ?: settingsStore.resolvePrimarySavedPeer()?.deviceId
+            ?: return false
+
+        manualBluetoothPinnedPeers.remove(resolvedPeerId)
+        val existingPeer = peerMap[resolvedPeerId]
+        if (existingPeer != null &&
+            !existingPeer.ipAddress.isNullOrBlank() &&
+            lanTransport.hasPeer(resolvedPeerId) &&
+            (!preferWifiDirect || existingPeer.activeTransport == TransportType.WIFI_DIRECT)
+        ) {
+            refreshHealthInternal("Wi-Fi link already active (${existingPeer.ipAddress})")
+            return true
+        }
+
+        if (!lanTransport.isRunning) {
+            lanTransport.start(_health.value.isHubRole, settingsStore.topologyMode.value)
+        }
+        ensureFileServerStarted()
+        internetProxyServer.start()
+        wifiDirectTransport.start()
+        lanTransport.broadcastDiscoveryBeaconOnce()
+
+        val localLanIp = lanTransport.getPrimaryLocalIpv4().orEmpty()
+        val discoveredLan = lanTransport.discoveredLanPeers.value.firstOrNull { it.deviceId == resolvedPeerId }
+        val savedPeer = settingsStore.getSavedPeer(resolvedPeerId)
+        val sameSubnetSavedIp = savedPeer?.lastIp?.takeIf { isSameIpv4Subnet(localLanIp, it) }
+        val targetLanIp = if (!preferWifiDirect) discoveredLan?.host ?: sameSubnetSavedIp else null
+        val targetLanPort = discoveredLan?.tcpPort ?: LanDiscoveryAndTcpTransport.TCP_CONTROL_PORT
+
+        val targetTransport = if (preferWifiDirect || targetLanIp.isNullOrBlank()) {
+            TransportType.WIFI_DIRECT
+        } else {
+            TransportType.LAN_MDNS
+        }
+
+        val switchCmd = ControlPacket.TransportSwitchCommand(
+            requesterDeviceId = localDeviceId,
+            requesterDeviceName = localDeviceName,
+            targetTransport = targetTransport,
+            requesterLanIp = localLanIp,
+            requesterTcpPort = lanTransport.getBoundTcpPort(),
+            requesterHttpPort = fileAndStreamServer.getListeningPort(),
+            preferWifiDirect = preferWifiDirect,
+            reason = reason
+        )
+        sendPacket(switchCmd, targetDeviceId = resolvedPeerId, preferLowPowerBt = true)
+
+        if (!preferWifiDirect && !targetLanIp.isNullOrBlank()) {
+            refreshHealthInternal("Switching ${existingPeer?.deviceName ?: resolvedPeerId} to Same Wi-Fi ($targetLanIp)...")
+            lanTransport.connectToHost(
+                host = targetLanIp,
+                port = targetLanPort,
+                expectedPeerId = resolvedPeerId
+            )
+            // Fast 2.5s watchdog: if Same-Wi-Fi TCP doesn't establish (e.g. client isolation / different AP),
+            // automatically escalate to bidirectional Wi-Fi Direct P2P without requiring a second tap.
+            scope.launch(Dispatchers.IO) {
+                kotlinx.coroutines.delay(2_500L)
+                val peerNow = peerMap[resolvedPeerId]
+                val hasWifiNow = lanTransport.hasPeer(resolvedPeerId) || !peerNow?.ipAddress.isNullOrBlank()
+                if (!hasWifiNow && !manualBluetoothPinnedPeers.containsKey(resolvedPeerId)) {
+                    val p2pCmd = switchCmd.copy(
+                        targetTransport = TransportType.WIFI_DIRECT,
+                        preferWifiDirect = true,
+                        reason = "${reason}_lan_fallback"
+                    )
+                    sendPacket(p2pCmd, targetDeviceId = resolvedPeerId, preferLowPowerBt = true)
+                    autoBootstrapWifiDirectOverBt(resolvedPeerId)
+                }
+            }
+            return true
+        }
+
+        refreshHealthInternal("Switching ${existingPeer?.deviceName ?: resolvedPeerId} to Wi-Fi Direct...")
+        autoBootstrapWifiDirectOverBt(resolvedPeerId)
+        return true
+    }
+
+    /**
+     * Instantly switches [peerId] (or active connected peer) back to low-power Bluetooth RFCOMM
+     * without disconnecting the peer session, and pins the peer against automatic Same-Wi-Fi bounce-back
+     * until the user taps "Switch to Wi-Fi" or Chat auto-switches for a file transfer.
+     */
+    fun switchPeerToBluetooth(
+        peerId: String? = null,
+        reason: String = "manual"
+    ): Boolean {
+        val resolvedPeerId = peerId?.takeIf { it.isNotBlank() }
+            ?: peerMap.keys.firstOrNull()
+            ?: settingsStore.resolvePrimarySavedPeer()?.deviceId
+            ?: return false
+
+        manualBluetoothPinnedPeers[resolvedPeerId] = System.currentTimeMillis()
+        val switchCmd = ControlPacket.TransportSwitchCommand(
+            requesterDeviceId = localDeviceId,
+            requesterDeviceName = localDeviceName,
+            targetTransport = TransportType.BLUETOOTH_RFCOMM,
+            reason = reason
+        )
+        sendPacket(switchCmd, targetDeviceId = resolvedPeerId, preferLowPowerBt = false)
+
+        scope.launch(Dispatchers.IO) {
+            if (!bluetoothTransport.isRunning) {
+                bluetoothTransport.start()
+            }
+            val savedMac = settingsStore.getSavedPeer(resolvedPeerId)?.btMac
+                ?: bluetoothTransport.getPeerMacAddress(resolvedPeerId)
+            if (!bluetoothTransport.hasPeer(resolvedPeerId) && !savedMac.isNullOrBlank()) {
+                bluetoothTransport.connectToDevice(savedMac)
+                var waitedMs = 0L
+                while (waitedMs < 5_000L && !bluetoothTransport.hasPeer(resolvedPeerId)) {
+                    kotlinx.coroutines.delay(250L)
+                    waitedMs += 250L
+                }
+            }
+
+            if (bluetoothTransport.hasPeer(resolvedPeerId) || !savedMac.isNullOrBlank()) {
+                lanTransport.disconnectPeer(resolvedPeerId)
+                val otherWifiDirectPeers = peerMap.values.any {
+                    it.deviceId != resolvedPeerId && it.activeTransport == TransportType.WIFI_DIRECT
+                }
+                if (!otherWifiDirectPeers && !radioLeaseManager.hasActiveWifiDataLease()) {
+                    qrPairingManager.releaseClientWifiDirectCallback()
+                    wifiDirectTransport.stopPeerDiscovery()
+                    lanTransport.pauseIdleDiscovery()
+                }
+                peerMap[resolvedPeerId]?.let { existing ->
+                    peerMap[resolvedPeerId] = existing.copy(
+                        activeTransport = TransportType.BLUETOOTH_RFCOMM,
+                        ipAddress = null,
+                        lastSeenEpochMs = System.currentTimeMillis()
+                    )
+                    publishPeersInternal()
+                }
+                refreshHealthInternal("Switched ${peerMap[resolvedPeerId]?.deviceName ?: resolvedPeerId} to Bluetooth")
+            } else {
+                refreshHealthInternal("Pair Bluetooth first to switch ${peerMap[resolvedPeerId]?.deviceName ?: resolvedPeerId} to Bluetooth")
+            }
+        }
+        return true
+    }
+
+    /**
+     * Handles a bidirectional [ControlPacket.TransportSwitchCommand] sent from ANY connected peer
+     * (Host, Receiver, or Simultaneous) to switch immediately between Bluetooth, Same-Wi-Fi LAN,
+     * and Wi-Fi Direct.
+     */
+    internal fun handleIncomingTransportSwitchCommand(
+        peerKey: String,
+        btAddress: String?,
+        cmd: ControlPacket.TransportSwitchCommand
+    ) {
+        val canonicalId = cmd.requesterDeviceId.ifBlank { peerKey }
+        if (canonicalId.isBlank()) return
+
+        when (cmd.targetTransport) {
+            TransportType.BLUETOOTH_RFCOMM, TransportType.BLE_GATT -> {
+                manualBluetoothPinnedPeers[canonicalId] = System.currentTimeMillis()
+                scope.launch(Dispatchers.IO) {
+                    if (!bluetoothTransport.isRunning) bluetoothTransport.start()
+                    val mac = btAddress?.takeIf { it.isNotBlank() }
+                        ?: settingsStore.getSavedPeer(canonicalId)?.btMac
+                        ?: bluetoothTransport.getPeerMacAddress(canonicalId)
+                    if (!bluetoothTransport.hasPeer(canonicalId) && !mac.isNullOrBlank()) {
+                        bluetoothTransport.connectToDevice(mac)
+                        var waitedMs = 0L
+                        while (waitedMs < 4_500L && !bluetoothTransport.hasPeer(canonicalId)) {
+                            kotlinx.coroutines.delay(250L)
+                            waitedMs += 250L
+                        }
+                    }
+                    if (bluetoothTransport.hasPeer(canonicalId)) {
+                        lanTransport.disconnectPeer(canonicalId)
+                        peerMap[canonicalId]?.let { existing ->
+                            peerMap[canonicalId] = existing.copy(
+                                activeTransport = TransportType.BLUETOOTH_RFCOMM,
+                                ipAddress = null,
+                                lastSeenEpochMs = System.currentTimeMillis()
+                            )
+                            publishPeersInternal()
+                        }
+                        refreshHealthInternal("${cmd.requesterDeviceName.ifBlank { canonicalId }} switched link to Bluetooth")
+                    }
+                }
+            }
+
+            TransportType.LAN_MDNS, TransportType.WIFI_DIRECT, TransportType.HOTSPOT_AP -> {
+                manualBluetoothPinnedPeers.remove(canonicalId)
+                if (!lanTransport.isRunning) {
+                    lanTransport.start(_health.value.isHubRole, settingsStore.topologyMode.value)
+                }
+                ensureFileServerStarted()
+                internetProxyServer.start()
+                wifiDirectTransport.start()
+
+                val localLanIp = lanTransport.getPrimaryLocalIpv4().orEmpty()
+                val sameSubnet = !cmd.preferWifiDirect &&
+                    cmd.requesterLanIp.isNotBlank() &&
+                    isSameIpv4Subnet(localLanIp, cmd.requesterLanIp)
+
+                if (sameSubnet) {
+                    refreshHealthInternal("Same Wi-Fi switch requested by ${cmd.requesterDeviceName.ifBlank { canonicalId }} (${cmd.requesterLanIp})")
+                    lanTransport.connectToHost(
+                        host = cmd.requesterLanIp,
+                        port = cmd.requesterTcpPort.takeIf { it > 0 } ?: LanDiscoveryAndTcpTransport.TCP_CONTROL_PORT,
+                        expectedPeerId = canonicalId
+                    )
+                    return
+                }
+
+                // Not on the same Wi-Fi (or Wi-Fi Direct explicitly requested):
+                // Deterministically spin up P2P group immediately if we are the Group Owner (or fallback owner)
+                // and push encrypted credentials right back over Bluetooth!
+                refreshHealthInternal("Wi-Fi Direct switch requested by ${cmd.requesterDeviceName.ifBlank { canonicalId }}...")
+                autoBootstrapWifiDirectOverBt(canonicalId, remoteRequestedSwitch = true)
+            }
+
+            else -> Unit
+        }
+    }
+
+    /**
+     * Automatically bootstraps a high-speed Wi-Fi Direct P2P link over an active Bluetooth connection:
+     * - Deterministically elects one side (Hub role or lexicographically higher `localDeviceId`) as
+     *   the autonomous Wi-Fi Direct Group Owner, creates the P2P group, and sends the
+     *   encrypted [ControlPacket.P2pGroupCredentialPacket] over Bluetooth so the companion joins
+     *   without any user prompt.
+     * - When [remoteRequestedSwitch] is true and we are NOT the elected owner, gives the remote
+     *   owner a short 2.2s window before taking over as fallback Group Owner so bidirectional switches
+     *   never stall regardless of which side tapped first.
+     */
+    fun autoBootstrapWifiDirectOverBt(
+        peerId: String,
+        remoteRequestedSwitch: Boolean = false
+    ) {
         if (peerId.isBlank()) return
         val existingPeer = peerMap[peerId]
         if (existingPeer != null && !existingPeer.ipAddress.isNullOrBlank() && lanTransport.hasPeer(peerId)) {
@@ -1440,7 +1810,11 @@ class TransportRouter(
         }
 
         if (shouldBeGroupOwner) {
-            wifiDirectTransport.createGroupWithCredentials { ssid, passphrase, ownerIp ->
+            wifiDirectTransport.createGroupWithCredentials(
+                onFailed = {
+                    refreshHealthInternal("Wi-Fi Direct group creation unavailable — check Wi-Fi is enabled")
+                }
+            ) { ssid, passphrase, ownerIp ->
                 val token = qrPairingManager.getOrCreateSessionAuthToken()
                 val credPacket = ControlPacket.P2pGroupCredentialPacket(
                     hostDeviceId = localDeviceId,
@@ -1457,11 +1831,12 @@ class TransportRouter(
             }
         } else {
             wifiDirectTransport.discoverPeers()
+            val fallbackDelayMs = if (remoteRequestedSwitch) 2_200L else 3_000L
             scope.launch {
-                kotlinx.coroutines.delay(3_500L)
+                kotlinx.coroutines.delay(fallbackDelayMs)
                 val peerNow = peerMap[peerId]
                 val hasTcpLink = lanTransport.hasPeer(peerId) || (!peerNow?.ipAddress.isNullOrBlank() && _health.value.tcpConnectedCount > 0)
-                if (!hasTcpLink && bluetoothTransport.hasPeer(peerId)) {
+                if (!hasTcpLink && bluetoothTransport.hasPeer(peerId) && !manualBluetoothPinnedPeers.containsKey(peerId)) {
                     wifiDirectTransport.createGroupWithCredentials { ssid, passphrase, ownerIp ->
                         val token = qrPairingManager.getOrCreateSessionAuthToken()
                         val credPacket = ControlPacket.P2pGroupCredentialPacket(
@@ -1493,6 +1868,7 @@ class TransportRouter(
     ) {
         val canonicalId = packet.hostDeviceId.ifBlank { peerKey }
         if (packet.ssid.isBlank() || packet.passphrase.isBlank()) return
+        manualBluetoothPinnedPeers.remove(canonicalId)
         if (!lanTransport.isRunning) {
             lanTransport.start(_health.value.isHubRole, settingsStore.topologyMode.value)
         }
@@ -1509,16 +1885,22 @@ class TransportRouter(
             sessionAuthToken = packet.sessionAuthToken
         )
 
-        qrPairingManager.joinScannedWifiDirectGroup(qrCompatPayload) { ownerIp, port ->
-            lanTransport.connectToHost(host = ownerIp, port = port, expectedPeerId = canonicalId)
-            packetCoordinator.upsertDiscoveredPeer(
-                peerId = canonicalId,
-                host = ownerIp,
-                tcpPort = port,
-                transport = TransportType.WIFI_DIRECT
-            )
-            refreshHealthInternal("Auto-elevated Bluetooth to Wi-Fi Direct P2P ($ownerIp)")
-        }
+        qrPairingManager.joinScannedWifiDirectGroup(
+            payload = qrCompatPayload,
+            onGroupJoined = { ownerIp, port ->
+                lanTransport.connectToHost(host = ownerIp, port = port, expectedPeerId = canonicalId)
+                packetCoordinator.upsertDiscoveredPeer(
+                    peerId = canonicalId,
+                    host = ownerIp,
+                    tcpPort = port,
+                    transport = TransportType.WIFI_DIRECT
+                )
+                refreshHealthInternal("Auto-elevated Bluetooth to Wi-Fi Direct P2P ($ownerIp)")
+            },
+            onFailed = { reason ->
+                refreshHealthInternal("Wi-Fi Direct join failed: $reason")
+            }
+        )
     }
 
     /**
@@ -1727,14 +2109,10 @@ class TransportRouter(
     fun setBluetoothEnabledWhileOnHotspot(enabled: Boolean, peerId: String? = null) {
         scope.launch(Dispatchers.IO) {
             if (!enabled) {
+                // Keep Bluetooth RFCOMM control spine alive in low-power background mode so instant
+                // bidirectional Wi-Fi <-> Bluetooth handovers and remote triggers never lose reachability.
                 _health.value = _health.value.copy(isBluetoothPausedOnHotspot = true)
-                if (peerId != null) {
-                    val savedMac = settingsStore.getSavedPeer(peerId)?.btMac ?: bluetoothTransport.getPeerMacAddress(peerId)
-                    if (!savedMac.isNullOrBlank()) bluetoothTransport.disconnectDevice(savedMac)
-                } else {
-                    bluetoothTransport.stop()
-                }
-                refreshHealthInternal("Bluetooth RFCOMM paused (Hotspot TCP link active)")
+                refreshHealthInternal("Bluetooth Control Spine in low-power standby (Wi-Fi active)")
             } else {
                 _health.value = _health.value.copy(isBluetoothPausedOnHotspot = false)
                 if (!bluetoothTransport.isRunning) bluetoothTransport.start()
@@ -1745,7 +2123,7 @@ class TransportRouter(
                     reconnectSavedBluetoothPeers()
                     bluetoothTransport.connectToPairedDevices()
                 }
-                refreshHealthInternal("Bluetooth RFCOMM re-enabled via saved MAC")
+                refreshHealthInternal("Bluetooth RFCOMM active via saved MAC")
             }
         }
     }
@@ -1976,42 +2354,51 @@ class TransportRouter(
                         refreshHealthInternal("Wi-Fi Direct join timed out — keep Host QR open and confirm Android Wi-Fi prompt")
                     }
                 }
-                qrPairingManager.joinScannedWifiDirectGroup(payload) { groupOwnerIp, port ->
-                    joinedFlag.set(true)
-                    joinGuardJob.cancel()
-                    scope.launch {
-                        var connected = false
-                        for (attempt in 1..10) {
-                            val ok = lanTransport.tryFastConnectToHost(
-                                host = groupOwnerIp,
-                                port = port,
-                                expectedPeerId = payload.deviceId,
-                                timeoutMs = 1800
-                            )
-                            if (ok) {
-                                connected = true
-                                packetCoordinator.upsertDiscoveredPeer(
-                                    peerId = payload.deviceId,
+                qrPairingManager.joinScannedWifiDirectGroup(
+                    payload = payload,
+                    onGroupJoined = { groupOwnerIp, port ->
+                        joinedFlag.set(true)
+                        joinGuardJob.cancel()
+                        scope.launch {
+                            var connected = false
+                            for (attempt in 1..10) {
+                                val ok = lanTransport.tryFastConnectToHost(
                                     host = groupOwnerIp,
-                                    tcpPort = port,
-                                    transport = TransportType.WIFI_DIRECT
+                                    port = port,
+                                    expectedPeerId = payload.deviceId,
+                                    timeoutMs = 1800
                                 )
-                                dispatchPairRequestOnLiveSocket(
-                                    canonicalId = payload.deviceId,
-                                    btAddress = null,
-                                    transport = TransportType.WIFI_DIRECT
-                                )
-                                clearConnectingPeerIfMatches(payload.deviceId, groupOwnerIp)
-                                break
+                                if (ok) {
+                                    connected = true
+                                    packetCoordinator.upsertDiscoveredPeer(
+                                        peerId = payload.deviceId,
+                                        host = groupOwnerIp,
+                                        tcpPort = port,
+                                        transport = TransportType.WIFI_DIRECT
+                                    )
+                                    dispatchPairRequestOnLiveSocket(
+                                        canonicalId = payload.deviceId,
+                                        btAddress = null,
+                                        transport = TransportType.WIFI_DIRECT
+                                    )
+                                    clearConnectingPeerIfMatches(payload.deviceId, groupOwnerIp)
+                                    break
+                                }
+                                kotlinx.coroutines.delay(650L)
                             }
-                            kotlinx.coroutines.delay(650L)
+                            if (!connected && !lanTransport.hasPeer(payload.deviceId)) {
+                                lanTransport.connectToHost(host = groupOwnerIp, port = port, expectedPeerId = payload.deviceId)
+                            }
                         }
-                        if (!connected && !lanTransport.hasPeer(payload.deviceId)) {
-                            lanTransport.connectToHost(host = groupOwnerIp, port = port, expectedPeerId = payload.deviceId)
-                        }
+                        refreshHealthInternal("QR Wi-Fi Direct connecting -> ${payload.deviceName} ($groupOwnerIp:$port)")
+                    },
+                    onFailed = { reason ->
+                        joinGuardJob.cancel()
+                        clearConnectingPeerIfMatches(payload.deviceId, targetIp)
+                        removePendingOutboundPairIntent(payload.deviceId, null, targetIp)
+                        refreshHealthInternal(reason.ifBlank { "Wi-Fi Direct join failed — confirm Android Wi-Fi prompt" })
                     }
-                    refreshHealthInternal("QR Wi-Fi Direct connecting -> ${payload.deviceName} ($groupOwnerIp:$port)")
-                }
+                )
             } else if (fastLanIp.isNotBlank()) {
                 lanTransport.connectToHost(host = fastLanIp, port = targetPort, expectedPeerId = payload.deviceId)
                 refreshHealthInternal("QR TCP connecting -> ${payload.deviceName} ($fastLanIp:$targetPort)")
@@ -2166,10 +2553,11 @@ class TransportRouter(
                             it.peerDeviceId.equals(peerShortId, ignoreCase = true)
                         )) ||
                     (!peerIp.isNullOrBlank() && it.ipAddress == peerIp) ||
-                    ((now - it.createdAtMs) < 30_000L && (
+                    (!peerIp.isNullOrBlank() && peerIp.startsWith("192.168.49.") && it.transport == TransportType.WIFI_DIRECT) ||
+                    ((now - it.createdAtMs) < 35_000L && (
                         it.transport == transport ||
                             (it.transport == TransportType.BLE_GATT && transport == TransportType.BLUETOOTH_RFCOMM) ||
-                            (it.transport == TransportType.WIFI_DIRECT && transport == TransportType.LAN_MDNS)
+                            (it.transport == TransportType.WIFI_DIRECT && (transport == TransportType.LAN_MDNS || transport == TransportType.WIFI_DIRECT))
                         ))
             }?.also { found ->
                 pendingOutboundPairIntents.entries.removeIf { it.value.sessionId == found.sessionId }
@@ -2633,19 +3021,52 @@ class TransportRouter(
             }
     }
 
-    fun requestHighBandwidthLink() {
+    fun requestHighBandwidthLink(targetPeerId: String? = null) {
         scope.launch(Dispatchers.IO) {
             ensureFileServerStarted()
-            if (lanTransport.connectedPeerIds().isNotEmpty()) {
+            val resolvedPeerId = targetPeerId?.takeIf { it.isNotBlank() } ?: peerMap.keys.firstOrNull()
+            if (resolvedPeerId != null && lanTransport.hasPeer(resolvedPeerId)) {
+                refreshHealthInternal("High-bandwidth Wi-Fi link already active")
+                return@launch
+            }
+            if (resolvedPeerId == null && lanTransport.connectedPeerIds().isNotEmpty()) {
                 refreshHealthInternal("High-bandwidth TCP link already active")
                 return@launch
             }
             if (!lanTransport.isRunning) lanTransport.start(_health.value.isHubRole)
             lanTransport.broadcastDiscoveryBeaconOnce()
             wifiDirectTransport.start()
+
+            // Always try Same-Wi-Fi LAN first if a connected peer is visible on the same network!
+            if (resolvedPeerId != null) {
+                val localLanIp = lanTransport.getPrimaryLocalIpv4().orEmpty()
+                val discoveredLan = lanTransport.discoveredLanPeers.value.firstOrNull { it.deviceId == resolvedPeerId }
+                val savedSameSubnetIp = settingsStore.getSavedPeer(resolvedPeerId)?.lastIp?.takeIf {
+                    isSameIpv4Subnet(localLanIp, it)
+                }
+                if (discoveredLan != null || !savedSameSubnetIp.isNullOrBlank()) {
+                    switchPeerToWifi(resolvedPeerId, preferWifiDirect = false, reason = "high_bandwidth_request")
+                    return@launch
+                }
+            }
+
             when (settingsStore.connectionPriority.value) {
-                ConnectionPriority.WIFI_HOTSPOT_FIRST -> escalateToSystemHotspot(HotspotBand.BAND_5GHZ)
-                ConnectionPriority.WIFI_DIRECT_FIRST, ConnectionPriority.BLUETOOTH_LOW_POWER -> escalateToWifiDirect()
+                ConnectionPriority.WIFI_HOTSPOT_FIRST -> {
+                    if (settingsStore.hotspotAutoWakeEnabled.value) {
+                        escalateToSystemHotspot(HotspotBand.BAND_5GHZ, targetPeerKey = resolvedPeerId)
+                    } else if (resolvedPeerId != null) {
+                        switchPeerToWifi(resolvedPeerId, preferWifiDirect = true, reason = "high_bandwidth_request")
+                    } else {
+                        escalateToWifiDirect()
+                    }
+                }
+                ConnectionPriority.WIFI_DIRECT_FIRST, ConnectionPriority.BLUETOOTH_LOW_POWER -> {
+                    if (resolvedPeerId != null) {
+                        switchPeerToWifi(resolvedPeerId, preferWifiDirect = true, reason = "high_bandwidth_request")
+                    } else {
+                        escalateToWifiDirect()
+                    }
+                }
             }
         }
     }
@@ -2689,6 +3110,9 @@ class TransportRouter(
 
     fun startWifiDiscoveryScan(): Boolean {
         isScanningActive = true
+        if (pendingOutboundPairIntents.isEmpty()) {
+            _connectingPeerId.value = null
+        }
         val effectiveRole = if (_health.value.isHubRole) TopologyMode.HOST else TopologyMode.RECEIVER
         scope.launch(Dispatchers.IO) {
             // Strictly Wi-Fi + Wi-Fi Direct — do NOT start Bluetooth discovery!
@@ -2728,16 +3152,24 @@ class TransportRouter(
             if (!pendingOutboundPairIntents.containsKey(normalized)) {
                 val saved = settingsStore.findSavedPeerByIdOrMac(null, normalized)
                 val peerRole = if (_health.value.isHubRole) TopologyMode.RECEIVER else TopologyMode.HOST
+                val sessionId = "bt-pair-${System.currentTimeMillis()}"
+                val initiatorNonce = WifiDirectQrPairingManager.generateSessionAuthToken(8)
+                val savedHmac = computeSavedTokenHmacHex(
+                    token = saved?.sessionAuthToken.orEmpty(),
+                    sessionId = sessionId,
+                    initiatorNonce = initiatorNonce,
+                    initiatorDeviceId = localDeviceId
+                )
                 pendingOutboundPairIntents[normalized] = OutboundPairIntent(
-                    sessionId = "bt-pair-${System.currentTimeMillis()}",
+                    sessionId = sessionId,
                     peerDeviceId = saved?.deviceId?.ifBlank { normalized } ?: normalized,
                     peerDeviceName = saved?.customName ?: normalized,
                     peerRole = saved?.topologyMode ?: peerRole,
                     transport = TransportType.BLUETOOTH_RFCOMM,
-                    initiatorNonce = WifiDirectQrPairingManager.generateSessionAuthToken(8),
+                    initiatorNonce = initiatorNonce,
                     btMac = normalized,
                     ipAddress = null,
-                    savedTokenHmac = saved?.sessionAuthToken.orEmpty()
+                    savedTokenHmac = savedHmac
                 )
             }
         }
@@ -2894,16 +3326,24 @@ class TransportRouter(
         _connectingPeerId.value = targetId
         scheduleConnectingPeerWatchdog(targetId, timeoutMs = 28_000L)
         val saved = settingsStore.getSavedPeer(targetId)
+        val sessionId = "p2p-pair-${System.currentTimeMillis()}"
+        val initiatorNonce = WifiDirectQrPairingManager.generateSessionAuthToken(8)
+        val savedHmac = computeSavedTokenHmacHex(
+            token = saved?.sessionAuthToken.orEmpty(),
+            sessionId = sessionId,
+            initiatorNonce = initiatorNonce,
+            initiatorDeviceId = localDeviceId
+        )
         val p2pIntent = OutboundPairIntent(
-            sessionId = "p2p-pair-${System.currentTimeMillis()}",
+            sessionId = sessionId,
             peerDeviceId = targetId,
             peerDeviceName = peer.deviceName,
             peerRole = peer.role ?: (if (_health.value.isHubRole) TopologyMode.RECEIVER else TopologyMode.HOST),
             transport = TransportType.WIFI_DIRECT,
-            initiatorNonce = WifiDirectQrPairingManager.generateSessionAuthToken(8),
+            initiatorNonce = initiatorNonce,
             btMac = "",
             ipAddress = WifiDirectQrPairingManager.DEFAULT_GROUP_OWNER_IP,
-            savedTokenHmac = saved?.sessionAuthToken.orEmpty()
+            savedTokenHmac = savedHmac
         )
         if (targetId.isNotBlank()) pendingOutboundPairIntents[targetId] = p2pIntent
         if (peer.deviceAddress.isNotBlank()) pendingOutboundPairIntents[peer.deviceAddress.uppercase()] = p2pIntent
@@ -2935,17 +3375,23 @@ class TransportRouter(
         }
         val firstBtPeer = bluetoothTransport.connectedControlPeers().firstOrNull()
         val sig = signalMonitor.readLocalSignalSnapshot(firstBtPeer)
+        val hw = hardwareTelemetryProvider.readLiveTelemetry()
         val caps = getOrRefreshLocalCapabilities(hasSim = sig.hasSimCard)
         val effectiveRole = when (val mode = settingsStore.topologyMode.value) {
             TopologyMode.SIMULTANEOUS -> if (_health.value.isHubRole) TopologyMode.HOST else TopologyMode.RECEIVER
             else -> mode
         }
+        val realBatteryPct = hw.batteryPercent.takeIf { it >= 0 } ?: fwState.batteryThermal.batteryPct
+        val realTempC = hw.batteryTempCelsius.takeIf { it > 0f } ?: fwState.batteryThermal.tempCelsius
+        val realCellType = sig.cellularNetworkType.ifBlank {
+            if (hw.isMobileDataActive) hw.networkLabel.substringAfter("Wi-Fi + ").takeUnless { it == "Wi-Fi" || it == "Offline" }.orEmpty() else ""
+        }
         return PeerDeviceState(
             deviceId = localDeviceId,
             deviceName = localDeviceName,
-            batteryPct = fwState.batteryThermal.batteryPct,
-            tempCelsius = fwState.batteryThermal.tempCelsius,
-            isCharging = fwState.batteryThermal.isCharging,
+            batteryPct = realBatteryPct,
+            tempCelsius = realTempC,
+            isCharging = hw.isCharging,
             isBackpackMode = fwState.isBackpackMode,
             activeTransport = activeTransport,
             connectedHeadsetName = fwState.connectedHeadsetName ?: headphoneController.state.value.targetHeadphoneName,
@@ -2957,9 +3403,13 @@ class TransportRouter(
             isAudioPlaying = audioState.isCapturing || audioState.isReceiving || audioState.isPlayingLocalMedia,
             hasSimCard = sig.hasSimCard,
             cellularSignalBars = sig.cellularSignalBars,
-            cellularNetworkType = sig.cellularNetworkType,
+            cellularNetworkType = realCellType,
             wifiSignalPercent = sig.wifiSignalPercent,
             btSignalPercent = sig.btSignalPercent,
+            isWifiConnected = hw.isWifiConnected,
+            isMobileDataActive = hw.isMobileDataActive,
+            isBluetoothActive = hw.isBluetoothActive,
+            thermalStatus = hw.thermalStatus,
             topologyMode = effectiveRole,
             capabilities = caps,
             hasLiveTelemetry = true
@@ -2972,7 +3422,32 @@ class TransportRouter(
             launch { wifiDirectTransport.status.collect { _health.value = _health.value.copy(wifiDirectStatus = it) } }
             launch { hotspotWakeController.state.collect { _health.value = _health.value.copy(hotspotWakeState = it) } }
             launch { settingsStore.savedPeers.collect { refreshPeersSavedMetadata() } }
-            launch { settingsStore.defaultPeerId.collect { refreshPeersSavedMetadata() } }
+            launch {
+                lanTransport.discoveredLanPeers.collect { discoveredList ->
+                    if (!settingsStore.autoSwitchSameWifiEnabled.value) return@collect
+                    val now = System.currentTimeMillis()
+                    discoveredList.forEach { lanPeer ->
+                        val livePeer = peerMap[lanPeer.deviceId] ?: return@forEach
+                        val isBluetoothOnly = (livePeer.activeTransport == TransportType.BLUETOOTH_RFCOMM ||
+                            livePeer.activeTransport == TransportType.BLE_GATT) &&
+                            livePeer.ipAddress.isNullOrBlank() &&
+                            !lanTransport.hasPeer(lanPeer.deviceId)
+                        if (!isBluetoothOnly) return@forEach
+                        if (manualBluetoothPinnedPeers.containsKey(lanPeer.deviceId)) return@forEach
+                        val lastAttempt = lastSameWifiAutoUpgradeAttemptMs[lanPeer.deviceId] ?: 0L
+                        if (now - lastAttempt < 8_000L) return@forEach
+                        lastSameWifiAutoUpgradeAttemptMs[lanPeer.deviceId] = now
+                        ensureFileServerStarted()
+                        internetProxyServer.start()
+                        lanTransport.connectToHost(
+                            host = lanPeer.host,
+                            port = lanPeer.tcpPort,
+                            expectedPeerId = lanPeer.deviceId
+                        )
+                        refreshHealthInternal("Same Wi-Fi detected — upgrading ${lanPeer.deviceName} to LAN...")
+                    }
+                }
+            }
             launch {
                 bluetoothTransport.discoveredDevices.collect {
                     val qrId = pendingQrBtTargetDeviceId
@@ -3274,7 +3749,7 @@ class TransportRouter(
     internal fun publishPeersInternal() {
         _peers.value = peerMap.values
             .filter { it.connectionLifecycleState == ConnectionLifecycleState.CONNECTED || it.isSavedPeer }
-            .sortedWith(compareByDescending<PeerDeviceState> { it.isDefaultPeer }.thenByDescending { it.isSavedPeer }.thenBy { it.customAliasName ?: it.deviceName })
+            .sortedWith(compareByDescending<PeerDeviceState> { it.isSavedPeer }.thenBy { it.customAliasName ?: it.deviceName })
     }
 
     internal fun emitIncomingPongInternal(pair: Pair<String, ControlPacket.ClockPingPong>) {

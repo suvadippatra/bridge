@@ -21,7 +21,8 @@ class SpatialAudioProcessor(
     private val configProvider: () -> SpeakerConfig,
     private val stageMultiplierProvider: () -> Float,
     private val eqPresetProvider: () -> AudioEqPreset,
-    private val customEqBandsProvider: () -> List<Float> = { emptyList() }
+    private val customEqBandsProvider: () -> List<Float> = { emptyList() },
+    private val onPcmTap: ((pcm16Bytes: ByteArray, length: Int, sampleRateHz: Int, channelCount: Int) -> Unit)? = null
 ) : AudioProcessor {
 
     private var inputAudioFormat: AudioFormat = AudioFormat.NOT_SET
@@ -66,6 +67,12 @@ class SpatialAudioProcessor(
             channelCount = inputAudioFormat.channelCount.coerceIn(1, 2),
             config = configProvider(),
             runtimeState = runtimeState
+        )
+        onPcmTap?.invoke(
+            processed,
+            remaining,
+            inputAudioFormat.sampleRate,
+            inputAudioFormat.channelCount.coerceIn(1, 2)
         )
 
         if (buffer.capacity() < remaining) {

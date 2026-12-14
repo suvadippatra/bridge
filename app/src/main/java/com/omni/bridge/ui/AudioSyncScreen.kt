@@ -200,7 +200,25 @@ fun AudioSyncScreen(
     onStopTempBroadcast: () -> Unit = {},
     onToggleTempReceive: (Boolean) -> Unit = {},
     onJoinTempBroadcast: (com.omni.bridge.transport.DiscoveredTempBroadcast, String) -> String? = { _, _ -> null },
-    onLeaveTempGuestSession: () -> Unit = {}
+    onLeaveTempGuestSession: () -> Unit = {},
+    studioScannerState: com.omni.bridge.transport.UnifiedStudioScannerState =
+        com.omni.bridge.transport.UnifiedStudioScannerState(),
+    onToggleStudioScan: (Boolean) -> Unit = onToggleTempReceive,
+    onRefreshStudioScan: () -> Unit = { onToggleTempReceive(true); onStartCastDiscovery() },
+    onSelectStudioScanCategory: (com.omni.bridge.transport.StudioBroadcastCategory) -> Unit = {},
+    onConnectUnifiedSource: (com.omni.bridge.transport.UnifiedBroadcastSource, String) -> String? = { src, pw ->
+        src.tempBroadcast?.let { onJoinTempBroadcast(it, pw) }
+    },
+    onDisconnectUnifiedSource: (com.omni.bridge.transport.UnifiedBroadcastSource) -> Unit = { src ->
+        when {
+            src.tempBroadcast != null -> onLeaveTempGuestSession()
+            src.studioGroup != null -> onLeaveOrCloseGroup()
+            src.castSink != null -> onStopCastSender()
+        }
+    },
+    onSelectAudioShareMode: (com.omni.bridge.AudioShareMode) -> Unit = {},
+    onStartBluetoothSpeakerMode: () -> Unit = {},
+    onStopBluetoothSpeakerMode: () -> Unit = {}
 ) {
     var dismissedStatusMessage by remember(audioState.statusMessage) { mutableStateOf(false) }
     var localOfflineToast by remember { mutableStateOf<String?>(null) }
@@ -322,6 +340,20 @@ fun AudioSyncScreen(
             passwordDraftInDialog = ""
             showCreateGroupDialog = true
         } else {
+            if (peers.isEmpty() && !tempNearbyState.isBroadcasting) {
+                val nearbyKind = when (streamType) {
+                    StudioStreamType.LOCAL_AUDIO, StudioStreamType.LOCAL_VIDEO ->
+                        com.omni.bridge.transport.TempBroadcastKind.SYNC_PLAY
+                    StudioStreamType.LIVE_MIC, StudioStreamType.SYSTEM_AUDIO ->
+                        com.omni.bridge.transport.TempBroadcastKind.AUDIO_SHARE
+                }
+                val nearbyTitle = when (streamType) {
+                    StudioStreamType.LOCAL_AUDIO, StudioStreamType.LOCAL_VIDEO -> "Sync Play"
+                    StudioStreamType.LIVE_MIC -> "Live Mic"
+                    StudioStreamType.SYSTEM_AUDIO -> "Cast Audio"
+                }
+                onStartTempBroadcast(nearbyKind, nearbyTitle, "")
+            }
             when (streamType) {
                 StudioStreamType.LOCAL_AUDIO, StudioStreamType.LOCAL_VIDEO -> onPickLocalMedia()
                 StudioStreamType.LIVE_MIC -> onToggleLiveMic()
@@ -332,7 +364,9 @@ fun AudioSyncScreen(
 
     val hasPeersOrActiveStream = peers.isNotEmpty() ||
         !audioState.activeGroupId.isNullOrBlank() ||
-        audioState.hasActiveMediaOrStream
+        audioState.hasActiveMediaOrStream ||
+        tempNearbyState.isBroadcasting ||
+        tempNearbyState.activeGuestSession != null
 
     val statusStripSummary = remember(
         audioState.activeGroupId,
@@ -362,6 +396,52 @@ fun AudioSyncScreen(
 
     val deckAlpha = 1f
 
+    // Compact mode top switcher: Send vs Receive (side-by-side on tablet/desktop)
+    var studioCompactTabIsReceive by remember { mutableStateOf(false) }
+
+    val handleAudioShareAction: (Boolean, String) -> Unit = { nearbyOpen, passcode ->
+        if (audioState.audioShareMode == com.omni.bridge.AudioShareMode.BLUETOOTH_SPEAKER) {
+            if (audioState.isBluetoothSpeakerModeActive) {
+                onStopBluetoothSpeakerMode()
+            } else {
+                if (nearbyOpen && !tempNearbyState.isBroadcasting) {
+                    onStartTempBroadcast(
+                        com.omni.bridge.transport.TempBroadcastKind.AUDIO_SHARE,
+                        "BT Speaker",
+                        passcode
+                    )
+                }
+                onStartBluetoothSpeakerMode()
+            }
+        } else {
+            if (nearbyOpen && !tempNearbyState.isBroadcasting) {
+                onStartTempBroadcast(
+                    com.omni.bridge.transport.TempBroadcastKind.AUDIO_SHARE,
+                    "Audio Cast",
+                    passcode
+                )
+            }
+            startStreamOrPromptGroup(StudioStreamType.SYSTEM_AUDIO)
+        }
+    }
+
+    val handleStopActiveBroadcast: () -> Unit = {
+        if (audioState.isBluetoothSpeakerModeActive) onStopBluetoothSpeakerMode()
+        if (audioState.isLiveMicCapturing) onToggleLiveMic()
+        if (audioState.isCapturing) onStopCapture()
+        if (tempNearbyState.isBroadcasting) onStopTempBroadcast()
+        if (castState.mode == com.omni.bridge.cast.CastOperatingMode.SENDER_CAST ||
+            castState.mode == com.omni.bridge.cast.CastOperatingMode.SENDER_MIRACAST ||
+            castState.mode == com.omni.bridge.cast.CastOperatingMode.SENDER_VIRTUAL_DESKTOP
+        ) {
+            onStopCastSender()
+        }
+    }
+
+    val isCastSending = castState.mode == com.omni.bridge.cast.CastOperatingMode.SENDER_CAST ||
+        castState.mode == com.omni.bridge.cast.CastOperatingMode.SENDER_MIRACAST ||
+        castState.mode == com.omni.bridge.cast.CastOperatingMode.SENDER_VIRTUAL_DESKTOP
+
     Box(modifier = Modifier.fillMaxSize()) {
         val useInnerTwoColumns = isExpanded
         if (useInnerTwoColumns) {
@@ -390,19 +470,40 @@ fun AudioSyncScreen(
                         )
                     }
                     item {
-                        com.omni.bridge.ui.components.TempNearbyControlStrip(
-                            state = tempNearbyState,
-                            defaultKind = com.omni.bridge.transport.TempBroadcastKind.SYNC_PLAY,
-                            onStartBroadcast = onStartTempBroadcast,
-                            onStopBroadcast = onStopTempBroadcast,
-                            onToggleReceive = onToggleTempReceive,
-                            onJoinBroadcast = onJoinTempBroadcast,
-                            onLeaveGuestSession = onLeaveTempGuestSession,
-                            filterKinds = setOf(
-                                com.omni.bridge.transport.TempBroadcastKind.SYNC_PLAY,
-                                com.omni.bridge.transport.TempBroadcastKind.AUDIO_SHARE,
-                                com.omni.bridge.transport.TempBroadcastKind.STUDIO_GROUP
-                            )
+                        com.omni.bridge.ui.components.StudioSendHubPanel(
+                            audioState = audioState,
+                            tempNearbyState = tempNearbyState,
+                            isCastSending = isCastSending,
+                            onSelectAudioShareMode = onSelectAudioShareMode,
+                            onStartScreenCast = { showCastBottomSheet = true },
+                            onStartAudioShare = handleAudioShareAction,
+                            onStartSyncPlay = { nearbyOpen, passcode ->
+                                if (nearbyOpen && !tempNearbyState.isBroadcasting) {
+                                    onStartTempBroadcast(
+                                        com.omni.bridge.transport.TempBroadcastKind.SYNC_PLAY,
+                                        "Sync Play",
+                                        passcode
+                                    )
+                                }
+                                startStreamOrPromptGroup(StudioStreamType.LOCAL_AUDIO)
+                            },
+                            onStartStudioGroup = { nearbyOpen, passcode ->
+                                if (nearbyOpen && !tempNearbyState.isBroadcasting) {
+                                    onStartTempBroadcast(
+                                        com.omni.bridge.transport.TempBroadcastKind.STUDIO_GROUP,
+                                        audioState.groupName.ifBlank { defaultGroupName12Hr() },
+                                        passcode
+                                    )
+                                }
+                                pendingStreamAction = null
+                                groupNameDraft = audioState.groupName.ifBlank { defaultGroupName12Hr() }
+                                usePasswordInDialog = passcode.isNotBlank() || audioState.isGroupPasswordProtected
+                                passwordDraftInDialog = passcode
+                                showCreateGroupDialog = true
+                            },
+                            onStartQuickShare = onOpenQuickDrop,
+                            onToggleLiveMic = { startStreamOrPromptGroup(StudioStreamType.LIVE_MIC) },
+                            onStopActiveBroadcast = handleStopActiveBroadcast
                         )
                     }
                     item {
@@ -508,6 +609,16 @@ fun AudioSyncScreen(
                     contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
+                    item {
+                        com.omni.bridge.ui.components.StudioBroadcastScannerPanel(
+                            state = studioScannerState,
+                            onToggleScan = onToggleStudioScan,
+                            onRefreshScan = onRefreshStudioScan,
+                            onSelectCategory = onSelectStudioScanCategory,
+                            onConnectSource = onConnectUnifiedSource,
+                            onDisconnectSource = onDisconnectUnifiedSource
+                        )
+                    }
                     if (hasPeersOrActiveStream) {
                         item {
                             StudioSpeakerAndSpatialAudioCard(
@@ -590,22 +701,101 @@ fun AudioSyncScreen(
                     )
                 }
 
-                // 0b. Battery-Safe Opt-In Temp Nearby Broadcast & Receive Strip
+                // 0b. Minimalist Segmented Send | Receive Mode Switcher
                 item {
-                    com.omni.bridge.ui.components.TempNearbyControlStrip(
-                        state = tempNearbyState,
-                        defaultKind = com.omni.bridge.transport.TempBroadcastKind.SYNC_PLAY,
-                        onStartBroadcast = onStartTempBroadcast,
-                        onStopBroadcast = onStopTempBroadcast,
-                        onToggleReceive = onToggleTempReceive,
-                        onJoinBroadcast = onJoinTempBroadcast,
-                        onLeaveGuestSession = onLeaveTempGuestSession,
-                        filterKinds = setOf(
-                            com.omni.bridge.transport.TempBroadcastKind.SYNC_PLAY,
-                            com.omni.bridge.transport.TempBroadcastKind.AUDIO_SHARE,
-                            com.omni.bridge.transport.TempBroadcastKind.STUDIO_GROUP
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("studio_send_receive_switcher"),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = !studioCompactTabIsReceive,
+                            onClick = { studioCompactTabIsReceive = false },
+                            label = {
+                                Text(
+                                    text = "Send",
+                                    fontWeight = if (!studioCompactTabIsReceive) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1
+                                )
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("studio_mode_tab_send")
                         )
-                    )
+                        FilterChip(
+                            selected = studioCompactTabIsReceive,
+                            onClick = {
+                                studioCompactTabIsReceive = true
+                                if (!studioScannerState.isScanning) {
+                                    onToggleStudioScan(true)
+                                }
+                            },
+                            label = {
+                                val badge = if (studioScannerState.totalCount > 0) " (${studioScannerState.totalCount})" else ""
+                                Text(
+                                    text = "Receive$badge",
+                                    fontWeight = if (studioCompactTabIsReceive) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1
+                                )
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("studio_mode_tab_receive")
+                        )
+                    }
+                }
+
+                // 0c. Send Hub OR Android Wi-Fi-Settings-Style Broadcast Scanner
+                item {
+                    if (studioCompactTabIsReceive) {
+                        com.omni.bridge.ui.components.StudioBroadcastScannerPanel(
+                            state = studioScannerState,
+                            onToggleScan = onToggleStudioScan,
+                            onRefreshScan = onRefreshStudioScan,
+                            onSelectCategory = onSelectStudioScanCategory,
+                            onConnectSource = onConnectUnifiedSource,
+                            onDisconnectSource = onDisconnectUnifiedSource
+                        )
+                    } else {
+                        com.omni.bridge.ui.components.StudioSendHubPanel(
+                            audioState = audioState,
+                            tempNearbyState = tempNearbyState,
+                            isCastSending = isCastSending,
+                            onSelectAudioShareMode = onSelectAudioShareMode,
+                            onStartScreenCast = { showCastBottomSheet = true },
+                            onStartAudioShare = handleAudioShareAction,
+                            onStartSyncPlay = { nearbyOpen, passcode ->
+                                if (nearbyOpen && !tempNearbyState.isBroadcasting) {
+                                    onStartTempBroadcast(
+                                        com.omni.bridge.transport.TempBroadcastKind.SYNC_PLAY,
+                                        "Sync Play",
+                                        passcode
+                                    )
+                                }
+                                startStreamOrPromptGroup(StudioStreamType.LOCAL_AUDIO)
+                            },
+                            onStartStudioGroup = { nearbyOpen, passcode ->
+                                if (nearbyOpen && !tempNearbyState.isBroadcasting) {
+                                    onStartTempBroadcast(
+                                        com.omni.bridge.transport.TempBroadcastKind.STUDIO_GROUP,
+                                        audioState.groupName.ifBlank { defaultGroupName12Hr() },
+                                        passcode
+                                    )
+                                }
+                                pendingStreamAction = null
+                                groupNameDraft = audioState.groupName.ifBlank { defaultGroupName12Hr() }
+                                usePasswordInDialog = passcode.isNotBlank() || audioState.isGroupPasswordProtected
+                                passwordDraftInDialog = passcode
+                                showCreateGroupDialog = true
+                            },
+                            onStartQuickShare = onOpenQuickDrop,
+                            onToggleLiveMic = { startStreamOrPromptGroup(StudioStreamType.LIVE_MIC) },
+                            onStopActiveBroadcast = handleStopActiveBroadcast
+                        )
+                    }
                 }
 
                 // Optional Compact Status Banner (never displays raw URLs or multi-line blocks)
@@ -1014,6 +1204,20 @@ fun AudioSyncScreen(
                             passwordDraftInDialog,
                             cleanName
                         )
+                        if (peers.isEmpty() && !tempNearbyState.isBroadcasting) {
+                            val nearbyKind = when (pendingStreamAction) {
+                                StudioStreamType.LOCAL_AUDIO, StudioStreamType.LOCAL_VIDEO ->
+                                    com.omni.bridge.transport.TempBroadcastKind.SYNC_PLAY
+                                StudioStreamType.LIVE_MIC, StudioStreamType.SYSTEM_AUDIO ->
+                                    com.omni.bridge.transport.TempBroadcastKind.AUDIO_SHARE
+                                null -> com.omni.bridge.transport.TempBroadcastKind.STUDIO_GROUP
+                            }
+                            onStartTempBroadcast(
+                                nearbyKind,
+                                cleanName,
+                                if (usePasswordInDialog) passwordDraftInDialog.trim() else ""
+                            )
+                        }
                         val actionToRun = pendingStreamAction
                         showCreateGroupDialog = false
                         pendingStreamAction = null

@@ -181,11 +181,10 @@ fun RecentsListView(
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f, fill = false)
                                         )
-                                        val phoneAccountId = log.phoneAccountId
-                                        val simBadge = when {
-                                            log.simSlotIndex >= 0 -> "SIM ${log.simSlotIndex + 1}"
-                                            !phoneAccountId.isNullOrBlank() && phoneAccountId.length <= 8 -> phoneAccountId
-                                            else -> null
+                                        val simBadge = if (log.simSlotIndex in 0..1) {
+                                            "SIM ${log.simSlotIndex + 1}"
+                                        } else {
+                                            null
                                         }
                                         if (simBadge != null) {
                                             Surface(
@@ -393,9 +392,10 @@ private fun CallInfoBottomSheet(
         CallLogEntryType.REJECTED -> "Declined Call"
         CallLogEntryType.OTHER -> "Voice Call"
     }
-    val simLabel = when {
-        log.simSlotIndex >= 0 -> "SIM ${log.simSlotIndex + 1}"
-        else -> log.phoneAccountId?.takeIf { it.isNotBlank() } ?: "Default SIM"
+    val simLabel = if (log.simSlotIndex in 0..1) {
+        "SIM ${log.simSlotIndex + 1}"
+    } else {
+        "Default SIM"
     }
     val durationLabel = formatCallDurationLabel(log.durationSec, log.callType)
 

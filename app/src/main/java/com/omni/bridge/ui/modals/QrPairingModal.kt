@@ -106,6 +106,7 @@ fun QrPairingModal(
     initialTransportMode: QrTransportMode = localPayload.qrTransportMode,
     selectedRole: TopologyMode = localPayload.topologyMode,
     isConnecting: Boolean = false,
+    isPreparingWifiGroup: Boolean = false,
     onConnectByIp: ((String) -> Unit)? = null
 ) {
     val context = LocalContext.current
@@ -156,7 +157,7 @@ fun QrPairingModal(
     val isPreparingWifiQr = !isScannerMode &&
         initialTransportMode == QrTransportMode.WIFI &&
         effectivePayload.wifiDirectSsid.isBlank() &&
-        effectivePayload.lanIpv4.isBlank() &&
+        isPreparingWifiGroup &&
         !wifiQrWaitTimedOut
 
     val qrBitmap = remember(effectivePayload) {
@@ -180,8 +181,9 @@ fun QrPairingModal(
         if (!isScannerMode) {
             onStopCameraScan()
             if (initialTransportMode == QrTransportMode.WIFI) {
+                wifiQrWaitTimedOut = false
                 onPrepareWifiDirectQrGroup()
-                kotlinx.coroutines.delay(5_000L)
+                kotlinx.coroutines.delay(4_000L)
                 wifiQrWaitTimedOut = true
             } else {
                 onPrepareBluetoothQrHost()

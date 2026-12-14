@@ -362,6 +362,7 @@ object PermissionRequirementChecker {
             hasSmsPermissions = hasSms,
             hasStoragePermission = isStorageSatisfied(context),
             hasNotificationAccess = isNotificationListenerEnabled(context),
+            hasAccessibilityControl = isAccessibilityServiceEnabled(context),
             sessionAuthToken = sessionAuthToken,
             supports5Ghz = supports5Ghz,
             androidSdkVersion = Build.VERSION.SDK_INT,

@@ -178,7 +178,7 @@ class AuthenticatedNanoHttpServer(
             if (!isQuickDropAuthorized(session)) {
                 newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "403 Forbidden: Quick Drop PIN or QR key required")
             } else {
-                trackTransfer { handleUpload(session, rawTargetDir = null, queryFilename = qp("filename")) }
+                trackTransfer { handleUpload(session, rawTargetDir = null, queryFilename = qp("filename"), isUntrustedQuickDrop = true) }
             }
         } else if (session.method == Method.POST && uri == "/dropbox/upload") {
             if (!isQuickDropAuthorized(session) && !isAuthorized(session)) {
@@ -985,8 +985,25 @@ class AuthenticatedNanoHttpServer(
         }
     }
 
-    private fun handleUpload(session: IHTTPSession, rawTargetDir: String?, queryFilename: String?): Response {
-        val needsApproval = requireUserApprovalProvider()
+    private fun isQuarantinedExecutableName(fileName: String): Boolean =
+        isDangerousExecutableFileName(fileName)
+
+    private fun handleUpload(
+        session: IHTTPSession,
+        rawTargetDir: String?,
+        queryFilename: String?,
+        isUntrustedQuickDrop: Boolean = false
+    ): Response {
+        val rawHeaderName = session.headers["x-filename"]?.let {
+            runCatching { URLDecoder.decode(it, StandardCharsets.UTF_8.name()) }.getOrDefault(it)
+        }
+        val safeName = sanitizeFilename(
+            rawHeaderName?.takeIf { it.isNotBlank() }
+                ?: queryFilename?.takeIf { it.isNotBlank() }
+                ?: "upload_${System.currentTimeMillis()}.bin"
+        )
+        // Always quarantine uploads from unsaved Quick Drop clients or executable extensions to prevent public Wi-Fi malware injection
+        val needsApproval = requireUserApprovalProvider() || isUntrustedQuickDrop || isQuarantinedExecutableName(safeName)
         val root = rootProvider().canonicalFile
         val cleanTargetDir = rawTargetDir?.trim()?.takeUnless { it.isBlank() || it.startsWith("__BUCKET__:") }
         val defaultDestDir = if (needsApproval) {
@@ -1008,14 +1025,6 @@ class AuthenticatedNanoHttpServer(
             return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Target is not a directory")
         }
 
-        val rawHeaderName = session.headers["x-filename"]?.let {
-            runCatching { URLDecoder.decode(it, StandardCharsets.UTF_8.name()) }.getOrDefault(it)
-        }
-        val safeName = sanitizeFilename(
-            rawHeaderName?.takeIf { it.isNotBlank() }
-                ?: queryFilename?.takeIf { it.isNotBlank() }
-                ?: "upload_${System.currentTimeMillis()}.bin"
-        )
         val contentLength = session.headers["content-length"]?.toLongOrNull() ?: -1L
         val resumeOffset = session.headers["x-resume-offset"]?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
         val expectedSha256Hex = session.headers["x-expected-sha256"]?.trim()?.lowercase().orEmpty()
@@ -1282,6 +1291,11 @@ class AuthenticatedNanoHttpServer(
         private const val MAX_DROP_AUTH_FAILURES = 5
         private const val DROP_AUTH_WINDOW_MS = 120_000L
         private const val DROP_AUTH_LOCKOUT_MS = 60_000L
+
+        fun isDangerousExecutableFileName(fileName: String): Boolean {
+            val ext = fileName.substringAfterLast('.', "").lowercase()
+            return ext in setOf("apk", "apks", "xapk", "dex", "jar", "so", "sh", "elf", "bat", "cmd", "exe", "msi", "vbs", "ps1")
+        }
 
         internal fun buildDropCookieHeader(token: String, isTlsActive: Boolean): String =
             buildString {

@@ -121,22 +121,7 @@ class BridgeSettingsStore(context: Context) {
     private val _savedAudioAccessories = MutableStateFlow(readSavedAudioAccessories())
     val savedAudioAccessories: StateFlow<List<SavedAudioAccessory>> = _savedAudioAccessories.asStateFlow()
 
-    private val _defaultPeerId = MutableStateFlow(
-        if (_topologyMode.value == TopologyMode.SIMULTANEOUS) {
-            null
-        } else {
-            prefs.getString(KEY_DEFAULT_PEER_ID, null)?.trim()?.ifEmpty { null }
-        }
-    )
-    val defaultPeerId: StateFlow<String?> = _defaultPeerId.asStateFlow()
-
-    fun resolveDefaultSavedPeer(): SavedPeerRecord? {
-        val explicitId = _defaultPeerId.value
-        if (!explicitId.isNullOrBlank()) {
-            _savedPeers.value.firstOrNull { it.deviceId == explicitId }?.let { return it }
-        }
-        return _savedPeers.value.firstOrNull { it.isDefault } ?: _savedPeers.value.firstOrNull()
-    }
+    fun resolvePrimarySavedPeer(): SavedPeerRecord? = _savedPeers.value.firstOrNull()
 
     private val _allowHotspotPasswordSharing = MutableStateFlow(
         prefs.getBoolean(KEY_ALLOW_HOTSPOT_PASSWORD_SHARING, false)
@@ -325,16 +310,16 @@ class BridgeSettingsStore(context: Context) {
                     _notificationCustomizationConfig.value = readNotificationCustomizationConfig()
                 KEY_SAVED_PEERS ->
                     _savedPeers.value = readSavedPeers()
-                KEY_DEFAULT_PEER_ID ->
-                    _defaultPeerId.value = if (_topologyMode.value == TopologyMode.SIMULTANEOUS) {
-                        null
-                    } else {
-                        prefs.getString(KEY_DEFAULT_PEER_ID, null)?.trim()?.ifEmpty { null }
-                    }
                 KEY_SAVED_AUDIO_ACCESSORIES ->
                     _savedAudioAccessories.value = readSavedAudioAccessories()
                 KEY_SAVED_HEADPHONE_MAC ->
                     _savedHeadphoneMac.value = prefs.getString(KEY_SAVED_HEADPHONE_MAC, "").orEmpty()
+                KEY_AUTO_SWITCH_SAME_WIFI ->
+                    _autoSwitchSameWifiEnabled.value = prefs.getBoolean(KEY_AUTO_SWITCH_SAME_WIFI, true)
+                KEY_CHAT_AUTO_SWITCH_WIFI_FILES ->
+                    _chatAutoSwitchWifiForFiles.value = prefs.getBoolean(KEY_CHAT_AUTO_SWITCH_WIFI_FILES, true)
+                KEY_CHAT_AUTO_DOWNLOAD_INCOMING_FILES ->
+                    _chatAutoDownloadIncomingFiles.value = prefs.getBoolean(KEY_CHAT_AUTO_DOWNLOAD_INCOMING_FILES, true)
             }
         }
 
@@ -408,6 +393,40 @@ class BridgeSettingsStore(context: Context) {
     val notificationCustomizationConfig: StateFlow<NotificationCustomizationConfig> =
         _notificationCustomizationConfig.asStateFlow()
 
+    // 11. Automatic Same-Wi-Fi Upgrade & Chat Instant Wi-Fi File Transfer / Auto-Download
+    private val _autoSwitchSameWifiEnabled = MutableStateFlow(
+        prefs.getBoolean(KEY_AUTO_SWITCH_SAME_WIFI, true)
+    )
+    val autoSwitchSameWifiEnabled: StateFlow<Boolean> =
+        _autoSwitchSameWifiEnabled.asStateFlow()
+
+    private val _chatAutoSwitchWifiForFiles = MutableStateFlow(
+        prefs.getBoolean(KEY_CHAT_AUTO_SWITCH_WIFI_FILES, true)
+    )
+    val chatAutoSwitchWifiForFiles: StateFlow<Boolean> =
+        _chatAutoSwitchWifiForFiles.asStateFlow()
+
+    private val _chatAutoDownloadIncomingFiles = MutableStateFlow(
+        prefs.getBoolean(KEY_CHAT_AUTO_DOWNLOAD_INCOMING_FILES, true)
+    )
+    val chatAutoDownloadIncomingFiles: StateFlow<Boolean> =
+        _chatAutoDownloadIncomingFiles.asStateFlow()
+
+    fun setAutoSwitchSameWifiEnabled(enabled: Boolean) {
+        _autoSwitchSameWifiEnabled.value = enabled
+        prefs.edit().putBoolean(KEY_AUTO_SWITCH_SAME_WIFI, enabled).apply()
+    }
+
+    fun setChatAutoSwitchWifiForFiles(enabled: Boolean) {
+        _chatAutoSwitchWifiForFiles.value = enabled
+        prefs.edit().putBoolean(KEY_CHAT_AUTO_SWITCH_WIFI_FILES, enabled).apply()
+    }
+
+    fun setChatAutoDownloadIncomingFiles(enabled: Boolean) {
+        _chatAutoDownloadIncomingFiles.value = enabled
+        prefs.edit().putBoolean(KEY_CHAT_AUTO_DOWNLOAD_INCOMING_FILES, enabled).apply()
+    }
+
     fun refreshFormFactor(smallestScreenWidthDp: Int) {
         _deviceFormFactor.value = detectFormFactor(smallestScreenWidthDp)
     }
@@ -421,16 +440,6 @@ class BridgeSettingsStore(context: Context) {
     fun setTopologyMode(mode: TopologyMode) {
         _topologyMode.value = mode
         prefs.edit().putString(KEY_TOPOLOGY_MODE, mode.name).apply()
-        if (mode == TopologyMode.SIMULTANEOUS) {
-            _defaultPeerId.value = null
-            prefs.edit().remove(KEY_DEFAULT_PEER_ID).apply()
-        } else {
-            val existingDefault = _savedPeers.value.firstOrNull { it.isDefault }?.deviceId
-            if (!existingDefault.isNullOrBlank()) {
-                _defaultPeerId.value = existingDefault
-                prefs.edit().putString(KEY_DEFAULT_PEER_ID, existingDefault).apply()
-            }
-        }
     }
 
     fun setBackgroundAutoReconnectDefault(enabled: Boolean) {
@@ -548,21 +557,19 @@ class BridgeSettingsStore(context: Context) {
     }
 
     fun saveOrUpdatePeer(peer: SavedPeerRecord) {
+        val normalized = peer.copy(isDefault = false)
         val current = _savedPeers.value.toMutableList()
         val idx = current.indexOfFirst {
-            it.deviceId == peer.deviceId ||
-                (peer.btMac.isNotBlank() && it.btMac.equals(peer.btMac, ignoreCase = true))
+            it.deviceId == normalized.deviceId ||
+                (normalized.btMac.isNotBlank() && it.btMac.equals(normalized.btMac, ignoreCase = true))
         }
         if (idx >= 0) {
-            current[idx] = peer
+            current[idx] = normalized
         } else {
-            current.add(peer)
+            current.add(normalized)
         }
         _savedPeers.value = current
         persistSavedPeers(current)
-        if (peer.isDefault && _topologyMode.value != TopologyMode.SIMULTANEOUS) {
-            setDefaultPeer(peer.deviceId)
-        }
     }
 
     fun upsertSavedPeer(peer: SavedPeerRecord) = saveOrUpdatePeer(peer)
@@ -578,26 +585,6 @@ class BridgeSettingsStore(context: Context) {
 
     fun renameSavedPeer(id: String, newName: String) = renamePeer(id, newName)
 
-    fun setDefaultPeer(id: String?) {
-        val cleanId = id?.trim()?.ifEmpty { null }
-        if (cleanId != null) {
-            val updated = _savedPeers.value.map {
-                it.copy(isDefault = it.deviceId == cleanId)
-            }
-            _savedPeers.value = updated
-            persistSavedPeers(updated)
-        }
-        if (_topologyMode.value == TopologyMode.SIMULTANEOUS) {
-            _defaultPeerId.value = null
-            prefs.edit().remove(KEY_DEFAULT_PEER_ID).apply()
-            return
-        }
-        _defaultPeerId.value = cleanId
-        prefs.edit().putString(KEY_DEFAULT_PEER_ID, cleanId).apply()
-    }
-
-    fun setDefaultPeerId(id: String?) = setDefaultPeer(id)
-
     fun disconnectPeerKeepSaved(id: String) {
         val exists = _savedPeers.value.any { it.deviceId == id }
         if (!exists) {
@@ -609,9 +596,6 @@ class BridgeSettingsStore(context: Context) {
         val current = _savedPeers.value.filter { it.deviceId != id }
         _savedPeers.value = current
         persistSavedPeers(current)
-        if (_defaultPeerId.value == id) {
-            setDefaultPeer(null)
-        }
     }
 
     fun setAllowHotspotPasswordSharing(allowed: Boolean) {
@@ -741,12 +725,11 @@ class BridgeSettingsStore(context: Context) {
 
     fun clearAllSavedDevicesAndAccessories() {
         _savedPeers.value = emptyList()
-        _defaultPeerId.value = null
         _savedAudioAccessories.value = emptyList()
         _savedHeadphoneMac.value = ""
         prefs.edit()
             .remove(KEY_SAVED_PEERS)
-            .remove(KEY_DEFAULT_PEER_ID)
+            .remove(KEY_LEGACY_DEFAULT_PEER_ID)
             .remove(KEY_SAVED_AUDIO_ACCESSORIES)
             .remove(KEY_SAVED_HEADPHONE_MAC)
             .commit()
@@ -757,7 +740,7 @@ class BridgeSettingsStore(context: Context) {
         if (resetVersion < CURRENT_SAVED_RECORDS_RESET_VERSION) {
             prefs.edit()
                 .remove(KEY_SAVED_PEERS)
-                .remove(KEY_DEFAULT_PEER_ID)
+                .remove(KEY_LEGACY_DEFAULT_PEER_ID)
                 .remove(KEY_SAVED_AUDIO_ACCESSORIES)
                 .remove(KEY_SAVED_HEADPHONE_MAC)
                 .putInt(KEY_SAVED_RECORDS_RESET_VERSION, CURRENT_SAVED_RECORDS_RESET_VERSION)
@@ -967,7 +950,7 @@ class BridgeSettingsStore(context: Context) {
         private const val KEY_HOTSPOT_AUTO_WAKE_ENABLED = "hotspot_auto_wake_enabled"
         private const val KEY_BACKPACK_SPEAKER_FIREWALL_ENABLED = "backpack_speaker_firewall_enabled"
         private const val KEY_SAVED_PEERS = "saved_peers_json"
-        private const val KEY_DEFAULT_PEER_ID = "default_peer_id"
+        private const val KEY_LEGACY_DEFAULT_PEER_ID = "default_peer_id"
         private const val KEY_ALLOW_HOTSPOT_PASSWORD_SHARING = "allow_hotspot_password_sharing"
         private const val KEY_MIRROR_ALL_NOTIFICATIONS = "mirror_all_notifications"
         private const val KEY_NOTIFICATION_FILTER_MODE = "notification_filter_mode"
@@ -993,6 +976,9 @@ class BridgeSettingsStore(context: Context) {
         private const val KEY_AUTO_READ_INCOMING_SMS_ALOUD = "auto_read_incoming_sms_aloud"
         private const val KEY_NOTIFICATION_CUSTOMIZATION_CONFIG = "notification_customization_config_json"
         private const val KEY_LAN_HTTP_PORTAL_ENABLED = "lan_http_portal_enabled"
+        private const val KEY_AUTO_SWITCH_SAME_WIFI = "auto_switch_same_wifi_enabled"
+        private const val KEY_CHAT_AUTO_SWITCH_WIFI_FILES = "chat_auto_switch_wifi_for_files"
+        private const val KEY_CHAT_AUTO_DOWNLOAD_INCOMING_FILES = "chat_auto_download_incoming_files"
         const val KEY_SAVED_RECORDS_RESET_VERSION = "saved_records_reset_version"
         const val CURRENT_SAVED_RECORDS_RESET_VERSION = 1
 

@@ -269,9 +269,11 @@ fun AddDeviceGuidedSheet(
         discoveredBtDevices
             .filter { dev ->
                 if (dev.deviceClass == BtDeviceClassIcon.AUDIO) return@filter false
-                if (!dev.hasLiveRssi || dev.connectionStatus == com.omni.bridge.BtConnectionStatus.CONNECTED) {
+                if (dev.connectionStatus == com.omni.bridge.BtConnectionStatus.CONNECTED) {
                     return@filter false
                 }
+                val isReachablePeer = dev.hasLiveRssi || dev.isBleVerifiedBridge || dev.supportsBridgeUuid
+                if (!isReachablePeer) return@filter false
                 val peerRole = dev.advertisedRole
                 peerRole == null || peerRole == TopologyMode.SIMULTANEOUS || peerRole != effectiveRole
             }
@@ -595,14 +597,8 @@ fun AddDeviceGuidedSheet(
                                 title = "BT Audio",
                                 selected = isAudioModeSelected,
                                 onClick = {
-                                    val activeConnected = detectedAudioCandidates.filter { it.isAudioConnected }
-                                    if (activeConnected.isNotEmpty()) {
-                                        onAddAudioAccessory(activeConnected.first())
-                                        onDismiss()
-                                    } else {
-                                        isAudioModeSelected = true
-                                        onStartAudioScan()
-                                    }
+                                    isAudioModeSelected = true
+                                    onStartAudioScan()
                                 },
                                 modifier = Modifier
                                     .weight(1f)
@@ -642,11 +638,12 @@ fun AddDeviceGuidedSheet(
                                     )
                                 }
                             } else {
-                                val connectedOnly = detectedAudioCandidates.filter { it.isAudioConnected }
-                                val displayCandidates = if (connectedOnly.isNotEmpty()) {
-                                    listOf(connectedOnly.first())
-                                } else {
-                                    detectedAudioCandidates
+                                val displayCandidates = remember(detectedAudioCandidates) {
+                                    detectedAudioCandidates.sortedWith(
+                                        compareByDescending<com.omni.bridge.audioaccessory.BluetoothAudioCandidate> {
+                                            it.isAudioConnected
+                                        }.thenBy { it.name.lowercase() }
+                                    )
                                 }
                                 Column(
                                     modifier = Modifier.fillMaxWidth(),

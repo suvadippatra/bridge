@@ -5,6 +5,7 @@ import android.media.projection.MediaProjection
 import android.net.Uri
 import androidx.media3.exoplayer.ExoPlayer
 import com.omni.bridge.audio.AdaptiveSyncTuner
+import com.omni.bridge.audio.BluetoothSpeakerAudioBridge
 import com.omni.bridge.audio.LiveMicAndSystemCaptureEngine
 import com.omni.bridge.audio.SpatialMixer
 import com.omni.bridge.audio.StudioGroupCoordinator
@@ -50,6 +51,8 @@ data class AudioEngineState(
     val activeGroupId: String? = null,
     val groupName: String = "",
     val activeStreamType: StudioStreamType = StudioStreamType.LOCAL_AUDIO,
+    val audioShareMode: AudioShareMode = BluetoothSpeakerAudioBridge.defaultAudioShareMode(),
+    val isBluetoothSpeakerModeActive: Boolean = false,
     val isGroupPasswordProtected: Boolean = false,
     val groupPassword: String = "",
     val invitedGroupPeerIds: Set<String> = emptySet(),
@@ -201,13 +204,21 @@ class MultiSpeakerAudioEngine(
             transport.clockSyncController.startPeriodicClockSync(scope)
         },
         onPushLoadUrlToPeer = { peerId, proxyUrl -> playerController.pushLoadUrlToPeer(peerId, proxyUrl) },
-        onAllPeersReady = { cmd -> playerController.onAllPeersReadyStartPlayback(cmd) }
+        onAllPeersReady = { cmd -> playerController.onAllPeersReadyStartPlayback(cmd) },
+        onPasswordStreamKeyChanged = { sessionId, key -> transport.configurePasswordAudioKey(sessionId, key) }
     )
 
     internal val transport: UdpAndBtAudioTransport = UdpAndBtAudioTransport(
         context = context, localDeviceId = localDeviceId, scope = scope,
         routerProvider = routerProvider, groupCoordinatorProvider = { groupCoordinator },
         stateReader = { _state.value }, stateUpdater = { updateState(it) }
+    )
+
+    internal val bluetoothSpeakerBridge: BluetoothSpeakerAudioBridge = BluetoothSpeakerAudioBridge(
+        scope = scope,
+        transport = transport,
+        stateReader = { _state.value },
+        stateUpdater = { updateState(it) }
     )
 
     internal val captureEngine: LiveMicAndSystemCaptureEngine = LiveMicAndSystemCaptureEngine(
@@ -220,7 +231,12 @@ class MultiSpeakerAudioEngine(
         context = context, localDeviceId = localDeviceId, scope = scope,
         routerProvider = routerProvider, fileServerProvider = fileServerProvider,
         groupCoordinator = groupCoordinator, transport = transport,
-        stateReader = { _state.value }, stateUpdater = { updateState(it) }
+        stateReader = { _state.value }, stateUpdater = { updateState(it) },
+        onDecodedPcmTap = { pcm, len, sr, ch ->
+            if (bluetoothSpeakerBridge.isActive()) {
+                bluetoothSpeakerBridge.onDecodedPcmTap(pcm, len, sr, ch)
+            }
+        }
     )
 
     init {
@@ -262,6 +278,7 @@ class MultiSpeakerAudioEngine(
         if (!enabled) {
             set8dOrbitEnabled(false)
             transport.clockSyncController.stopPeriodicClockSync()
+            bluetoothSpeakerBridge.stop()
             captureEngine.stopSystemAudioCapture()
             captureEngine.stopLiveMicCapture()
             transport.stopReceiverPipeline()
@@ -270,6 +287,7 @@ class MultiSpeakerAudioEngine(
                 copy(
                     isCapturing = false,
                     isLiveMicCapturing = false,
+                    isBluetoothSpeakerModeActive = false,
                     isReceiving = false,
                     isPlayingLocalMedia = false,
                     isStreamingRemoteFile = false,
@@ -280,6 +298,28 @@ class MultiSpeakerAudioEngine(
         } else {
             updateState { copy(statusMessage = "Audio Engine ready") }
         }
+    }
+
+    fun setAudioShareMode(mode: AudioShareMode) {
+        updateState { copy(audioShareMode = mode) }
+        if (mode != AudioShareMode.BLUETOOTH_SPEAKER && bluetoothSpeakerBridge.isActive()) {
+            bluetoothSpeakerBridge.stop()
+        }
+    }
+
+    fun startBluetoothSpeakerMode(mediaTitle: String? = _state.value.currentMediaTitle) {
+        if (!engineEnabled) return
+        if (_state.value.activeGroupId == null) {
+            createStudioBroadcastGroup(
+                streamType = StudioStreamType.LOCAL_AUDIO,
+                mediaTitle = mediaTitle ?: "Bluetooth Speaker"
+            )
+        }
+        bluetoothSpeakerBridge.start(mediaTitle)
+    }
+
+    fun stopBluetoothSpeakerMode() {
+        bluetoothSpeakerBridge.stop()
     }
 
     fun setLocalSpeakerMonitorEnabled(enabled: Boolean) {
@@ -500,19 +540,29 @@ class MultiSpeakerAudioEngine(
         playerController.closeMediaPlayer()
         captureEngine.stopLiveMicCapture()
         val started = captureEngine.startSystemAudioCapture(mediaProjection, engineEnabled)
-        if (started && _state.value.activeGroupId.isNullOrBlank()) {
-            val connectedPeers = routerProvider()?.peers?.value
-                ?.filter { it.connectionLifecycleState == ConnectionLifecycleState.CONNECTED }
-                ?.map { it.deviceId }
-                ?.toSet()
-                .orEmpty()
-            if (connectedPeers.isNotEmpty()) {
-                createStudioBroadcastGroup(
-                    streamType = StudioStreamType.SYSTEM_AUDIO,
-                    mediaTitle = "Cast Audio",
-                    targetPeerIds = connectedPeers,
-                    customGroupName = "Cast Audio"
+        if (started) {
+            val tempEngine = routerProvider()?.tempNearbyEngine
+            val isTempBroadcasting = tempEngine?.state?.value?.isBroadcasting == true
+            if (isTempBroadcasting) {
+                tempEngine?.updateBroadcastMetadata(
+                    kind = com.omni.bridge.transport.TempBroadcastKind.AUDIO_SHARE,
+                    title = "Cast Audio"
                 )
+            }
+            if (_state.value.activeGroupId.isNullOrBlank()) {
+                val connectedPeers = routerProvider()?.peers?.value
+                    ?.filter { it.connectionLifecycleState == ConnectionLifecycleState.CONNECTED }
+                    ?.map { it.deviceId }
+                    ?.toSet()
+                    .orEmpty()
+                if (connectedPeers.isNotEmpty() || isTempBroadcasting) {
+                    createStudioBroadcastGroup(
+                        streamType = StudioStreamType.SYSTEM_AUDIO,
+                        mediaTitle = "Cast Audio",
+                        targetPeerIds = connectedPeers,
+                        customGroupName = "Cast Audio"
+                    )
+                }
             }
         }
         return started
@@ -524,19 +574,29 @@ class MultiSpeakerAudioEngine(
         playerController.closeMediaPlayer()
         captureEngine.stopSystemAudioCapture()
         val started = captureEngine.startLiveMicCapture(enableLocalMonitor, engineEnabled)
-        if (started && _state.value.activeGroupId.isNullOrBlank()) {
-            val connectedPeers = routerProvider()?.peers?.value
-                ?.filter { it.connectionLifecycleState == ConnectionLifecycleState.CONNECTED }
-                ?.map { it.deviceId }
-                ?.toSet()
-                .orEmpty()
-            if (connectedPeers.isNotEmpty()) {
-                createStudioBroadcastGroup(
-                    streamType = StudioStreamType.LIVE_MIC,
-                    mediaTitle = "Live Mic",
-                    targetPeerIds = connectedPeers,
-                    customGroupName = "Live Mic"
+        if (started) {
+            val tempEngine = routerProvider()?.tempNearbyEngine
+            val isTempBroadcasting = tempEngine?.state?.value?.isBroadcasting == true
+            if (isTempBroadcasting) {
+                tempEngine?.updateBroadcastMetadata(
+                    kind = com.omni.bridge.transport.TempBroadcastKind.AUDIO_SHARE,
+                    title = "Live Mic"
                 )
+            }
+            if (_state.value.activeGroupId.isNullOrBlank()) {
+                val connectedPeers = routerProvider()?.peers?.value
+                    ?.filter { it.connectionLifecycleState == ConnectionLifecycleState.CONNECTED }
+                    ?.map { it.deviceId }
+                    ?.toSet()
+                    .orEmpty()
+                if (connectedPeers.isNotEmpty() || isTempBroadcasting) {
+                    createStudioBroadcastGroup(
+                        streamType = StudioStreamType.LIVE_MIC,
+                        mediaTitle = "Live Mic",
+                        targetPeerIds = connectedPeers,
+                        customGroupName = "Live Mic"
+                    )
+                }
             }
         }
         return started
@@ -568,12 +628,26 @@ class MultiSpeakerAudioEngine(
         captureEngine.stopLiveMicCapture()
         captureEngine.stopSystemAudioCapture()
         playerController.castFileToStudio(uri, title, isVideo)
+        val tempEngine = routerProvider()?.tempNearbyEngine
+        if (tempEngine?.state?.value?.isBroadcasting == true) {
+            tempEngine.updateBroadcastMetadata(
+                kind = com.omni.bridge.transport.TempBroadcastKind.SYNC_PLAY,
+                title = title ?: _state.value.currentMediaTitle
+            )
+        }
     }
 
     suspend fun prepareLocalMedia(uri: Uri, title: String? = null, isVideo: Boolean? = null) {
         captureEngine.stopLiveMicCapture()
         captureEngine.stopSystemAudioCapture()
         playerController.prepareLocalMedia(uri, title, isVideo)
+        val tempEngine = routerProvider()?.tempNearbyEngine
+        if (tempEngine?.state?.value?.isBroadcasting == true) {
+            tempEngine.updateBroadcastMetadata(
+                kind = com.omni.bridge.transport.TempBroadcastKind.SYNC_PLAY,
+                title = title ?: _state.value.currentMediaTitle
+            )
+        }
     }
 
     fun seekToExactPositionMs(positionMs: Long): ControlPacket.MediaSyncCommand = playerController.seekToExactPositionMs(positionMs)

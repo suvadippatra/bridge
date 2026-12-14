@@ -49,7 +49,8 @@ internal class SynchronizedMediaPlayerController(
     private val groupCoordinator: StudioGroupCoordinator,
     private val transport: UdpAndBtAudioTransport,
     private val stateReader: () -> AudioEngineState,
-    private val stateUpdater: (AudioEngineState.() -> AudioEngineState) -> Unit
+    private val stateUpdater: (AudioEngineState.() -> AudioEngineState) -> Unit,
+    private val onDecodedPcmTap: ((pcm16Bytes: ByteArray, length: Int, sampleRateHz: Int, channelCount: Int) -> Unit)? = null
 ) {
     private var exoPlayer: ExoPlayer? = null
     private var exoReadyListener: Player.Listener? = null
@@ -87,7 +88,8 @@ internal class SynchronizedMediaPlayerController(
             )
         },
         eqPresetProvider = { stateReader().audioEqPreset },
-        customEqBandsProvider = { stateReader().customEqBandsDb }
+        customEqBandsProvider = { stateReader().customEqBandsDb },
+        onPcmTap = { pcm, len, sr, ch -> onDecodedPcmTap?.invoke(pcm, len, sr, ch) }
     )
 
     private val executionHelper = MediaSyncExecutionHelper(
@@ -359,7 +361,8 @@ internal class SynchronizedMediaPlayerController(
             router.requestHighBandwidthLink()
         }
         val fileServer = fileServerProvider() ?: router?.fileAndStreamServer
-        val preferredHostIp = router?.health?.value?.localIpv4
+        val preferredHostIp = router?.health?.value?.localIpv4?.takeIf { it.isNotBlank() }
+            ?: router?.health?.value?.wifiDirectStatus?.groupOwnerIp?.takeIf { it.isNotBlank() }
             ?: RemoteFileAndStreamServer.resolveLocalHighSpeedIpv4()
 
         val proxyStreamUrl = fileServer?.registerProxyUri(uri, preferredHostIp)
@@ -686,7 +689,8 @@ internal class SynchronizedMediaPlayerController(
 
                         val router = routerProvider()
                         val targetIds = groupCoordinator.resolveMediaSyncTargetIds()
-                        if (router != null && router.health.value.isHubRole && targetIds.isNotEmpty()) {
+                        val isTempBroadcast = router?.tempNearbyEngine?.state?.value?.isBroadcasting == true
+                        if (router != null && ((router.health.value.isHubRole && targetIds.isNotEmpty()) || isTempBroadcast)) {
                             val s = stateReader()
                             val driftCmd = ControlPacket.MediaSyncCommand(
                                 action = MediaSyncAction.SYNC_DRIFT_CHECK,

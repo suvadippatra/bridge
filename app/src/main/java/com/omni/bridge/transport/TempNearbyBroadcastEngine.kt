@@ -25,8 +25,15 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.omni.bridge.ControlPacket
 import com.omni.bridge.MainActivity
+import com.omni.bridge.MultiSpeakerAudioEngine
 import com.omni.bridge.PacketCodec
 import com.omni.bridge.R
+import com.omni.bridge.RemoteFileAndStreamServer
+import com.omni.bridge.WifiDirectQrPairingManager
+import com.omni.bridge.WifiDirectTempBroadcastRecord
+import com.omni.bridge.WifiDirectTransport
+import com.omni.bridge.security.PasswordStreamCrypto
+import com.omni.bridge.ui.theme.NotificationThemeResolver
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -55,7 +62,8 @@ enum class TempBroadcastKind(val label: String) {
     SYNC_PLAY("Sync Play"),
     AUDIO_SHARE("Audio Share"),
     STUDIO_GROUP("Studio Group"),
-    QUICK_SHARE("Quick Share")
+    QUICK_SHARE("Quick Share"),
+    CAST_STREAM("Cast Display")
 }
 
 @Serializable
@@ -74,6 +82,7 @@ data class TempNearbyBeaconPacket(
     val requiresPasscode: Boolean = false,
     val passcodeSalt: String = "",
     val passcodeDigestHex: String = "",
+    val challengeNonceHex: String = "",
     val memberCount: Int = 1,
     val timestampMs: Long = System.currentTimeMillis()
 ) {
@@ -91,7 +100,8 @@ internal data class TempGuestControlSignal(
     val senderName: String = "",
     val passcodeProofHex: String = "",
     val tempStreamGrant: String = "",
-    val packetPayloadJson: String = ""
+    val packetPayloadJson: String = "",
+    val encryptedPayloadBase64: String = ""
 ) {
     companion object {
         const val MAGIC = "BRIDGE_TEMP_CTRL_V1"
@@ -117,9 +127,14 @@ data class DiscoveredTempBroadcast(
     val requiresPasscode: Boolean,
     val passcodeSalt: String,
     val passcodeDigestHex: String,
+    val challengeNonceHex: String = "",
     val memberCount: Int,
     val sourceChannel: String,
-    val lastSeenMs: Long
+    val lastSeenMs: Long,
+    val rssiDbm: Int = -55,
+    val wifiDirectSsid: String = "",
+    val wifiDirectPassphrase: String = "",
+    val wifiDirectPeerAddress: String = ""
 )
 
 data class ActiveTempGuestSession(
@@ -137,6 +152,7 @@ data class ActiveTempGuestSession(
 data class TempNearbyUiState(
     val isBroadcasting: Boolean = false,
     val isReceiving: Boolean = false,
+    val isJoiningDirectGroup: Boolean = false,
     val broadcastKind: TempBroadcastKind = TempBroadcastKind.AUDIO_SHARE,
     val broadcastTitle: String = "",
     val passcodeEnabled: Boolean = false,
@@ -214,6 +230,8 @@ class TempNearbyBroadcastEngine(
     private val activeMemberCountProvider: () -> Int = { 1 },
     private val isLowBatteryGatedProvider: () -> Boolean = { false },
     private val localCertFingerprintProvider: () -> String = { "" },
+    private val wifiDirectTransport: WifiDirectTransport? = null,
+    private val qrPairingManager: WifiDirectQrPairingManager? = null,
     private val onPinTempHostCert: (hostId: String, hostName: String, certFp: String) -> Unit = { _, _, _ -> },
     private val onAllowedControlPacketReceived: (senderDeviceId: String, packet: ControlPacket) -> Unit = { _, _ -> }
 ) {
@@ -240,6 +258,8 @@ class TempNearbyBroadcastEngine(
     private var guestKeepaliveJob: Job? = null
     private var pruneJob: Job? = null
     private var idleAutoOffJob: Job? = null
+    private var wifiDirectCollectorJob: Job? = null
+    private var wifiDirectRefreshJob: Job? = null
 
     private var bleAdvertiser: BluetoothLeAdvertiser? = null
     private var bleAdvertiseCallback: AdvertiseCallback? = null
@@ -249,11 +269,42 @@ class TempNearbyBroadcastEngine(
     @Volatile
     private var currentSalt: String = ""
     @Volatile
-    private var currentDigestHex: String = ""
+    private var currentChallengeNonceHex: String = ""
+    @Volatile
+    private var currentHostStreamKey: ByteArray? = null
+    @Volatile
+    private var currentGuestStreamKey: ByteArray? = null
     @Volatile
     private var currentStreamGrant: String = ""
     @Volatile
     private var currentGuestPasscodeProofHex: String = ""
+    @Volatile
+    private var currentWifiDirectSsid: String = ""
+    @Volatile
+    private var currentWifiDirectPassphrase: String = ""
+    @Volatile
+    private var joinedGuestViaDirectGroup: Boolean = false
+
+    fun getActivePasswordStreamKey(): Pair<String, ByteArray>? {
+        val snap = _state.value
+        val hostKey = currentHostStreamKey
+        if (snap.isBroadcasting && snap.passcodeEnabled && hostKey != null && snap.activeSessionId.isNotBlank()) {
+            return snap.activeSessionId to hostKey
+        }
+        val guestKey = currentGuestStreamKey
+        val guestSession = snap.activeGuestSession
+        if (guestSession != null && guestKey != null && guestSession.sessionId.isNotBlank()) {
+            return guestSession.sessionId to guestKey
+        }
+        return null
+    }
+
+    private fun bindToActiveDirectNetworkIfNeeded(hostIp: String, sock: DatagramSocket) {
+        val activeNet = qrPairingManager?.activeWifiDirectNetwork ?: return
+        if (hostIp.startsWith("192.168.49.") || hostIp.isBlank()) {
+            runCatching { activeNet.bindSocket(sock) }
+        }
+    }
 
     fun getVerifiedTempGuestIps(): Set<String> {
         val now = System.currentTimeMillis()
@@ -283,20 +334,22 @@ class TempNearbyBroadcastEngine(
         val cleanPasscode = passcode.trim()
         val locked = cleanPasscode.isNotEmpty()
         val sessionId = "temp-${localDeviceId.take(8)}-${System.currentTimeMillis() and 0xFFFFF}"
-        currentSalt = if (locked) TempBroadcastPasscodeVerifier.generateSaltHex() else ""
-        currentDigestHex = if (locked) {
-            TempBroadcastPasscodeVerifier.computeDigestHex(currentSalt, cleanPasscode)
+        currentSalt = if (locked) PasswordStreamCrypto.generateRandomHex(16) else ""
+        currentChallengeNonceHex = if (locked) PasswordStreamCrypto.generateChallengeNonceHex() else ""
+        currentHostStreamKey = if (locked) {
+            PasswordStreamCrypto.deriveStreamKey(cleanPasscode, currentSalt, sessionId)
         } else {
-            ""
+            null
         }
-        currentStreamGrant = TempBroadcastPasscodeVerifier.generateSaltHex() + TempBroadcastPasscodeVerifier.generateSaltHex()
+        currentStreamGrant = PasswordStreamCrypto.generateRandomHex(16)
         verifiedGuestsByIp.clear()
 
+        val resolvedTitle = title.trim().ifBlank { kind.label }
         _state.update {
             it.copy(
                 isBroadcasting = true,
                 broadcastKind = kind,
-                broadcastTitle = title.trim().ifBlank { kind.label },
+                broadcastTitle = resolvedTitle,
                 passcodeEnabled = locked,
                 passcode = cleanPasscode,
                 activeSessionId = sessionId,
@@ -308,6 +361,7 @@ class TempNearbyBroadcastEngine(
         startHostControlRelayLoop()
         startUdpBroadcastLoop()
         startBleTempAdvertising(kind, locked)
+        startWifiDirectTempAdvertising(sessionId, kind, resolvedTitle, locked)
         scheduleIdleAutoOff()
     }
 
@@ -317,6 +371,17 @@ class TempNearbyBroadcastEngine(
             it.copy(
                 broadcastKind = kind ?: it.broadcastKind,
                 broadcastTitle = title?.trim()?.ifBlank { (kind ?: it.broadcastKind).label } ?: it.broadcastTitle
+            )
+        }
+        val current = _state.value
+        if (current.isBroadcasting && current.activeSessionId.isNotBlank()) {
+            registerTempDnsSdRecord(
+                sessionId = current.activeSessionId,
+                kind = current.broadcastKind,
+                title = current.broadcastTitle,
+                locked = current.passcodeEnabled,
+                ssid = currentWifiDirectSsid,
+                passphrase = currentWifiDirectPassphrase
             )
         }
     }
@@ -329,16 +394,20 @@ class TempNearbyBroadcastEngine(
         runCatching { hostControlSocket?.close() }
         hostControlSocket = null
         stopBleTempAdvertising()
+        wifiDirectTransport?.clearTempNearbyDnsSdService()
         currentSalt = ""
-        currentDigestHex = ""
+        currentChallengeNonceHex = ""
+        currentHostStreamKey = null
         currentStreamGrant = ""
+        currentWifiDirectSsid = ""
+        currentWifiDirectPassphrase = ""
         verifiedGuestsByIp.clear()
         _state.update {
             it.copy(
                 isBroadcasting = false,
                 activeSessionId = "",
                 connectedGuestCount = 0,
-                statusNote = if (it.isReceiving) "Listening for nearby broadcasts" else ""
+                statusNote = if (it.isReceiving) "Listening via BLE, Wi-Fi Direct & LAN" else ""
             )
         }
         if (!_state.value.isReceiving) {
@@ -357,11 +426,12 @@ class TempNearbyBroadcastEngine(
             _state.update {
                 it.copy(
                     isReceiving = true,
-                    statusNote = "Listening for nearby broadcasts"
+                    statusNote = "Listening via BLE, Wi-Fi Direct & LAN"
                 )
             }
             startUdpReceiveLoop()
             startBleTempScanning()
+            startWifiDirectTempDiscovery()
             startStalePruneLoop()
             scheduleIdleAutoOff()
         } else {
@@ -374,6 +444,10 @@ class TempNearbyBroadcastEngine(
         receiveJob = null
         pruneJob?.cancel()
         pruneJob = null
+        wifiDirectCollectorJob?.cancel()
+        wifiDirectCollectorJob = null
+        wifiDirectRefreshJob?.cancel()
+        wifiDirectRefreshJob = null
         runCatching { receiveSocket?.close() }
         receiveSocket = null
         stopBleTempScanning()
@@ -398,43 +472,136 @@ class TempNearbyBroadcastEngine(
         enteredPasscode: String = ""
     ): Result<ActiveTempGuestSession> {
         if (broadcast.requiresPasscode) {
-            val valid = TempBroadcastPasscodeVerifier.verify(
-                candidatePasscode = enteredPasscode,
-                salt = broadcast.passcodeSalt,
-                expectedDigestHex = broadcast.passcodeDigestHex
-            )
-            if (!valid) {
-                return Result.failure(IllegalArgumentException("Incorrect passcode"))
+            if (enteredPasscode.trim().isEmpty()) {
+                return Result.failure(IllegalArgumentException("Passcode required"))
+            }
+            if (broadcast.passcodeSalt.isNotBlank() && broadcast.passcodeDigestHex.isNotBlank()) {
+                val legacyValid = TempBroadcastPasscodeVerifier.verify(
+                    candidatePasscode = enteredPasscode,
+                    salt = broadcast.passcodeSalt,
+                    expectedDigestHex = broadcast.passcodeDigestHex
+                )
+                if (!legacyValid) {
+                    return Result.failure(IllegalArgumentException("Incorrect passcode"))
+                }
             }
         }
-        currentGuestPasscodeProofHex = if (broadcast.requiresPasscode) {
-            TempBroadcastPasscodeVerifier.computeDigestHex(broadcast.passcodeSalt, enteredPasscode)
+        if (broadcast.requiresPasscode && broadcast.passcodeSalt.isNotBlank()) {
+            val derivedKey = PasswordStreamCrypto.deriveStreamKey(
+                passcode = enteredPasscode,
+                saltHex = broadcast.passcodeSalt,
+                sessionId = broadcast.sessionId
+            )
+            currentGuestStreamKey = derivedKey
+            currentGuestPasscodeProofHex = if (broadcast.challengeNonceHex.isNotBlank()) {
+                PasswordStreamCrypto.computeChallengeProofHex(
+                    derivedKey = derivedKey,
+                    sessionId = broadcast.sessionId,
+                    challengeNonceHex = broadcast.challengeNonceHex,
+                    senderDeviceId = localDeviceId
+                )
+            } else {
+                TempBroadcastPasscodeVerifier.computeDigestHex(broadcast.passcodeSalt, enteredPasscode)
+            }
         } else {
-            ""
+            currentGuestStreamKey = null
+            currentGuestPasscodeProofHex = ""
         }
         if (broadcast.hostCertFingerprint.isNotBlank()) {
             runCatching {
                 onPinTempHostCert(broadcast.senderDeviceId, broadcast.senderName, broadcast.hostCertFingerprint)
             }
         }
+        val needsDirectJoin = broadcast.wifiDirectSsid.isNotBlank() &&
+            broadcast.wifiDirectPassphrase.length >= 8 &&
+            (broadcast.hostIp.isBlank() || broadcast.hostIp.startsWith("192.168.49."))
+        val targetHostIp = broadcast.hostIp.ifBlank { if (needsDirectJoin) "192.168.49.1" else "" }
+        if (!needsDirectJoin && targetHostIp.isBlank()) {
+            wifiDirectTransport?.discoverPeers()
+            _state.update {
+                it.copy(statusNote = "Waiting for Wi-Fi Direct or LAN details from ${broadcast.senderName}...")
+            }
+            return Result.failure(
+                IllegalStateException("Waiting for Wi-Fi Direct / LAN details from ${broadcast.senderName} — tap Join again")
+            )
+        }
         val guest = ActiveTempGuestSession(
             sessionId = broadcast.sessionId,
             hostDeviceId = broadcast.senderDeviceId,
             hostName = broadcast.senderName,
-            hostIp = broadcast.hostIp,
+            hostIp = targetHostIp,
             kind = broadcast.kind,
             title = broadcast.title,
             quickShareUrl = broadcast.quickShareUrl
         )
+        joinedGuestViaDirectGroup = needsDirectJoin
         _state.update {
             it.copy(
                 activeGuestSession = guest,
-                statusNote = "Joined ${broadcast.senderName} (${broadcast.kind.label})"
+                isJoiningDirectGroup = needsDirectJoin,
+                statusNote = if (needsDirectJoin) {
+                    "Joining ${broadcast.senderName} via Wi-Fi Direct..."
+                } else {
+                    "Joined ${broadcast.senderName} (${broadcast.kind.label})"
+                }
             )
         }
         cancelAvailableNotification()
-        if (broadcast.hostIp.isNotBlank()) {
-            startGuestControlRelayLoop(broadcast)
+        if (needsDirectJoin) {
+            val payload = ControlPacket.QrPairingPayload(
+                deviceId = broadcast.senderDeviceId,
+                deviceName = broadcast.senderName,
+                wifiDirectSsid = broadcast.wifiDirectSsid,
+                wifiDirectPassphrase = broadcast.wifiDirectPassphrase,
+                groupOwnerIp = targetHostIp.ifBlank { "192.168.49.1" },
+                controlPort = broadcast.controlPort
+            )
+            val onDirectJoined: (String) -> Unit = { resolvedIp ->
+                val finalIp = resolvedIp.ifBlank { "192.168.49.1" }
+                _state.update { st ->
+                    val updatedGuest = st.activeGuestSession?.let { cur ->
+                        if (cur.sessionId == broadcast.sessionId) cur.copy(hostIp = finalIp) else cur
+                    }
+                    st.copy(
+                        activeGuestSession = updatedGuest,
+                        isJoiningDirectGroup = false,
+                        statusNote = "Joined ${broadcast.senderName} (${broadcast.kind.label})"
+                    )
+                }
+                startGuestControlRelayLoop(broadcast.copy(hostIp = finalIp))
+            }
+            val onDirectJoinFailed: (String) -> Unit = { reason ->
+                joinedGuestViaDirectGroup = false
+                _state.update { st ->
+                    st.copy(
+                        activeGuestSession = if (st.activeGuestSession?.sessionId == broadcast.sessionId) null else st.activeGuestSession,
+                        isJoiningDirectGroup = false,
+                        statusNote = reason.ifBlank { "Wi-Fi Direct join timed out — tap Join to retry" }
+                    )
+                }
+            }
+            val qrMgr = qrPairingManager
+            val wfd = wifiDirectTransport
+            if (qrMgr != null) {
+                qrMgr.joinScannedWifiDirectGroup(
+                    payload = payload,
+                    onGroupJoined = { goIp, _ -> onDirectJoined(goIp) },
+                    onFailed = { reason -> onDirectJoinFailed(reason) }
+                )
+            } else if (wfd != null) {
+                wfd.start()
+                wfd.joinGroupViaP2pConfig(broadcast.wifiDirectSsid, broadcast.wifiDirectPassphrase) { joined ->
+                    if (joined) {
+                        onDirectJoined(wfd.status.value.groupOwnerIp ?: "192.168.49.1")
+                    } else {
+                        onDirectJoinFailed("Wi-Fi Direct join timed out — tap Join to retry")
+                    }
+                }
+            } else {
+                onDirectJoined(targetHostIp)
+            }
+        } else if (targetHostIp.isNotBlank()) {
+            startGuestControlRelayLoop(broadcast.copy(hostIp = targetHostIp))
         }
         return Result.success(guest)
     }
@@ -459,10 +626,16 @@ class TempNearbyBroadcastEngine(
         runCatching { guestControlSocket?.close() }
         guestControlSocket = null
         currentGuestPasscodeProofHex = ""
+        currentGuestStreamKey = null
+        if (joinedGuestViaDirectGroup) {
+            joinedGuestViaDirectGroup = false
+            qrPairingManager?.releaseClientWifiDirectCallback()
+        }
         _state.update {
             it.copy(
                 activeGuestSession = null,
-                statusNote = if (it.isReceiving) "Listening for nearby broadcasts" else ""
+                isJoiningDirectGroup = false,
+                statusNote = if (it.isReceiving) "Listening via BLE, Wi-Fi Direct & LAN" else ""
             )
         }
     }
@@ -485,13 +658,31 @@ class TempNearbyBroadcastEngine(
         val guestIps = getVerifiedTempGuestIps()
         if (guestIps.isEmpty()) return
         val encodedPacket = PacketCodec.encodePacket(packet)
-        val signal = TempGuestControlSignal(
-            type = TempGuestControlSignal.TYPE_RELAY,
-            sessionId = snapshot.activeSessionId,
-            senderDeviceId = localDeviceId,
-            senderName = localDeviceNameProvider().ifBlank { Build.MODEL },
-            packetPayloadJson = encodedPacket
-        )
+        val hostKey = currentHostStreamKey
+        val signal = if (snapshot.passcodeEnabled && hostKey != null) {
+            val sealed = PasswordStreamCrypto.sealEnvelopeBase64(
+                derivedKey = hostKey,
+                sessionId = snapshot.activeSessionId,
+                aadContext = "temp-relay",
+                plaintext = encodedPacket.toByteArray(StandardCharsets.UTF_8)
+            )
+            TempGuestControlSignal(
+                type = TempGuestControlSignal.TYPE_RELAY,
+                sessionId = snapshot.activeSessionId,
+                senderDeviceId = localDeviceId,
+                senderName = localDeviceNameProvider().ifBlank { Build.MODEL },
+                packetPayloadJson = "",
+                encryptedPayloadBase64 = sealed
+            )
+        } else {
+            TempGuestControlSignal(
+                type = TempGuestControlSignal.TYPE_RELAY,
+                sessionId = snapshot.activeSessionId,
+                senderDeviceId = localDeviceId,
+                senderName = localDeviceNameProvider().ifBlank { Build.MODEL },
+                packetPayloadJson = encodedPacket
+            )
+        }
         val bytes = PacketCodec.json.encodeToString(signal).toByteArray(StandardCharsets.UTF_8)
         scope.launch(Dispatchers.IO) {
             val sock = hostControlSocket ?: return@launch
@@ -516,7 +707,19 @@ class TempNearbyBroadcastEngine(
         ) {
             return null
         }
-        val packet = PacketCodec.decodePacket(signal.packetPayloadJson)
+        val payloadJson = if (signal.encryptedPayloadBase64.isNotBlank()) {
+            val key = currentGuestStreamKey ?: currentHostStreamKey ?: return null
+            val plain = PasswordStreamCrypto.openEnvelopeBase64(
+                derivedKey = key,
+                sessionId = signal.sessionId,
+                aadContext = "temp-relay",
+                sealedBase64 = signal.encryptedPayloadBase64
+            ) ?: return null
+            String(plain, StandardCharsets.UTF_8)
+        } else {
+            signal.packetPayloadJson
+        }
+        val packet = PacketCodec.decodePacket(payloadJson)
         if (!TempPrivacySandbox.isPacketAllowedForTempGuest(packet)) return null
         return packet
     }
@@ -541,7 +744,11 @@ class TempNearbyBroadcastEngine(
                 socket = DatagramSocket().apply { broadcast = true }
                 while (isActive && _state.value.isBroadcasting) {
                     val snapshot = _state.value
-                    val hostIp = localIpv4Provider().trim().ifBlank { resolvePrimaryIpv4() }
+                    val hostIp = localIpv4Provider().trim()
+                        .ifBlank { resolvePrimaryIpv4() }
+                        .ifBlank { if (currentWifiDirectSsid.isNotBlank()) "192.168.49.1" else "" }
+                    // Zero-leakage cleartext beacon: when password-locked, emit ONLY notification metadata,
+                    // random salt, and challenge nonce—never passcode hashes or protected Quick Share URLs!
                     val beacon = TempNearbyBeaconPacket(
                         sessionId = snapshot.activeSessionId,
                         senderDeviceId = localDeviceId,
@@ -551,7 +758,7 @@ class TempNearbyBroadcastEngine(
                         hostIp = hostIp,
                         controlPort = TEMP_CONTROL_UDP_PORT,
                         audioUdpPort = 45456,
-                        quickShareUrl = if (snapshot.broadcastKind == TempBroadcastKind.QUICK_SHARE) {
+                        quickShareUrl = if (!snapshot.passcodeEnabled && snapshot.broadcastKind == TempBroadcastKind.QUICK_SHARE) {
                             quickShareUrlProvider()
                         } else {
                             ""
@@ -559,7 +766,8 @@ class TempNearbyBroadcastEngine(
                         hostCertFingerprint = localCertFingerprintProvider(),
                         requiresPasscode = snapshot.passcodeEnabled,
                         passcodeSalt = currentSalt,
-                        passcodeDigestHex = currentDigestHex,
+                        passcodeDigestHex = "",
+                        challengeNonceHex = currentChallengeNonceHex,
                         memberCount = (activeMemberCountProvider() + getVerifiedTempGuestIps().size).coerceAtLeast(1),
                         timestampMs = System.currentTimeMillis()
                     )
@@ -607,11 +815,15 @@ class TempNearbyBroadcastEngine(
                         if (signal.sessionId != snapshot.activeSessionId) continue
                         when (signal.type) {
                             TempGuestControlSignal.TYPE_JOIN, TempGuestControlSignal.TYPE_PING -> {
+                                val hostKey = currentHostStreamKey
                                 val authOk = !snapshot.passcodeEnabled || (
-                                    currentDigestHex.isNotBlank() &&
-                                        MessageDigest.isEqual(
-                                            signal.passcodeProofHex.lowercase().toByteArray(StandardCharsets.UTF_8),
-                                            currentDigestHex.lowercase().toByteArray(StandardCharsets.UTF_8)
+                                    hostKey != null &&
+                                        PasswordStreamCrypto.verifyChallengeProof(
+                                            derivedKey = hostKey,
+                                            sessionId = snapshot.activeSessionId,
+                                            challengeNonceHex = currentChallengeNonceHex,
+                                            senderDeviceId = signal.senderDeviceId,
+                                            providedProofHex = signal.passcodeProofHex
                                         )
                                     )
                                 if (!authOk) continue
@@ -622,13 +834,36 @@ class TempNearbyBroadcastEngine(
                                 )
                                 _state.update { it.copy(connectedGuestCount = verifiedGuestsByIp.size) }
                                 if (signal.type == TempGuestControlSignal.TYPE_JOIN) {
-                                    val welcome = TempGuestControlSignal(
-                                        type = TempGuestControlSignal.TYPE_WELCOME,
-                                        sessionId = snapshot.activeSessionId,
-                                        senderDeviceId = localDeviceId,
-                                        senderName = localDeviceNameProvider().ifBlank { Build.MODEL },
-                                        tempStreamGrant = currentStreamGrant
-                                    )
+                                    val protectedUrl = if (snapshot.broadcastKind == TempBroadcastKind.QUICK_SHARE) {
+                                        quickShareUrlProvider()
+                                    } else ""
+                                    val welcome = if (snapshot.passcodeEnabled && hostKey != null) {
+                                        val secretJson = org.json.JSONObject()
+                                            .put("tempStreamGrant", currentStreamGrant)
+                                            .put("quickShareUrl", protectedUrl)
+                                            .toString()
+                                        TempGuestControlSignal(
+                                            type = TempGuestControlSignal.TYPE_WELCOME,
+                                            sessionId = snapshot.activeSessionId,
+                                            senderDeviceId = localDeviceId,
+                                            senderName = localDeviceNameProvider().ifBlank { Build.MODEL },
+                                            tempStreamGrant = "",
+                                            encryptedPayloadBase64 = PasswordStreamCrypto.sealEnvelopeBase64(
+                                                derivedKey = hostKey,
+                                                sessionId = snapshot.activeSessionId,
+                                                aadContext = "temp-welcome",
+                                                plaintext = secretJson.toByteArray(StandardCharsets.UTF_8)
+                                            )
+                                        )
+                                    } else {
+                                        TempGuestControlSignal(
+                                            type = TempGuestControlSignal.TYPE_WELCOME,
+                                            sessionId = snapshot.activeSessionId,
+                                            senderDeviceId = localDeviceId,
+                                            senderName = localDeviceNameProvider().ifBlank { Build.MODEL },
+                                            tempStreamGrant = currentStreamGrant
+                                        )
+                                    }
                                     val welcomeBytes = PacketCodec.json.encodeToString(welcome).toByteArray(StandardCharsets.UTF_8)
                                     runCatching {
                                         sock.send(DatagramPacket(welcomeBytes, welcomeBytes.size, pkt.address, pkt.port))
@@ -663,6 +898,7 @@ class TempNearbyBroadcastEngine(
         guestControlJob = scope.launch(Dispatchers.IO) {
             try {
                 val sock = DatagramSocket().apply { soTimeout = 3_000 }
+                bindToActiveDirectNetworkIfNeeded(broadcast.hostIp, sock)
                 guestControlSocket = sock
                 val hostAddr = InetAddress.getByName(broadcast.hostIp)
                 val joinSignal = TempGuestControlSignal(
@@ -712,17 +948,57 @@ class TempNearbyBroadcastEngine(
                         }
                         when (signal.type) {
                             TempGuestControlSignal.TYPE_WELCOME -> {
-                                if (signal.tempStreamGrant.isNotBlank()) {
+                                var resolvedGrant = signal.tempStreamGrant
+                                var resolvedUrl = ""
+                                if (signal.encryptedPayloadBase64.isNotBlank()) {
+                                    val gKey = currentGuestStreamKey
+                                    if (gKey != null) {
+                                        val plain = PasswordStreamCrypto.openEnvelopeBase64(
+                                            derivedKey = gKey,
+                                            sessionId = broadcast.sessionId,
+                                            aadContext = "temp-welcome",
+                                            sealedBase64 = signal.encryptedPayloadBase64
+                                        )
+                                        if (plain != null) {
+                                            runCatching {
+                                                val obj = org.json.JSONObject(String(plain, StandardCharsets.UTF_8))
+                                                resolvedGrant = obj.optString("tempStreamGrant", resolvedGrant)
+                                                resolvedUrl = obj.optString("quickShareUrl", "")
+                                            }
+                                        }
+                                    }
+                                }
+                                if (resolvedGrant.isNotBlank() || resolvedUrl.isNotBlank()) {
                                     _state.update { st ->
                                         val cur = st.activeGuestSession
                                         if (cur?.sessionId == broadcast.sessionId) {
-                                            st.copy(activeGuestSession = cur.copy(tempStreamGrant = signal.tempStreamGrant))
+                                            st.copy(
+                                                activeGuestSession = cur.copy(
+                                                    tempStreamGrant = resolvedGrant.ifBlank { cur.tempStreamGrant },
+                                                    quickShareUrl = resolvedUrl.ifBlank { cur.quickShareUrl }
+                                                )
+                                            )
                                         } else st
                                     }
                                 }
                             }
                             TempGuestControlSignal.TYPE_RELAY -> {
-                                val decoded = PacketCodec.decodePacket(signal.packetPayloadJson)
+                                val payloadJson = if (signal.encryptedPayloadBase64.isNotBlank()) {
+                                    val gKey = currentGuestStreamKey ?: continue
+                                    val plain = PasswordStreamCrypto.openEnvelopeBase64(
+                                        derivedKey = gKey,
+                                        sessionId = broadcast.sessionId,
+                                        aadContext = "temp-relay",
+                                        sealedBase64 = signal.encryptedPayloadBase64
+                                    ) ?: continue
+                                    String(plain, StandardCharsets.UTF_8)
+                                } else if (broadcast.requiresPasscode) {
+                                    // Drop unencrypted relay packets when locked session is active
+                                    continue
+                                } else {
+                                    signal.packetPayloadJson
+                                }
+                                val decoded = PacketCodec.decodePacket(payloadJson)
                                 if (TempPrivacySandbox.isPacketAllowedForTempGuest(decoded)) {
                                     onAllowedControlPacketReceived(signal.senderDeviceId, decoded)
                                 }
@@ -748,6 +1024,7 @@ class TempNearbyBroadcastEngine(
             runCatching {
                 val bytes = PacketCodec.json.encodeToString(signal).toByteArray(StandardCharsets.UTF_8)
                 DatagramSocket().use { sock ->
+                    bindToActiveDirectNetworkIfNeeded(hostIp, sock)
                     sock.send(DatagramPacket(bytes, bytes.size, InetAddress.getByName(hostIp), TEMP_CONTROL_UDP_PORT))
                 }
             }
@@ -785,22 +1062,19 @@ class TempNearbyBroadcastEngine(
                             title = beacon.title.ifBlank { beacon.kind.label },
                             hostIp = resolvedIp,
                             controlPort = beacon.controlPort,
-                            audioUdpPort = beacon.audioUdpPort,
+                            audioUdpPort = if (beacon.audioUdpPort > 0) beacon.audioUdpPort else MultiSpeakerAudioEngine.UDP_AUDIO_PORT,
                             quickShareUrl = beacon.quickShareUrl,
                             hostCertFingerprint = beacon.hostCertFingerprint,
                             requiresPasscode = beacon.requiresPasscode,
                             passcodeSalt = beacon.passcodeSalt,
                             passcodeDigestHex = beacon.passcodeDigestHex,
+                            challengeNonceHex = beacon.challengeNonceHex,
                             memberCount = beacon.memberCount.coerceAtLeast(1),
-                            sourceChannel = "Wi-Fi",
-                            lastSeenMs = System.currentTimeMillis()
+                            sourceChannel = "LAN",
+                            lastSeenMs = System.currentTimeMillis(),
+                            rssiDbm = -48
                         )
-                        val isNew = !discoveredMap.containsKey(item.sessionId)
-                        discoveredMap[item.sessionId] = item
-                        publishDiscoveredList()
-                        if (isNew && notifiedSessionIds.add(item.sessionId)) {
-                            postBroadcastAvailableNotification(item)
-                        }
+                        upsertDiscoveredBroadcast(item)
                     } catch (_: java.net.SocketTimeoutException) {
                         // Normal receive poll timeout
                     }
@@ -833,6 +1107,125 @@ class TempNearbyBroadcastEngine(
         _state.update { it.copy(discoveredBroadcasts = sorted) }
     }
 
+    private fun upsertDiscoveredBroadcast(incoming: DiscoveredTempBroadcast) {
+        val matchingKey = discoveredMap.entries.firstOrNull { (key, existing) ->
+            key == incoming.sessionId ||
+                (existing.senderName.isNotBlank() &&
+                    incoming.senderName.isNotBlank() &&
+                    (existing.senderName.equals(incoming.senderName, ignoreCase = true) ||
+                        existing.senderName.startsWith(incoming.senderName, ignoreCase = true) ||
+                        incoming.senderName.startsWith(existing.senderName, ignoreCase = true)) &&
+                    existing.kind == incoming.kind)
+        }?.key
+        val existing = matchingKey?.let { discoveredMap[it] }
+        val merged = mergeDiscoveredBroadcast(existing, incoming)
+        val canonicalKey = merged.sessionId
+        if (matchingKey != null && matchingKey != canonicalKey) {
+            discoveredMap.remove(matchingKey)
+        }
+        val isNew = existing == null
+        discoveredMap[canonicalKey] = merged
+        publishDiscoveredList()
+        if (isNew && notifiedSessionIds.add(canonicalKey)) {
+            postBroadcastAvailableNotification(merged)
+        }
+    }
+
+    private fun startWifiDirectTempAdvertising(
+        sessionId: String,
+        kind: TempBroadcastKind,
+        title: String,
+        locked: Boolean
+    ) {
+        val wfd = wifiDirectTransport ?: return
+        wfd.start()
+        registerTempDnsSdRecord(sessionId, kind, title, locked, currentWifiDirectSsid, currentWifiDirectPassphrase)
+        wfd.createGroupWithCredentials { ssid, pass, goIp ->
+            if (!_state.value.isBroadcasting || _state.value.activeSessionId != sessionId) return@createGroupWithCredentials
+            currentWifiDirectSsid = ssid
+            currentWifiDirectPassphrase = pass
+            registerTempDnsSdRecord(
+                sessionId = sessionId,
+                kind = _state.value.broadcastKind,
+                title = _state.value.broadcastTitle,
+                locked = _state.value.passcodeEnabled,
+                ssid = ssid,
+                passphrase = pass,
+                fallbackHostIp = goIp
+            )
+        }
+    }
+
+    private fun registerTempDnsSdRecord(
+        sessionId: String,
+        kind: TempBroadcastKind,
+        title: String,
+        locked: Boolean,
+        ssid: String,
+        passphrase: String,
+        fallbackHostIp: String = ""
+    ) {
+        val wfd = wifiDirectTransport ?: return
+        val hostIp = localIpv4Provider().trim().ifBlank { fallbackHostIp.ifBlank { resolvePrimaryIpv4() } }
+        wfd.registerTempNearbyDnsSdService(
+            sessionId = sessionId,
+            kindName = kind.name,
+            senderName = localDeviceNameProvider().ifBlank { Build.MODEL },
+            hostIp = hostIp,
+            directSsid = ssid,
+            directPassphrase = passphrase,
+            passcodeRequired = locked,
+            passcodeHash = "",
+            httpPort = RemoteFileAndStreamServer.HTTP_PORT,
+            audioUdpPort = MultiSpeakerAudioEngine.UDP_AUDIO_PORT,
+            mediaTitle = title
+        )
+    }
+
+    private fun startWifiDirectTempDiscovery() {
+        val wfd = wifiDirectTransport ?: return
+        wifiDirectCollectorJob?.cancel()
+        wifiDirectRefreshJob?.cancel()
+        wfd.start()
+        wifiDirectCollectorJob = scope.launch(Dispatchers.IO) {
+            wfd.discoveredTempBroadcasts.collect { records ->
+                if (!_state.value.isReceiving) return@collect
+                records.forEach { rec ->
+                    val parsedKind = runCatching { TempBroadcastKind.valueOf(rec.kindName) }
+                        .getOrDefault(TempBroadcastKind.AUDIO_SHARE)
+                    val resolvedIp = rec.hostIp.ifBlank { if (rec.directSsid.isNotBlank()) "192.168.49.1" else "" }
+                    val item = DiscoveredTempBroadcast(
+                        sessionId = rec.sessionId,
+                        senderDeviceId = rec.sessionId,
+                        senderName = rec.senderName.ifBlank { "Nearby Device" },
+                        kind = parsedKind,
+                        title = rec.mediaTitle.ifBlank { parsedKind.label },
+                        hostIp = resolvedIp,
+                        controlPort = TEMP_CONTROL_UDP_PORT,
+                        audioUdpPort = if (rec.audioUdpPort > 0) rec.audioUdpPort else MultiSpeakerAudioEngine.UDP_AUDIO_PORT,
+                        quickShareUrl = "",
+                        requiresPasscode = rec.passcodeRequired,
+                        passcodeSalt = "",
+                        passcodeDigestHex = rec.passcodeHash,
+                        memberCount = 1,
+                        sourceChannel = "Wi-Fi Direct",
+                        lastSeenMs = rec.lastSeenEpochMs,
+                        wifiDirectSsid = rec.directSsid,
+                        wifiDirectPassphrase = rec.directPassphrase,
+                        wifiDirectPeerAddress = rec.peerAddress
+                    )
+                    upsertDiscoveredBroadcast(item)
+                }
+            }
+        }
+        wifiDirectRefreshJob = scope.launch(Dispatchers.IO) {
+            while (isActive && _state.value.isReceiving) {
+                wfd.discoverPeers()
+                delay(WIFI_DIRECT_DISCOVERY_REFRESH_MS)
+            }
+        }
+    }
+
     @SuppressLint("MissingPermission")
     private fun startBleTempAdvertising(kind: TempBroadcastKind, locked: Boolean) {
         if (!hasBleAdvertisePermission()) return
@@ -843,8 +1236,8 @@ class TempNearbyBroadcastEngine(
             stopBleTempAdvertising()
             bleAdvertiser = adv
             val settings = AdvertiseSettings.Builder()
-                .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_POWER)
-                .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
+                .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+                .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
                 .setConnectable(false)
                 .build()
             val shortName = localDeviceNameProvider().take(8).toByteArray(StandardCharsets.UTF_8)
@@ -892,7 +1285,7 @@ class TempNearbyBroadcastEngine(
                 .setServiceUuid(ParcelUuid(TEMP_BLE_SERVICE_UUID))
                 .build()
             val settings = ScanSettings.Builder()
-                .setScanMode(ScanSettings.SCAN_MODE_LOW_POWER)
+                .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
                 .build()
             val cb = object : ScanCallback() {
                 override fun onScanResult(callbackType: Int, result: ScanResult) {
@@ -904,35 +1297,25 @@ class TempNearbyBroadcastEngine(
                     val nameBytes = if (data.size > 2) data.copyOfRange(2, data.size) else ByteArray(0)
                     val senderName = String(nameBytes, StandardCharsets.UTF_8).trim().ifBlank { "Nearby Device" }
                     val bleKey = "ble-${result.device?.address ?: senderName}"
-                    // Prefer LAN UDP entry if same sender is already discovered over Wi-Fi
-                    val alreadyOnWifi = discoveredMap.values.any {
-                        it.sourceChannel == "Wi-Fi" && it.senderName.startsWith(senderName, ignoreCase = true)
-                    }
-                    if (!alreadyOnWifi) {
-                        val item = DiscoveredTempBroadcast(
-                            sessionId = bleKey,
-                            senderDeviceId = bleKey,
-                            senderName = senderName,
-                            kind = kind,
-                            title = kind.label,
-                            hostIp = "",
-                            controlPort = 45454,
-                            audioUdpPort = 45455,
-                            quickShareUrl = "",
-                            requiresPasscode = locked,
-                            passcodeSalt = "",
-                            passcodeDigestHex = "",
-                            memberCount = 1,
-                            sourceChannel = "Bluetooth",
-                            lastSeenMs = System.currentTimeMillis()
-                        )
-                        val isNew = !discoveredMap.containsKey(bleKey)
-                        discoveredMap[bleKey] = item
-                        publishDiscoveredList()
-                        if (isNew && notifiedSessionIds.add(bleKey)) {
-                            postBroadcastAvailableNotification(item)
-                        }
-                    }
+                    val item = DiscoveredTempBroadcast(
+                        sessionId = bleKey,
+                        senderDeviceId = bleKey,
+                        senderName = senderName,
+                        kind = kind,
+                        title = kind.label,
+                        hostIp = "",
+                        controlPort = TEMP_CONTROL_UDP_PORT,
+                        audioUdpPort = MultiSpeakerAudioEngine.UDP_AUDIO_PORT,
+                        quickShareUrl = "",
+                        requiresPasscode = locked,
+                        passcodeSalt = "",
+                        passcodeDigestHex = "",
+                        memberCount = 1,
+                        sourceChannel = "BLE",
+                        lastSeenMs = System.currentTimeMillis(),
+                        rssiDbm = result.rssi
+                    )
+                    upsertDiscoveredBroadcast(item)
                 }
             }
             bleScanCallback = cb
@@ -1000,6 +1383,7 @@ class TempNearbyBroadcastEngine(
                 .setSmallIcon(R.drawable.ic_graphic_eq)
                 .setContentTitle("${item.kind.label} Available")
                 .setContentText("${item.senderName} · ${item.title}$lockTag")
+                .setColor(NotificationThemeResolver.resolveAccentArgb(context))
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setAutoCancel(true)
                 .setContentIntent(pending)
@@ -1057,7 +1441,8 @@ class TempNearbyBroadcastEngine(
         const val TEMP_BEACON_UDP_PORT = 45991
         const val TEMP_CONTROL_UDP_PORT = 45992
         const val BEACON_INTERVAL_MS = 2_500L
-        const val STALE_BEACON_TTL_MS = 12_000L
+        const val STALE_BEACON_TTL_MS = 18_000L
+        const val WIFI_DIRECT_DISCOVERY_REFRESH_MS = 12_000L
         const val GUEST_KEEPALIVE_MS = 15_000L
         const val GUEST_TTL_MS = 60_000L
         const val IDLE_AUTO_OFF_MS = 30L * 60L * 1000L
@@ -1065,5 +1450,69 @@ class TempNearbyBroadcastEngine(
         const val TEMP_NOTIFICATION_ID = 4912
         const val EXTRA_OPEN_TEMP_BROADCAST_KIND = "extra_open_temp_broadcast_kind"
         val TEMP_BLE_SERVICE_UUID: UUID = UUID.fromString("0000B81D-0000-1000-8000-00805F9B34FB")
+
+        internal fun mergeDiscoveredBroadcast(
+            existing: DiscoveredTempBroadcast?,
+            incoming: DiscoveredTempBroadcast
+        ): DiscoveredTempBroadcast {
+            if (existing == null) return incoming
+            val preferIncomingId = !incoming.sessionId.startsWith("ble-") || existing.sessionId.startsWith("ble-")
+            val canonicalSessionId = if (preferIncomingId) incoming.sessionId else existing.sessionId
+            val canonicalSenderId = if (!incoming.senderDeviceId.startsWith("ble-") || existing.senderDeviceId.startsWith("ble-")) {
+                incoming.senderDeviceId
+            } else {
+                existing.senderDeviceId
+            }
+            val mergedChannels = (existing.sourceChannel.split(" · ") + incoming.sourceChannel.split(" · "))
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .joinToString(" · ")
+            val mergedIp = when {
+                incoming.hostIp.isNotBlank() && !incoming.hostIp.startsWith("192.168.49.") -> incoming.hostIp
+                existing.hostIp.isNotBlank() && !existing.hostIp.startsWith("192.168.49.") -> existing.hostIp
+                incoming.hostIp.isNotBlank() -> incoming.hostIp
+                else -> existing.hostIp
+            }
+            val mergedTitle = when {
+                incoming.title.isNotBlank() && incoming.title != incoming.kind.label -> incoming.title
+                existing.title.isNotBlank() && existing.title != existing.kind.label -> existing.title
+                else -> incoming.title.ifBlank { existing.title }
+            }
+            val existingIsGeneric = existing.senderName.isBlank() || existing.senderName == "Nearby Device"
+            val incomingIsGeneric = incoming.senderName.isBlank() || incoming.senderName == "Nearby Device"
+            val mergedName = when {
+                !incomingIsGeneric && (existingIsGeneric || incoming.senderName.length >= existing.senderName.length) -> incoming.senderName
+                !existingIsGeneric -> existing.senderName
+                else -> incoming.senderName.ifBlank { existing.senderName }
+            }
+            return existing.copy(
+                sessionId = canonicalSessionId,
+                senderDeviceId = canonicalSenderId,
+                senderName = mergedName,
+                kind = incoming.kind,
+                title = mergedTitle,
+                hostIp = mergedIp,
+                controlPort = if (incoming.controlPort > 0) incoming.controlPort else existing.controlPort,
+                audioUdpPort = if (incoming.audioUdpPort == MultiSpeakerAudioEngine.UDP_AUDIO_PORT) {
+                    incoming.audioUdpPort
+                } else {
+                    existing.audioUdpPort.takeIf { it > 0 } ?: MultiSpeakerAudioEngine.UDP_AUDIO_PORT
+                },
+                quickShareUrl = incoming.quickShareUrl.ifBlank { existing.quickShareUrl },
+                hostCertFingerprint = incoming.hostCertFingerprint.ifBlank { existing.hostCertFingerprint },
+                requiresPasscode = incoming.requiresPasscode || existing.requiresPasscode,
+                passcodeSalt = incoming.passcodeSalt.ifBlank { existing.passcodeSalt },
+                passcodeDigestHex = incoming.passcodeDigestHex.ifBlank { existing.passcodeDigestHex },
+                challengeNonceHex = incoming.challengeNonceHex.ifBlank { existing.challengeNonceHex },
+                memberCount = maxOf(existing.memberCount, incoming.memberCount),
+                sourceChannel = mergedChannels,
+                lastSeenMs = maxOf(existing.lastSeenMs, incoming.lastSeenMs),
+                rssiDbm = maxOf(existing.rssiDbm, incoming.rssiDbm),
+                wifiDirectSsid = incoming.wifiDirectSsid.ifBlank { existing.wifiDirectSsid },
+                wifiDirectPassphrase = incoming.wifiDirectPassphrase.ifBlank { existing.wifiDirectPassphrase },
+                wifiDirectPeerAddress = incoming.wifiDirectPeerAddress.ifBlank { existing.wifiDirectPeerAddress }
+            )
+        }
     }
 }

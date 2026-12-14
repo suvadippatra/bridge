@@ -129,7 +129,6 @@ fun DeviceWorkspaceScreen(
     onToggleRemoteBackpackMode: (Boolean) -> Unit,
     onSetAllowHotspotPasswordSharing: (Boolean) -> Unit,
     onSetAllowReceiverStudioBroadcast: (Boolean) -> Unit = {},
-    onMakeDefaultPeer: () -> Unit = {},
     onRenamePeer: (String) -> Unit = {},
     onDisconnectKeepSaved: () -> Unit = {},
     onRemovePeerPermanently: () -> Unit = {},
@@ -144,6 +143,7 @@ fun DeviceWorkspaceScreen(
     onSendRemoteInputJson: (String) -> Unit = {},
     onSendDtmf: (Char) -> Unit = {},
     onRequestHostStorageAccess: () -> Unit = onRefreshDirectory,
+    onRequestHostAccessibility: (String) -> Unit = {},
     dismissedFilesStorageNotice: Boolean = false,
     onDismissFilesStorageNotice: () -> Unit = {},
     showDeviceLatencyTelemetry: Boolean = false,
@@ -164,8 +164,14 @@ fun DeviceWorkspaceScreen(
     onOpenChatForwardSheet: (DeviceChatItem) -> Unit = {},
     onDeleteChatItem: (String) -> Unit = {},
     onDismissChatStatusBanner: () -> Unit = {},
+    chatAutoSwitchWifiForFiles: Boolean = true,
+    onToggleChatAutoSwitchWifi: ((Boolean) -> Unit)? = null,
     onPulseConnectionNow: () -> Unit = {},
-    onSyncNotificationsNow: () -> Unit = {}
+    onSyncNotificationsNow: () -> Unit = {},
+    appThemeMode: com.omni.bridge.ui.theme.AppThemeMode = com.omni.bridge.ui.theme.AppThemeMode.NIGHT,
+    appFontPreset: com.omni.bridge.ui.theme.AppFontPreset = com.omni.bridge.ui.theme.AppFontPreset.PREMIUM,
+    dynamicColor: Boolean = true,
+    materialPalette: com.omni.bridge.ui.theme.MaterialThemePalette = com.omni.bridge.ui.theme.MaterialThemePalette.COBALT_BRIDGE
 ) {
     // 0 = Alerts, 1 = Calls, 2 = Messages, 3 = Files, 4 = Chat
     var selectedSubTab by remember { mutableIntStateOf(0) }
@@ -293,7 +299,6 @@ fun DeviceWorkspaceScreen(
                     onToggleRemoteBackpackMode = onToggleRemoteBackpackMode,
                     onSetAllowHotspotPasswordSharing = onSetAllowHotspotPasswordSharing,
                     onSetAllowReceiverStudioBroadcast = onSetAllowReceiverStudioBroadcast,
-                    onMakeDefaultPeer = onMakeDefaultPeer,
                     onRenamePeer = onRenamePeer,
                     onDisconnectKeepSaved = onDisconnectKeepSaved,
                     onRemovePeerPermanently = onRemovePeerPermanently,
@@ -590,7 +595,9 @@ fun DeviceWorkspaceScreen(
                                     onSaveToDownloads = onSaveChatItemToDownloads,
                                     onRequestForwardItem = onOpenChatForwardSheet,
                                     onDeleteItem = onDeleteChatItem,
-                                    onDismissStatusBanner = onDismissChatStatusBanner
+                                    onDismissStatusBanner = onDismissChatStatusBanner,
+                                    chatAutoSwitchWifiForFiles = chatAutoSwitchWifiForFiles,
+                                    onToggleChatAutoSwitchWifi = onToggleChatAutoSwitchWifi
                                 )
                             }
                         }
@@ -604,7 +611,13 @@ fun DeviceWorkspaceScreen(
         DedicatedTrackpadDialog(
             displayName = displayName,
             engineMode = peer.capabilities.resolvedEngineMode,
+            isHostAccessibilityReady = peer.capabilities.hasAccessibilityControl,
+            appThemeMode = appThemeMode,
+            appFontPreset = appFontPreset,
+            dynamicColor = dynamicColor,
+            materialPalette = materialPalette,
             onSendRemoteInputJson = onSendRemoteInputJson,
+            onRequestHostAccessibility = { onRequestHostAccessibility(peer.deviceId) },
             onDismiss = { showTrackpadDialog = false }
         )
     }
@@ -928,28 +941,31 @@ private fun DeviceConnectionOverviewCard(
                     TelemetryBadge(linkLabel)
 
                     if (peer.hasLiveTelemetry) {
-                        if (hasSimCard) {
-                            TelemetryBadge("SIM ${peer.cellularSignalBars}/4")
-                        } else {
-                            Surface(
-                                color = MaterialTheme.colorScheme.secondaryContainer,
-                                shape = RoundedCornerShape(999.dp),
-                                modifier = Modifier.testTag("no_sim_device_badge")
-                            ) {
-                                Text(
-                                    text = "Wi-Fi Only",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                                )
-                            }
+                        if (peer.isWifiConnected) {
+                            val wifiText = if (peer.wifiSignalPercent > 0) "Wi-Fi ${peer.wifiSignalPercent}%" else "Wi-Fi"
+                            TelemetryBadge(wifiText)
                         }
-
-                        TelemetryBadge("🔋 ${peer.batteryPct}%")
+                        if (peer.isMobileDataActive || (hasSimCard && peer.cellularSignalBars > 0)) {
+                            val cellType = peer.cellularNetworkType.ifBlank { "Cellular" }
+                            val cellText = if (peer.cellularSignalBars > 0) "$cellType ${peer.cellularSignalBars}/4" else cellType
+                            TelemetryBadge(cellText)
+                        }
+                        if (peer.isBluetoothActive) {
+                            TelemetryBadge("BT")
+                        }
+                        if (peer.batteryPct > 0) {
+                            TelemetryBadge(
+                                if (peer.isCharging) "${peer.batteryPct}% Charging" else "${peer.batteryPct}%"
+                            )
+                        }
                         if (peer.tempCelsius > 0f) {
-                            TelemetryBadge(String.format(Locale.US, "🌡 %.0f°C", peer.tempCelsius))
+                            val thermalPrefix = when (peer.thermalStatus) {
+                                com.omni.bridge.ThermalStatusLevel.CRITICAL -> "Overheating "
+                                com.omni.bridge.ThermalStatusLevel.HOT -> "Hot "
+                                com.omni.bridge.ThermalStatusLevel.WARM -> "Warm "
+                                com.omni.bridge.ThermalStatusLevel.NORMAL -> ""
+                            }
+                            TelemetryBadge(String.format(Locale.US, "%s%.0f°C", thermalPrefix, peer.tempCelsius))
                         }
                     }
                     EncryptedEngineBadge(capabilities = peer.capabilities)
@@ -1636,7 +1652,6 @@ private fun PerDeviceSettingsPage(
     onToggleRemoteBackpackMode: (Boolean) -> Unit,
     onSetAllowHotspotPasswordSharing: (Boolean) -> Unit,
     onSetAllowReceiverStudioBroadcast: (Boolean) -> Unit,
-    onMakeDefaultPeer: () -> Unit,
     onRenamePeer: (String) -> Unit,
     onDisconnectKeepSaved: () -> Unit,
     onRemovePeerPermanently: () -> Unit,
@@ -1746,9 +1761,9 @@ private fun PerDeviceSettingsPage(
                     )
                     if (peer != null) {
                         FilterChip(
-                            selected = activeTransport == TransportType.WIFI_DIRECT,
+                            selected = activeTransport == TransportType.WIFI_DIRECT || activeTransport == TransportType.LAN_MDNS,
                             onClick = onEscalateWifiDirect,
-                            label = { Text("Wi-Fi Direct", maxLines = 1, softWrap = false) },
+                            label = { Text("Wi-Fi", maxLines = 1, softWrap = false) },
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("tier_wifidirect_button")
@@ -2017,30 +2032,11 @@ private fun PerDeviceSettingsPage(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    if (peer?.isDefaultPeer != true && savedPeer?.isDefault != true) {
-                        FilledTonalButton(
-                            onClick = onMakeDefaultPeer,
-                            shape = RoundedCornerShape(999.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                                .testTag("device_action_make_default")
-                        ) {
-                            Icon(Icons.Default.Star, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "Make Default",
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-                    }
-
                     OutlinedButton(
                         onClick = { showRenameInput = !showRenameInput },
                         shape = RoundedCornerShape(999.dp),
                         modifier = Modifier
-                            .weight(1f)
+                            .fillMaxWidth()
                             .height(48.dp)
                             .testTag("device_action_rename")
                     ) {
@@ -2120,63 +2116,248 @@ private fun PerDeviceSettingsPage(
 }
 
 /**
- * Dedicated non-scrolling full-screen Dialog hosting [MultiTouchTrackpadSurface]
- * so parent scrollable containers never steal touch gestures.
+ * Dedicated full-screen edge-to-edge Dialog hosting [MultiTouchTrackpadSurface]
+ * with a compact top bar for inline Dark/Light theme switching, Back/Home/Recents/Keyboard, and Exit.
  */
 @Composable
 private fun DedicatedTrackpadDialog(
     displayName: String,
     engineMode: RemoteEngineMode,
+    isHostAccessibilityReady: Boolean = true,
+    appThemeMode: com.omni.bridge.ui.theme.AppThemeMode = com.omni.bridge.ui.theme.AppThemeMode.NIGHT,
+    appFontPreset: com.omni.bridge.ui.theme.AppFontPreset = com.omni.bridge.ui.theme.AppFontPreset.PREMIUM,
+    dynamicColor: Boolean = true,
+    materialPalette: com.omni.bridge.ui.theme.MaterialThemePalette = com.omni.bridge.ui.theme.MaterialThemePalette.COBALT_BRIDGE,
     onSendRemoteInputJson: (String) -> Unit,
+    onRequestHostAccessibility: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
+    val initialDark = com.omni.bridge.ui.theme.resolveUseDarkTheme(appThemeMode)
+    var isPadDark by remember(initialDark) { mutableStateOf(initialDark) }
+    var showKeyboardRow by remember { mutableStateOf(false) }
+    var keyboardDraft by remember { mutableStateOf("") }
+
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
     ) {
-        Surface(
-            modifier = Modifier
-                .fillMaxSize()
-                .testTag("dedicated_trackpad_dialog"),
-            color = MaterialTheme.colorScheme.background
+        com.omni.bridge.ui.theme.BridgeTheme(
+            themeMode = if (isPadDark) com.omni.bridge.ui.theme.AppThemeMode.NIGHT else com.omni.bridge.ui.theme.AppThemeMode.DAY,
+            fontPreset = appFontPreset,
+            dynamicColor = dynamicColor,
+            materialPalette = materialPalette
         ) {
-            Column(
+            val semantic = com.omni.bridge.ui.theme.LocalBridgeSemanticColors.current
+            Surface(
                 modifier = Modifier
                     .fillMaxSize()
-                    .systemBarsPadding()
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                    .testTag("dedicated_trackpad_dialog"),
+                color = MaterialTheme.colorScheme.background
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .systemBarsPadding()
                 ) {
-                    Text(
-                        text = "$displayName · Trackpad",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    IconButton(
-                        onClick = onDismiss,
-                        modifier = Modifier.testTag("dedicated_trackpad_close_button")
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        tonalElevation = 2.dp,
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Close,
-                            contentDescription = "Close Trackpad"
-                        )
-                    }
-                }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(start = 8.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (isHostAccessibilityReady) {
+                                                MaterialTheme.colorScheme.primary
+                                            } else {
+                                                semantic.statusWarning
+                                            }
+                                        )
+                                        .testTag("dedicated_trackpad_accessibility_dot")
+                                )
+                                Text(
+                                    text = displayName,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
 
-                MultiTouchTrackpadSurface(
-                    engineMode = engineMode,
-                    onSendRemoteInputJson = onSendRemoteInputJson,
-                    padHeight = 380.dp,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(
+                                    onClick = { onSendRemoteInputJson("""{"type":"key","key":"back"}""") },
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .testTag("dedicated_trackpad_back")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                        contentDescription = "Back",
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { onSendRemoteInputJson("""{"type":"key","key":"home"}""") },
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .testTag("dedicated_trackpad_home")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Home,
+                                        contentDescription = "Home",
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { onSendRemoteInputJson("""{"type":"key","key":"recents"}""") },
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .testTag("dedicated_trackpad_recents")
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_view_carousel),
+                                        contentDescription = "Recents",
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { showKeyboardRow = !showKeyboardRow },
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .testTag("dedicated_trackpad_keyboard")
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_keyboard),
+                                        contentDescription = "Remote Keyboard",
+                                        tint = if (showKeyboardRow) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { isPadDark = !isPadDark },
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .testTag("dedicated_trackpad_theme_toggle")
+                                ) {
+                                    Icon(
+                                        painter = painterResource(
+                                            if (isPadDark) R.drawable.ic_light_mode else R.drawable.ic_dark_mode
+                                        ),
+                                        contentDescription = if (isPadDark) "Switch Trackpad to Light Mode" else "Switch Trackpad to Dark Mode",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                IconButton(
+                                    onClick = onDismiss,
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .testTag("dedicated_trackpad_close_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Exit Trackpad",
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    AnimatedVisibility(visible = showKeyboardRow) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedTextField(
+                                    value = keyboardDraft,
+                                    onValueChange = { keyboardDraft = it },
+                                    placeholder = { Text("Type text to send...", maxLines = 1) },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("dedicated_trackpad_keyboard_input")
+                                )
+                                Button(
+                                    onClick = {
+                                        val clean = keyboardDraft
+                                        if (clean.isNotEmpty()) {
+                                            val escaped = org.json.JSONObject.quote(clean)
+                                            onSendRemoteInputJson("""{"type":"text","value":$escaped}""")
+                                            keyboardDraft = ""
+                                        }
+                                    },
+                                    enabled = keyboardDraft.isNotEmpty(),
+                                    shape = RoundedCornerShape(999.dp),
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("dedicated_trackpad_keyboard_send")
+                                ) {
+                                    Text("Send", fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+
+                    if (!isHostAccessibilityReady) {
+                        Surface(
+                            onClick = onRequestHostAccessibility,
+                            color = MaterialTheme.colorScheme.tertiaryContainer,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("dedicated_trackpad_accessibility_notice")
+                        ) {
+                            Text(
+                                text = "Tap to request Accessibility Control on $displayName",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                    MultiTouchTrackpadSurface(
+                        engineMode = engineMode,
+                        onSendRemoteInputJson = onSendRemoteInputJson,
+                        fullScreenMode = true,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                    )
+                }
             }
         }
     }

@@ -397,8 +397,8 @@ fun UniversalCastStudioCard(
                                 )
                             }
 
-                            // Direct 1-tap Broadcast Audio button when Audio mode is selected & peers or Temp Broadcast active
-                            if (castState.selectedContentMode == CastContentMode.AUDIO_CAST && !isSenderActive && (connectedPeers.isNotEmpty() || isTempBroadcasting)) {
+                            // Direct 1-tap Broadcast Audio button when Audio mode is selected (auto-starts Temp Nearby if unpaired)
+                            if (castState.selectedContentMode == CastContentMode.AUDIO_CAST && !isSenderActive) {
                                 Button(
                                     onClick = onStartAudioCast,
                                     shape = RoundedCornerShape(16.dp),

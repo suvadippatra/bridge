@@ -151,7 +151,7 @@ class AudioCaptureForegroundService : Service() {
             )
             .setSubText(if (isMicMode) "Live Mic" else "Studio Cast")
             .setSmallIcon(R.drawable.ic_notification_bridge)
-            .setColor(0xFF4F46E5.toInt())
+            .setColor(com.omni.bridge.ui.theme.NotificationThemeResolver.resolveAccentArgb(this))
             .setContentIntent(contentPi)
             .setOngoing(true)
             .addAction(R.drawable.ic_notification_bridge, if (isMicMode) "Stop Live Mic" else "Stop Audio Cast", stopPi)

@@ -84,8 +84,7 @@ private data class MergedPeerDevice(
     val deviceId: String,
     val displayName: String,
     val livePeer: PeerDeviceState?,
-    val savedPeer: SavedPeerRecord?,
-    val isDefault: Boolean
+    val savedPeer: SavedPeerRecord?
 )
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
@@ -109,7 +108,6 @@ fun OverviewScreen(
     onSetTopologyMode: (TopologyMode) -> Unit = {},
     onOpenQrPairing: () -> Unit = {},
     onOpenDeviceWorkspace: (String) -> Unit = {},
-    onMakeDefaultPeer: (String) -> Unit = {},
     onRenamePeer: (String, String) -> Unit = { _, _ -> },
     onDisconnectPeerKeepSaved: (String) -> Unit = {},
     onRemoveSavedPeer: (String) -> Unit = {},
@@ -163,13 +161,10 @@ fun OverviewScreen(
         return
     }
 
-    val mergedDevices = remember(connectedPeers, uiState.savedPeers, uiState.defaultPeerId) {
+    val mergedDevices = remember(connectedPeers, uiState.savedPeers) {
         val byId = LinkedHashMap<String, MergedPeerDevice>()
         connectedPeers.forEach { live ->
             val saved = uiState.savedPeers.firstOrNull { it.deviceId == live.deviceId }
-            val isDefault = live.isDefaultPeer ||
-                saved?.isDefault == true ||
-                (uiState.defaultPeerId.isNotBlank() && uiState.defaultPeerId == live.deviceId)
             val display = live.customAliasName?.takeIf { it.isNotBlank() }
                 ?: saved?.customName?.takeIf { it.isNotBlank() }
                 ?: live.deviceName
@@ -177,26 +172,21 @@ fun OverviewScreen(
                 deviceId = live.deviceId,
                 displayName = display,
                 livePeer = live,
-                savedPeer = saved,
-                isDefault = isDefault
+                savedPeer = saved
             )
         }
         uiState.savedPeers.forEach { saved ->
             if (!byId.containsKey(saved.deviceId)) {
-                val isDefault = saved.isDefault ||
-                    (uiState.defaultPeerId.isNotBlank() && uiState.defaultPeerId == saved.deviceId)
                 byId[saved.deviceId] = MergedPeerDevice(
                     deviceId = saved.deviceId,
                     displayName = saved.customName?.takeIf { it.isNotBlank() } ?: saved.deviceId,
                     livePeer = null,
-                    savedPeer = saved,
-                    isDefault = isDefault
+                    savedPeer = saved
                 )
             }
         }
         byId.values.sortedWith(
-            compareByDescending<MergedPeerDevice> { it.isDefault }
-                .thenByDescending { it.livePeer != null }
+            compareByDescending<MergedPeerDevice> { it.livePeer != null }
                 .thenBy { it.displayName.lowercase() }
         )
     }
@@ -880,26 +870,6 @@ fun OverviewScreen(
 
                     FilledTonalButton(
                         onClick = {
-                            onMakeDefaultPeer(if (activeSheetDevice.isDefault) "" else activeSheetDevice.deviceId)
-                            sheetTargetDevice = null
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("sheet_make_default"),
-                        shape = RoundedCornerShape(999.dp)
-                    ) {
-                        Icon(Icons.Default.Star, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = if (activeSheetDevice.isDefault) "Clear Default" else "Set as Default Device",
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
-
-                    FilledTonalButton(
-                        onClick = {
                             renameDraft = activeSheetDevice.displayName
                             isRenamingInSheet = true
                         },
@@ -940,12 +910,15 @@ fun OverviewScreen(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     val transportOptions = listOf(
-                                        TransportType.BLUETOOTH_RFCOMM to "Bluetooth",
+                                        TransportType.LAN_MDNS to "Wi-Fi",
                                         TransportType.WIFI_DIRECT to "Wi-Fi Direct",
-                                        TransportType.HOTSPOT_AP to "Hotspot"
+                                        TransportType.BLUETOOTH_RFCOMM to "Bluetooth"
                                     )
                                     transportOptions.forEach { (transport, label) ->
-                                        val isSelected = currentTransport == transport
+                                        val isSelected = when (transport) {
+                                            TransportType.LAN_MDNS -> currentTransport == TransportType.LAN_MDNS || currentTransport == TransportType.HOTSPOT_AP
+                                            else -> currentTransport == transport
+                                        }
                                         FilledTonalButton(
                                             onClick = {
                                                 onSwitchPeerTransport(activeSheetDevice.deviceId, transport)
@@ -966,7 +939,7 @@ fun OverviewScreen(
                                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                                             modifier = Modifier
                                                 .weight(1f)
-                                                .height(40.dp)
+                                                .height(44.dp)
                                                 .testTag("sheet_transport_${transport.name.lowercase()}")
                                         ) {
                                             Text(
@@ -1177,12 +1150,21 @@ private fun MergedPeerDeviceCard(
                         )
                     }
 
-                    if (live?.hasSimCard == true) {
+                    if (live?.isMobileDataActive == true || (live?.hasSimCard == true && live.cellularSignalBars > 0)) {
                         Icon(
                             painter = painterResource(R.drawable.ic_signal_cellular_alt),
-                            contentDescription = "SIM Signal",
+                            contentDescription = live.cellularNetworkType.ifBlank { "Cellular" },
                             tint = statusTint,
-                            modifier = Modifier.size(16.dp)
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+
+                    if (live?.isWifiConnected == true) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_wifi),
+                            contentDescription = "Wi-Fi",
+                            tint = statusTint,
+                            modifier = Modifier.size(15.dp)
                         )
                     }
 
@@ -1195,26 +1177,30 @@ private fun MergedPeerDeviceCard(
                         TransportType.NONE -> painterResource(R.drawable.ic_link)
                         null -> painterResource(R.drawable.ic_link_off)
                     }
-                    Icon(
-                        painter = linkIcon,
-                        contentDescription = if (isConnected) "Active Link" else "Offline",
-                        tint = statusTint,
-                        modifier = Modifier.size(16.dp)
-                    )
+                    if (live?.isWifiConnected != true || live.activeTransport == TransportType.BLUETOOTH_RFCOMM) {
+                        Icon(
+                            painter = linkIcon,
+                            contentDescription = if (isConnected) "Active Link" else "Offline",
+                            tint = statusTint,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
 
                     if (live != null && live.batteryPct > 0) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_battery_charging_full),
-                                contentDescription = "Battery",
-                                tint = statusTint,
-                                modifier = Modifier.size(15.dp)
-                            )
+                            if (live.isCharging) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_battery_charging_full),
+                                    contentDescription = "Charging",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
                             Text(
-                                text = "${live.batteryPct}%",
+                                text = if (live.isCharging) "${live.batteryPct}%⚡" else "${live.batteryPct}%",
                                 style = MaterialTheme.typography.labelMedium,
                                 fontFamily = FontFamily.Monospace,
                                 fontWeight = FontWeight.SemiBold,
@@ -1222,6 +1208,18 @@ private fun MergedPeerDeviceCard(
                                 maxLines = 1,
                                 softWrap = false
                             )
+                            if (live.thermalStatus == com.omni.bridge.ThermalStatusLevel.HOT ||
+                                live.thermalStatus == com.omni.bridge.ThermalStatusLevel.CRITICAL
+                            ) {
+                                Text(
+                                    text = "${live.tempCelsius.toInt()}°C",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.error,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
                         }
                     }
                 }

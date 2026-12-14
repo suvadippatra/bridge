@@ -129,6 +129,7 @@ class BluetoothRfcommTransport(
     private val peerKeyToMac = ConcurrentHashMap<String, String>()
     private val manuallySelectedMacs = ConcurrentHashMap.newKeySet<String>()
     private val connectingMacs = ConcurrentHashMap.newKeySet<String>()
+    private val connectingMacStartedAt = ConcurrentHashMap<String, Long>()
     private val liveDeviceHandles = ConcurrentHashMap<String, BluetoothDevice>()
     private val lastSdpFetchMsByMac = ConcurrentHashMap<String, Long>()
     private val liveClassicHitTimestampsMs = ConcurrentHashMap<String, Long>()
@@ -588,6 +589,7 @@ class BluetoothRfcommTransport(
     fun disconnectDevice(macAddress: String) {
         val normalized = macAddress.trim().uppercase()
         connectingMacs.remove(normalized)
+        connectingMacStartedAt.remove(normalized)
         val peerKey = macToPeerKey.remove(normalized) ?: peerKeyToMac.entries
             .firstOrNull { it.key.equals(macAddress, ignoreCase = true) || it.value.equals(normalized, ignoreCase = true) }
             ?.key
@@ -848,7 +850,14 @@ class BluetoothRfcommTransport(
         val mac = device.address.uppercase()
         if (!manualSelection) return
         if (hasMacConnected(mac, maxIdleMs = 10_000L)) return
+        val nowMs = System.currentTimeMillis()
+        val prevStarted = connectingMacStartedAt[mac]
+        if (prevStarted != null && (nowMs - prevStarted) > 28_000L) {
+            connectingMacs.remove(mac)
+            connectingMacStartedAt.remove(mac)
+        }
         if (!connectingMacs.add(mac)) return
+        connectingMacStartedAt[mac] = nowMs
 
         updateDeviceConnectionStatus(mac, BtConnectionStatus.CONNECTING)
         val initialPeerKey = macToPeerKey[mac] ?: "bt-$mac"
@@ -940,6 +949,10 @@ class BluetoothRfcommTransport(
                             ?: runCatching { bluetoothAdapter?.getRemoteDevice(classicMac) }.getOrNull()
                         dialTargetHandle = classicHandle
                         if (classicHandle != null) {
+                            if (hasScanPermission() && runCatching { bluetoothAdapter?.isDiscovering == true }.getOrDefault(false)) {
+                                runCatching { bluetoothAdapter?.cancelDiscovery() }
+                                kotlinx.coroutines.delay(200L)
+                            }
                             // Stage 1: Insecure RFCOMM SDP lookup
                             sock = tryConnectSocketWithTimeout(
                                 createSocket = { classicHandle.createInsecureRfcommSocketToServiceRecord(CONTROL_UUID) },
@@ -1037,7 +1050,11 @@ class BluetoothRfcommTransport(
                 }
             } finally {
                 connectingMacs.remove(mac)
-                trackedClassicMac?.let { connectingMacs.remove(it) }
+                connectingMacStartedAt.remove(mac)
+                trackedClassicMac?.let {
+                    connectingMacs.remove(it)
+                    connectingMacStartedAt.remove(it)
+                }
                 if (!hasMacConnected(mac) && (resolvedClassicMac.isBlank() || !hasMacConnected(resolvedClassicMac))) {
                     updateDeviceConnectionStatus(mac, BtConnectionStatus.DISCONNECTED)
                 }

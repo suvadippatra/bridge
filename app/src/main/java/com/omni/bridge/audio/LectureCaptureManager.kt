@@ -509,6 +509,7 @@ class LectureCaptureManager(
         }
         val notification = NotificationCompat.Builder(appContext, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setColor(com.omni.bridge.ui.theme.NotificationThemeResolver.resolveAccentArgb(appContext))
             .setContentTitle(title)
             .setContentText(body)
             .setOngoing(true)

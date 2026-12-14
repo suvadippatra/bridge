@@ -156,9 +156,10 @@ object MirroredNotificationPoster {
         }.getOrDefault(true)
         val eventTimestamp = packet.timestamp.takeIf { it > 0L } ?: System.currentTimeMillis()
 
+        val accentColor = com.omni.bridge.ui.theme.NotificationThemeResolver.resolveAccentArgb(appContext)
         val builder = NotificationCompat.Builder(appContext, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification_bridge)
-            .setColor(0xFF4F46E5.toInt())
+            .setColor(accentColor)
             .setContentTitle(packet.title.ifBlank { appLabel })
             .setContentText(packet.text)
             .setSubText(subText)
@@ -184,7 +185,7 @@ object MirroredNotificationPoster {
         if (lockScreenPrivacyPrivate) {
             val publicVersion = NotificationCompat.Builder(appContext, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_notification_bridge)
-                .setColor(0xFF4F46E5.toInt())
+                .setColor(accentColor)
                 .setContentTitle(appLabel)
                 .setContentText("New mirrored notification")
                 .setSubText(deviceBadge)
@@ -317,7 +318,7 @@ object MirroredNotificationPoster {
         }
         val confirmed = NotificationCompat.Builder(appContext, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification_bridge)
-            .setColor(0xFF16A34A.toInt())
+            .setColor(com.omni.bridge.ui.theme.NotificationThemeResolver.resolveSuccessAccentArgb(appContext))
             .setContentTitle(title.ifBlank { "Reply Sent" })
             .setContentText("✓ Sent via $viaDeviceName: $replyText")
             .setSubText("Bridge")
@@ -373,7 +374,7 @@ object MirroredNotificationPoster {
         }
         val summary = NotificationCompat.Builder(appContext, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification_bridge)
-            .setColor(0xFF4F46E5.toInt())
+            .setColor(com.omni.bridge.ui.theme.NotificationThemeResolver.resolveAccentArgb(appContext))
             .setContentTitle("${samePkgEntries.size} alerts from $appLabel")
             .setContentText(samePkgEntries.last().text)
             .setSubText(subText)
@@ -387,6 +388,91 @@ object MirroredNotificationPoster {
             .build()
         runCatching {
             NotificationManagerCompat.from(appContext).notify(summaryId, summary)
+        }
+    }
+
+    private fun remoteActionNotificationId(requestId: String): Int {
+        val hash = requestId.hashCode()
+        val positive = if (hash == Int.MIN_VALUE) 0 else abs(hash)
+        return 92_000 + (positive % 5_000)
+    }
+
+    fun postRemoteActionRequestNotification(
+        context: Context,
+        request: com.omni.bridge.transport.IncomingRemoteActionRequest
+    ) {
+        val appContext = context.applicationContext
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) return
+        }
+        ensureChannel(appContext)
+        val notifId = remoteActionNotificationId(request.requestId)
+        val title = com.omni.bridge.transport.RemoteActionCoordinator.actionLabel(request.actionType)
+        val body = "${request.senderDeviceName}: ${request.reason.ifBlank { "Allow $title?" }}"
+        val accentColor = com.omni.bridge.ui.theme.NotificationThemeResolver.resolveAccentArgb(appContext)
+
+        val openAppIntent = Intent(appContext, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val contentPi = PendingIntent.getActivity(
+            appContext,
+            notifId,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val grantIntent = Intent(appContext, HybridTransportService::class.java).apply {
+            action = HybridTransportService.ACTION_REMOTE_ACTION_GRANT
+            putExtra(HybridTransportService.EXTRA_REMOTE_ACTION_REQUEST_ID, request.requestId)
+        }
+        val grantPi = PendingIntent.getService(
+            appContext,
+            notifId + 1,
+            grantIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val denyIntent = Intent(appContext, HybridTransportService::class.java).apply {
+            action = HybridTransportService.ACTION_REMOTE_ACTION_DENY
+            putExtra(HybridTransportService.EXTRA_REMOTE_ACTION_REQUEST_ID, request.requestId)
+        }
+        val denyPi = PendingIntent.getService(
+            appContext,
+            notifId + 2,
+            denyIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val notification = NotificationCompat.Builder(appContext, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification_bridge)
+            .setColor(accentColor)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setSubText(request.senderDeviceName)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_RECOMMENDATION)
+            .setLocalOnly(true)
+            .setAutoCancel(true)
+            .setContentIntent(contentPi)
+            .addAction(R.drawable.ic_notification_bridge, "Allow", grantPi)
+            .addAction(R.drawable.ic_notification_bridge, "Deny", denyPi)
+            .build()
+
+        runCatching {
+            NotificationManagerCompat.from(appContext).notify(notifId, notification)
+        }
+    }
+
+    fun cancelRemoteActionRequestNotification(context: Context, requestId: String) {
+        if (requestId.isBlank()) return
+        runCatching {
+            NotificationManagerCompat.from(context.applicationContext)
+                .cancel(remoteActionNotificationId(requestId))
         }
     }
 }

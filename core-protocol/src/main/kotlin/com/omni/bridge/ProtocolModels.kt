@@ -111,6 +111,41 @@ enum class AudioEqPreset(val label: String) {
 }
 
 /**
+ * Audio Share transmission mode selectable on all Android versions.
+ * Automatically defaults to [BLUETOOTH_SPEAKER] on Android 8 / 9 (API 26-28)
+ * where AudioPlaybackCaptureConfiguration is unavailable.
+ */
+@Serializable
+enum class AudioShareMode(val label: String) {
+    SYSTEM_AUDIO("System Audio"),
+    BLUETOOTH_SPEAKER("Bluetooth Speaker")
+}
+
+/**
+ * Authentic thermal status level derived from OS PowerManager thermal API and battery temperature.
+ */
+@Serializable
+enum class ThermalStatusLevel(val label: String) {
+    NORMAL("Normal"),
+    WARM("Warm"),
+    HOT("Hot"),
+    CRITICAL("Overheating")
+}
+
+/**
+ * Standardized cross-device remote action types for silent peer-to-peer prompting.
+ */
+@Serializable
+enum class RemoteActionType(val label: String) {
+    STORAGE_PERMISSION("Storage Permission"),
+    REMOTE_HOTSPOT("Hotspot Sharing"),
+    NOTIFICATION_ACCESS("Notification Access"),
+    ACCESSIBILITY_SERVICE("Remote Touch Control"),
+    CAST_CONSENT("Screen Cast Consent"),
+    UNSAVED_PEER_UPLOAD("Incoming File Approval")
+}
+
+/**
  * Per-device volume, channel assignment, and mute configuration within a Studio group.
  */
 @Serializable
@@ -189,6 +224,7 @@ data class PeerCapabilityMatrix(
     val hasSmsPermissions: Boolean = false,
     val hasStoragePermission: Boolean = false,
     val hasNotificationAccess: Boolean = false,
+    val hasAccessibilityControl: Boolean = false,
     val sessionAuthToken: String = "",
     val supports5Ghz: Boolean = false,
     val androidSdkVersion: Int = 26,
@@ -256,7 +292,11 @@ data class PeerDeviceState(
     val hasLiveTelemetry: Boolean = false,
     val connectionLifecycleState: ConnectionLifecycleState = ConnectionLifecycleState.CONNECTED,
     val trustTier: PeerTrustTier = PeerTrustTier.OWNER_TRUSTED,
-    val groupId: String? = null
+    val groupId: String? = null,
+    val isWifiConnected: Boolean = false,
+    val isMobileDataActive: Boolean = false,
+    val isBluetoothActive: Boolean = false,
+    val thermalStatus: ThermalStatusLevel = ThermalStatusLevel.NORMAL
 )
 
 /**
@@ -1199,6 +1239,76 @@ sealed interface ControlPacket {
         val action: String,
         val useFrontCamera: Boolean = false,
         val flashEnabled: Boolean = false,
+        val timestampMs: Long = System.currentTimeMillis()
+    ) : ControlPacket
+
+    /**
+     * Bidirectional instant transport switch request/ack sent over whichever link is currently active.
+     * Any device (Host, Receiver, or Simultaneous) can request an immediate upgrade to Same-Wi-Fi LAN
+     * or Wi-Fi Direct, or a clean switch back down to low-power Bluetooth without dropping the session.
+     */
+    @Serializable
+    @SerialName("transport_switch_command")
+    data class TransportSwitchCommand(
+        val requesterDeviceId: String,
+        val requesterDeviceName: String = "",
+        val targetTransport: TransportType,
+        val requesterLanIp: String = "",
+        val requesterTcpPort: Int = 45455,
+        val requesterHttpPort: Int = 45457,
+        val preferWifiDirect: Boolean = false,
+        val reason: String = "",
+        val timestampMs: Long = System.currentTimeMillis()
+    ) : ControlPacket
+
+    /**
+     * Silent cross-device action request sent over the active BT/Wi-Fi control spine so the receiving
+     * phone prompts its user (in-app dialog if foreground, themed notification if backgrounded) to grant
+     * storage permission, enable hotspot, enable Accessibility Service, or accept a cast/upload.
+     */
+    @Serializable
+    @SerialName("remote_action_request")
+    data class RemoteActionRequestPacket(
+        val requestId: String = "ract-${System.nanoTime()}",
+        val requesterDeviceId: String,
+        val requesterName: String = "",
+        val actionType: RemoteActionType,
+        val detailMessage: String = "",
+        val targetPath: String = "",
+        val timestampMs: Long = System.currentTimeMillis()
+    ) : ControlPacket
+
+    /**
+     * Encrypted acknowledgment returned after the user grants or denies a [RemoteActionRequestPacket].
+     * Allows the requester to automatically retry the blocked operation (e.g., browse remote files).
+     */
+    @Serializable
+    @SerialName("remote_action_response")
+    data class RemoteActionResponsePacket(
+        val requestId: String,
+        val responderDeviceId: String,
+        val responderName: String = "",
+        val actionType: RemoteActionType,
+        val granted: Boolean,
+        val message: String = "",
+        val targetPath: String = "",
+        val timestampMs: Long = System.currentTimeMillis()
+    ) : ControlPacket
+
+    /**
+     * Explicit completion ACK sent by the receiver once a Chat file auto-download finishes over Wi-Fi,
+     * allowing both endpoints to release their CHAT_FILE_TRANSFER lease and immediately return to their
+     * initial transport mode (e.g., low-power Bluetooth) while stopping Wi-Fi Direct discovery.
+     */
+    @Serializable
+    @SerialName("chat_transfer_complete_ack")
+    data class ChatTransferCompleteAckPacket(
+        val messageId: String,
+        val senderDeviceId: String,
+        val receiverDeviceId: String,
+        val fileName: String = "",
+        val savedLocally: Boolean = true,
+        val initialTransportMode: TransportType = TransportType.BLUETOOTH_RFCOMM,
         val timestampMs: Long = System.currentTimeMillis()
     ) : ControlPacket
 }

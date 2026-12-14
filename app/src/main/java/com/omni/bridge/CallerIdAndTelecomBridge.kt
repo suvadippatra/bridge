@@ -1461,7 +1461,10 @@ class CallerIdAndTelecomBridge(
 
             val builder = androidx.core.app.NotificationCompat.Builder(context, channelId)
                 .setSmallIcon(R.drawable.ic_notification_bridge)
-                .setColor(if (isRinging) 0xFF16A34A.toInt() else 0xFF4F46E5.toInt())
+                .setColor(
+                    if (isRinging) com.omni.bridge.ui.theme.NotificationThemeResolver.resolveSuccessAccentArgb(context)
+                    else com.omni.bridge.ui.theme.NotificationThemeResolver.resolveAccentArgb(context)
+                )
                 .setPriority(androidx.core.app.NotificationCompat.PRIORITY_HIGH)
                 .setCategory(androidx.core.app.NotificationCompat.CATEGORY_CALL)
                 .setVisibility(androidx.core.app.NotificationCompat.VISIBILITY_PUBLIC)

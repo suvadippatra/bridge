@@ -3,6 +3,7 @@ package com.omni.bridge.ui
 import com.omni.bridge.R
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.res.painterResource
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -15,6 +16,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -41,6 +43,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -52,6 +55,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -336,6 +340,43 @@ fun MinimalContactEditorDialog(
 }
 
 /**
+ * Coalesces high-frequency pointer deltas into smooth ~60fps (~16ms) bursts so TCP/Bluetooth
+ * transport sockets stay responsive without packet backlog.
+ */
+class TouchpadDeltaCoalescer(
+    private val intervalMs: Long = 16L
+) {
+    private var pendingDx: Float = 0f
+    private var pendingDy: Float = 0f
+    private var lastEmitMs: Long = 0L
+
+    fun accumulate(dx: Float, dy: Float, nowMs: Long): Pair<Float, Float>? {
+        pendingDx += dx
+        pendingDy += dy
+        if (pendingDx == 0f && pendingDy == 0f) return null
+        if (lastEmitMs == 0L || nowMs - lastEmitMs >= intervalMs) {
+            return flush(nowMs)
+        }
+        return null
+    }
+
+    fun flush(nowMs: Long = lastEmitMs): Pair<Float, Float>? {
+        if (pendingDx == 0f && pendingDy == 0f) return null
+        val out = pendingDx to pendingDy
+        pendingDx = 0f
+        pendingDy = 0f
+        lastEmitMs = nowMs
+        return out
+    }
+
+    fun reset() {
+        pendingDx = 0f
+        pendingDy = 0f
+        lastEmitMs = 0L
+    }
+}
+
+/**
  * Dedicated non-scrolling 1/2/3-finger Multi-Touch Trackpad surface for remote device control,
  * with an optional Direct-Touch toggle for absolute normalized pointer streaming.
  *
@@ -349,23 +390,50 @@ fun MultiTouchTrackpadSurface(
     modifier: Modifier = Modifier,
     initialDirectTouchMode: Boolean = false,
     showDirectTouchToggle: Boolean = true,
-    padHeight: Dp = 190.dp
+    padHeight: Dp = 190.dp,
+    fullScreenMode: Boolean = false
 ) {
     var padSize by remember { mutableStateOf(IntSize(1, 1)) }
     var isDirectTouchMode by remember(initialDirectTouchMode) { mutableStateOf(initialDirectTouchMode) }
+    var isPhysicalLeftHeld by remember { mutableStateOf(false) }
     var gestureHint by remember { mutableStateOf<String?>(null) }
+    var activePointerPos by remember { mutableStateOf<Offset?>(null) }
     var lastPrimaryTapUpMs by remember { mutableLongStateOf(0L) }
+    val density = LocalDensity.current.density.coerceAtLeast(1f)
     val recognizer = remember { TouchpadGestureRecognizer() }
+    val deltaCoalescer = remember { TouchpadDeltaCoalescer(intervalMs = 12L) }
+    val dotGridColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.09f)
+    val rippleHaloColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
+    val rippleCoreColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+
+    DisposableEffect(isDirectTouchMode) {
+        if (!isDirectTouchMode) {
+            onSendRemoteInputJson("""{"type":"cursor_wake"}""")
+        }
+        onDispose {
+            if (!isDirectTouchMode) {
+                if (isPhysicalLeftHeld) {
+                    onSendRemoteInputJson("""{"type":"cursor_drag","action":"end"}""")
+                }
+                onSendRemoteInputJson("""{"type":"cursor_hide"}""")
+            }
+        }
+    }
 
     Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(MaterialTheme.colorScheme.surfaceContainerLow)
-            .border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        modifier = if (fullScreenMode) {
+            modifier.fillMaxSize()
+        } else {
+            modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                .border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+                .padding(12.dp)
+        },
+        verticalArrangement = Arrangement.spacedBy(if (fullScreenMode) 0.dp else 10.dp)
     ) {
+        if (!fullScreenMode) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -424,20 +492,32 @@ fun MultiTouchTrackpadSurface(
                 }
             }
         }
+        }
 
-        Box(
-            modifier = Modifier
+        val surfaceModifier = if (fullScreenMode) {
+            Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+        } else {
+            Modifier
                 .fillMaxWidth()
                 .height(padHeight)
                 .clip(RoundedCornerShape(14.dp))
                 .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                 .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(14.dp))
+        }
+
+        Box(
+            modifier = surfaceModifier
                 .onSizeChanged { padSize = it }
                 .testTag("multi_touch_trackpad_surface")
                 .pointerInput(isDirectTouchMode) {
                     awaitEachGesture {
                         val firstDown = awaitFirstDown(requireUnconsumed = false)
                         firstDown.consume()
+                        activePointerPos = firstDown.position
+                        deltaCoalescer.reset()
 
                         if (isDirectTouchMode) {
                             val w = padSize.width.coerceAtLeast(1).toFloat()
@@ -457,6 +537,7 @@ fun MultiTouchTrackpadSurface(
                                 val curX = (change.position.x / w).coerceIn(0f, 1f)
                                 val curY = (change.position.y / h).coerceIn(0f, 1f)
                                 if (change.pressed) {
+                                    activePointerPos = change.position
                                     if (abs(curX - lastX) > 0.008f || abs(curY - lastY) > 0.008f) {
                                         lastX = curX
                                         lastY = curY
@@ -465,11 +546,13 @@ fun MultiTouchTrackpadSurface(
                                     }
                                 } else {
                                     isPressed = false
+                                    activePointerPos = null
                                     gestureHint = null
                                     onSendRemoteInputJson("""{"type":"touch","action":"up","x":$curX,"y":$curY}""")
                                 }
                             }
                         } else {
+                            recognizer.resetAccumulators()
                             val downTimeMs = System.currentTimeMillis()
                             var lastEventTimeMs = downTimeMs
                             var maxPointerCount = 1
@@ -487,6 +570,8 @@ fun MultiTouchTrackpadSurface(
                             var activePinch = false
                             var prevTwoFingerCentroid: Offset? = null
                             var prevPinchSpan = 0f
+                            var scrollVxDpPerSec = 0f
+                            var scrollVyDpPerSec = 0f
 
                             var prevThreeFingerCentroid: Offset? = null
                             var threeFingerTotalDx = 0f
@@ -578,12 +663,18 @@ fun MultiTouchTrackpadSurface(
                                             } else if (!activePinch) {
                                                 val scrollAction = recognizer.classifyTwoFingerScroll(cdx, cdy)
                                                 if (scrollAction != null) {
+                                                    val sDxDp = scrollAction.dx / density
+                                                    val sDyDp = scrollAction.dy / density
+                                                    val instVx = (cdx / density) / (dtMs / 1000f)
+                                                    val instVy = (cdy / density) / (dtMs / 1000f)
+                                                    scrollVxDpPerSec = scrollVxDpPerSec * 0.45f + instVx * 0.55f
+                                                    scrollVyDpPerSec = scrollVyDpPerSec * 0.45f + instVy * 0.55f
                                                     if (!activeScroll) {
                                                         activeScroll = true
-                                                        onSendRemoteInputJson("""{"type":"trackpad_scroll","action":"start","dx":0,"dy":0}""")
+                                                        onSendRemoteInputJson("""{"type":"trackpad_scroll","action":"start","dx":0,"dy":0,"dxDp":0,"dyDp":0}""")
                                                     }
                                                     gestureHint = "2F Scroll"
-                                                    onSendRemoteInputJson("""{"type":"trackpad_scroll","action":"move","dx":${scrollAction.dx},"dy":${scrollAction.dy}}""")
+                                                    onSendRemoteInputJson("""{"type":"trackpad_scroll","action":"move","dx":${scrollAction.dx},"dy":${scrollAction.dy},"dxDp":$sDxDp,"dyDp":$sDyDp}""")
                                                 }
                                             }
                                         }
@@ -593,19 +684,27 @@ fun MultiTouchTrackpadSurface(
 
                                     pressed.size == 1 && maxPointerCount == 1 -> {
                                         val curPos = pressed[0].position
+                                        activePointerPos = curPos
                                         val rawDx = curPos.x - prevSinglePos.x
                                         val rawDy = curPos.y - prevSinglePos.y
                                         totalSingleTravelPx += hypot(rawDx.toDouble(), rawDy.toDouble()).toFloat()
                                         prevSinglePos = curPos
 
-                                        val delta = recognizer.computeAcceleratedDelta(rawDx, rawDy, dtMs)
-                                        if (delta.x != 0f || delta.y != 0f) {
-                                            if (isDoubleTapDragging) {
-                                                gestureHint = "Dragging"
-                                                onSendRemoteInputJson("""{"type":"cursor_drag","action":"move","dx":${delta.x},"dy":${delta.y}}""")
-                                            } else {
-                                                gestureHint = "Cursor"
-                                                onSendRemoteInputJson("""{"type":"cursor_move","dx":${delta.x},"dy":${delta.y}}""")
+                                        val deltaDp = recognizer.computeAcceleratedDeltaDp(rawDx / density, rawDy / density, dtMs)
+                                        if (deltaDp.x != 0f || deltaDp.y != 0f) {
+                                            val batched = deltaCoalescer.accumulate(deltaDp.x, deltaDp.y, nowMs)
+                                            if (batched != null) {
+                                                val bDxDp = batched.first
+                                                val bDyDp = batched.second
+                                                val bDxPx = bDxDp * density
+                                                val bDyPx = bDyDp * density
+                                                if (isDoubleTapDragging || isPhysicalLeftHeld) {
+                                                    gestureHint = "Dragging"
+                                                    onSendRemoteInputJson("""{"type":"cursor_drag","action":"move","dx":$bDxPx,"dy":$bDyPx,"dxDp":$bDxDp,"dyDp":$bDyDp}""")
+                                                } else {
+                                                    gestureHint = "Cursor"
+                                                    onSendRemoteInputJson("""{"type":"cursor_move","dx":$bDxPx,"dy":$bDyPx,"dxDp":$bDxDp,"dyDp":$bDyDp}""")
+                                                }
                                             }
                                         }
                                     }
@@ -614,6 +713,16 @@ fun MultiTouchTrackpadSurface(
 
                             val upTimeMs = System.currentTimeMillis()
                             val elapsedMs = (upTimeMs - downTimeMs).coerceAtLeast(1L)
+                            deltaCoalescer.flush(upTimeMs)?.let { (fdxDp, fdyDp) ->
+                                val fdxPx = fdxDp * density
+                                val fdyPx = fdyDp * density
+                                if (isDoubleTapDragging || isPhysicalLeftHeld) {
+                                    onSendRemoteInputJson("""{"type":"cursor_drag","action":"move","dx":$fdxPx,"dy":$fdyPx,"dxDp":$fdxDp,"dyDp":$fdyDp}""")
+                                } else if (maxPointerCount == 1 && !activePinch && !activeScroll) {
+                                    onSendRemoteInputJson("""{"type":"cursor_move","dx":$fdxPx,"dy":$fdyPx,"dxDp":$fdxDp,"dyDp":$fdyDp}""")
+                                }
+                            }
+                            activePointerPos = null
 
                             if (isDoubleTapDragging) {
                                 onSendRemoteInputJson("""{"type":"cursor_drag","action":"end"}""")
@@ -622,10 +731,13 @@ fun MultiTouchTrackpadSurface(
                                 onSendRemoteInputJson("""{"type":"pinch","action":"end","scale":1.0}""")
                             }
                             if (activeScroll) {
-                                onSendRemoteInputJson("""{"type":"trackpad_scroll","action":"end","dx":0,"dy":0}""")
+                                onSendRemoteInputJson("""{"type":"trackpad_scroll","action":"end","dx":0,"dy":0,"dxDp":0,"dyDp":0}""")
+                                recognizer.computeScrollFlingDelta(scrollVxDpPerSec, scrollVyDpPerSec)?.let { fling ->
+                                    onSendRemoteInputJson("""{"type":"trackpad_fling","dxDp":${fling.x},"dyDp":${fling.y}}""")
+                                }
                             }
 
-                            if (!activePinch && !activeScroll && !isDoubleTapDragging) {
+                            if (!activePinch && !activeScroll && !isDoubleTapDragging && !isPhysicalLeftHeld) {
                                 when {
                                     maxPointerCount == 2 -> {
                                         if (recognizer.classifyTwoFingerTap(elapsedMs, maxTwoFingerTravelPx) != null) {
@@ -652,19 +764,156 @@ fun MultiTouchTrackpadSurface(
                 },
             contentAlignment = Alignment.Center
         ) {
-            Text(
-                text = gestureHint ?: if (isDirectTouchMode) {
-                    "Direct Touch Stream (1:1)"
-                } else {
-                    "1F Cursor · 2F Scroll/Pinch · 3F Nav"
-                },
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                softWrap = false,
-                overflow = TextOverflow.Ellipsis
-            )
+            if (fullScreenMode) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val stepPx = 28.dp.toPx()
+                    val dotRadius = 1.3.dp.toPx()
+                    var y = stepPx * 0.5f
+                    while (y < size.height) {
+                        var x = stepPx * 0.5f
+                        while (x < size.width) {
+                            drawCircle(
+                                color = dotGridColor,
+                                radius = dotRadius,
+                                center = Offset(x, y)
+                            )
+                            x += stepPx
+                        }
+                        y += stepPx
+                    }
+                    activePointerPos?.let { pos ->
+                        drawCircle(
+                            color = rippleHaloColor,
+                            radius = 30.dp.toPx(),
+                            center = pos
+                        )
+                        drawCircle(
+                            color = rippleCoreColor,
+                            radius = 7.dp.toPx(),
+                            center = pos
+                        )
+                    }
+                }
+                gestureHint?.let { activeHint ->
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.88f),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 18.dp)
+                    ) {
+                        Text(
+                            text = activeHint,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+            } else {
+                Text(
+                    text = gestureHint ?: if (isDirectTouchMode) {
+                        "Direct Touch Stream (1:1)"
+                    } else {
+                        "1F Cursor · 2F Scroll/Pinch · 3F Nav"
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
+
+        // Physical laptop-style Left / Right click split bar (Left press-and-hold supports drag)
+        if (!isDirectTouchMode) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .padding(horizontal = if (fullScreenMode) 12.dp else 0.dp, vertical = if (fullScreenMode) 4.dp else 0.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .testTag("trackpad_left_click_button")
+                        .pointerInput(Unit) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                down.consume()
+                                val downAt = System.currentTimeMillis()
+                                isPhysicalLeftHeld = true
+                                var dragStarted = false
+                                var pressed = true
+                                while (pressed) {
+                                    val ev = awaitPointerEvent()
+                                    ev.changes.forEach { it.consume() }
+                                    val stillDown = ev.changes.any { it.pressed }
+                                    if (!dragStarted && (System.currentTimeMillis() - downAt) >= 180L && stillDown) {
+                                        dragStarted = true
+                                        gestureHint = "Drag Hold"
+                                        onSendRemoteInputJson("""{"type":"cursor_drag","action":"start"}""")
+                                    }
+                                    if (!stillDown) {
+                                        pressed = false
+                                    }
+                                }
+                                isPhysicalLeftHeld = false
+                                if (dragStarted) {
+                                    onSendRemoteInputJson("""{"type":"cursor_drag","action":"end"}""")
+                                    gestureHint = null
+                                } else {
+                                    onSendRemoteInputJson("""{"type":"cursor_click","button":"left"}""")
+                                }
+                            }
+                        },
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (isPhysicalLeftHeld) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                    tonalElevation = 1.dp
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = if (isPhysicalLeftHeld) "Drag Hold" else "Left Click",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = if (isPhysicalLeftHeld) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+                Surface(
+                    onClick = { onSendRemoteInputJson("""{"type":"cursor_click","button":"right"}""") },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("trackpad_right_click_button"),
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    tonalElevation = 1.dp
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = "Right Click",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            }
+        }
+
+        if (!fullScreenMode) {
 
         // Single-line horizontal navigation bar for global keys
         Row(
@@ -701,6 +950,7 @@ fun MultiTouchTrackpadSurface(
                     )
                 }
             }
+        }
         }
     }
 }
