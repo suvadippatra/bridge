@@ -15,10 +15,13 @@ import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.Process
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.omni.bridge.data.buildBridgeServiceNotificationText
+import com.omni.bridge.network.CompanionInternetVpnService
+import com.omni.bridge.service.AudioCaptureForegroundService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -95,6 +98,8 @@ class HybridTransportService : Service() {
 
     private var isInForeground = false
     private var lastForegroundServiceTypeMask = 0
+    @Volatile
+    private var isShuttingDown = false
 
     private fun ensureRouterStarted(intent: Intent?) {
         if (!router.health.value.isStarted) {
@@ -126,7 +131,7 @@ class HybridTransportService : Service() {
         }
 
         val action = intent.action
-        if (action != ACTION_STOP) {
+        if (action != ACTION_STOP && action != ACTION_SHUTDOWN_APP) {
             if (!isInForeground) {
                 startForegroundWithType(buildNotification(title = "Bridge", statusText = "Standby"))
                 isInForeground = true
@@ -143,6 +148,11 @@ class HybridTransportService : Service() {
                 }
                 getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
                 stopSelf()
+                return START_NOT_STICKY
+            }
+
+            ACTION_SHUTDOWN_APP -> {
+                performCompleteAppShutdown()
                 return START_NOT_STICKY
             }
 
@@ -288,6 +298,7 @@ class HybridTransportService : Service() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
+        if (isShuttingDown) return
         val shouldKeepAlive = router.peers.value.isNotEmpty() ||
             router.health.value.isBackpackMode ||
             (router.settingsStore.backgroundAutoReconnectDefault.value &&
@@ -299,6 +310,34 @@ class HybridTransportService : Service() {
                 backpackMode = router.health.value.isBackpackMode
             )
         }
+    }
+
+    private fun performCompleteAppShutdown() {
+        isShuttingDown = true
+        runCatching { stopTransportEngine() }
+        runCatching { AudioCaptureForegroundService.stop(applicationContext) }
+        runCatching {
+            applicationContext.stopService(Intent(applicationContext, CompanionInternetVpnService::class.java))
+        }
+        if (isInForeground) {
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            isInForeground = false
+        }
+        runCatching {
+            getSystemService(NotificationManager::class.java)?.cancelAll()
+        }
+        runCatching {
+            sendBroadcast(
+                Intent(MainActivity.ACTION_FINISH_FOR_SHUTDOWN).apply {
+                    setPackage(packageName)
+                }
+            )
+        }
+        stopSelf()
+        Thread {
+            runCatching { Thread.sleep(220L) }
+            Process.killProcess(Process.myPid())
+        }.start()
     }
 
     override fun onBind(intent: Intent?): IBinder {
@@ -991,13 +1030,13 @@ class HybridTransportService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val stopIntent = Intent(this, HybridTransportService::class.java).apply {
-            action = ACTION_STOP
+        val shutDownIntent = Intent(this, HybridTransportService::class.java).apply {
+            action = ACTION_SHUTDOWN_APP
         }
-        val stopPendingIntent = PendingIntent.getService(
+        val shutDownPendingIntent = PendingIntent.getService(
             this,
-            2,
-            stopIntent,
+            4,
+            shutDownIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
@@ -1033,7 +1072,7 @@ class HybridTransportService : Service() {
                 add(NotificationCompat.Action(R.drawable.ic_notification_bridge, "Switch to Wi-Fi", boostPendingIntent))
             }
             add(NotificationCompat.Action(R.drawable.ic_notification_bridge, "Quick Share", quickSharePendingIntent))
-            add(NotificationCompat.Action(R.drawable.ic_notification_bridge, "Disconnect", stopPendingIntent))
+            add(NotificationCompat.Action(R.drawable.ic_notification_bridge, "Shut Down", shutDownPendingIntent))
         }.take(MAX_NOTIFICATION_ACTIONS)
         actions.forEach { builder.addAction(it) }
 
@@ -1062,6 +1101,7 @@ class HybridTransportService : Service() {
 
         const val ACTION_START = "com.omni.bridge.action.START_HYBRID_TRANSPORT"
         const val ACTION_STOP = "com.omni.bridge.action.STOP_HYBRID_TRANSPORT"
+        const val ACTION_SHUTDOWN_APP = "com.omni.bridge.action.SHUTDOWN_APP"
         const val ACTION_LEAVE_STUDIO_GROUP = "com.omni.bridge.action.LEAVE_STUDIO_GROUP"
         const val ACTION_MUTE_STUDIO_GROUP = "com.omni.bridge.action.MUTE_STUDIO_GROUP"
         const val ACTION_TOGGLE_STUDIO_PLAYBACK = "com.omni.bridge.action.TOGGLE_STUDIO_PLAYBACK"
@@ -1194,6 +1234,38 @@ class HybridTransportService : Service() {
             safeRunLogged("StopService", category = AppErrorCategory.TRANSPORT) {
                 context.startService(intent)
             }
+        }
+
+        fun shutDownApp(context: Context) {
+            val appCtx = context.applicationContext
+            if (_isServiceRunning.value || activeRouter != null) {
+                val intent = Intent(appCtx, HybridTransportService::class.java).apply {
+                    action = ACTION_SHUTDOWN_APP
+                }
+                val dispatched = safeRunLogged("ShutDownAppService", category = AppErrorCategory.SYSTEM) {
+                    appCtx.startService(intent)
+                    true
+                } ?: false
+                if (dispatched) return
+            }
+            runCatching { AudioCaptureForegroundService.stop(appCtx) }
+            runCatching {
+                appCtx.stopService(Intent(appCtx, CompanionInternetVpnService::class.java))
+            }
+            runCatching {
+                appCtx.getSystemService(NotificationManager::class.java)?.cancelAll()
+            }
+            runCatching {
+                appCtx.sendBroadcast(
+                    Intent(MainActivity.ACTION_FINISH_FOR_SHUTDOWN).apply {
+                        setPackage(appCtx.packageName)
+                    }
+                )
+            }
+            Thread {
+                runCatching { Thread.sleep(220L) }
+                Process.killProcess(Process.myPid())
+            }.start()
         }
     }
 }

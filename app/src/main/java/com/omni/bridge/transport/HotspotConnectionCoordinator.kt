@@ -15,7 +15,9 @@ import com.omni.bridge.network.BluetoothPanController
 import com.omni.bridge.network.InternetShareProxyServer
 import com.omni.bridge.network.TetheringAutoOffWatchdog
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 enum class SingleRadioLadderStep {
     SAME_ROUTER_LAN,
@@ -60,65 +62,75 @@ class HotspotConnectionCoordinator(
     @Volatile
     private var savedWifiStaNetworkIdForBurst: Int = -1
 
+    private val isEscalatingHotspot = AtomicBoolean(false)
+
     fun escalateToSystemHotspot(
         preferredBand: HotspotBand = HotspotBand.BAND_5GHZ,
         targetPeerKey: String? = null,
         requireClientJoin: Boolean = false,
         onClientJoined: (() -> Unit)? = null
     ) {
-        scope.launch {
-            refreshHealthAction("Activating Remote Hotspot & Internet Sharing Proxy...")
-            if (!lanTransport.isRunning) lanTransport.start(healthStateReader().isHubRole)
-            ensureFileServerStartedAction()
-            // Ensure InternetShareProxyServer (45458 / 45460 relay) is active as fallback when system tethering is restricted
-            internetProxyServer.start()
+        if (!isEscalatingHotspot.compareAndSet(false, true)) {
+            refreshHealthAction("Hotspot request already in progress...")
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            try {
+                refreshHealthAction("Activating Remote Hotspot & Internet Sharing Proxy...")
+                if (!lanTransport.isRunning) lanTransport.start(healthStateReader().isHubRole)
+                ensureFileServerStartedAction()
+                // Ensure InternetShareProxyServer (45458 / 45460 relay) is active as fallback when system tethering is restricted
+                internetProxyServer.start()
 
-            if (!isStaApConcurrencySupported()) {
-                saveWifiStaStateBeforeBurst()
-            }
+                if (!isStaApConcurrencySupported()) {
+                    saveWifiStaStateBeforeBurst()
+                }
 
-            val isHub = healthStateReader().isHubRole
-            if (!targetPeerKey.isNullOrBlank()) {
-                val sent = requestRemoteHotspotOverBtAction(targetPeerKey, true, preferredBand)
-                val localIp = lanTransport.getPrimaryLocalIpv4() ?: "192.168.43.1"
-                sendPacketAction(
-                    ControlPacket.HotspotStatusPacket(
-                        isActive = true,
-                        ssid = hotspotWakeController.state.value.ssid,
-                        internetSharedNatively = hotspotWakeController.state.value.isSystemTetheredHotspot,
-                        isProxyRunning = internetProxyServer.isRunning,
-                        proxyPort = internetProxyServer.listenPort,
-                        hostIp = localIp,
-                        statusMessage = if (sent) {
-                            "Remote Hotspot & Internet Proxy (:${internetProxyServer.listenPort}) active"
-                        } else {
-                            "Internet Proxy (:${internetProxyServer.listenPort}) active"
-                        }
-                    ),
-                    targetPeerKey,
-                    false
-                )
-                if (!sent && isHub) {
-                    hotspotWakeController.startSystemTetheredHotspot(preferredBand)
-                    onClientJoined?.invoke()
-                }
-            } else if (isHub) {
-                hotspotWakeController.startSystemTetheredHotspot(preferredBand)
-                if (!requireClientJoin) {
-                    onClientJoined?.invoke()
-                }
-            } else {
-                val sent = requestRemoteHotspotOverBtAction(null, true, preferredBand)
-                if (!sent) {
+                val isHub = healthStateReader().isHubRole
+                if (!targetPeerKey.isNullOrBlank()) {
+                    val sent = requestRemoteHotspotOverBtAction(targetPeerKey, true, preferredBand)
+                    val localIp = lanTransport.getPrimaryLocalIpv4() ?: "192.168.43.1"
                     sendPacketAction(
-                        ControlPacket.HotspotWakeCommand(enableHotspot = true, preferredBand = preferredBand),
-                        null,
-                        true
+                        ControlPacket.HotspotStatusPacket(
+                            isActive = true,
+                            ssid = hotspotWakeController.state.value.ssid,
+                            internetSharedNatively = hotspotWakeController.state.value.isSystemTetheredHotspot,
+                            isProxyRunning = internetProxyServer.isRunning,
+                            proxyPort = internetProxyServer.listenPort,
+                            hostIp = localIp,
+                            statusMessage = if (sent) {
+                                "Remote Hotspot & Internet Proxy (:${internetProxyServer.listenPort}) active"
+                            } else {
+                                "Internet Proxy (:${internetProxyServer.listenPort}) active"
+                            }
+                        ),
+                        targetPeerKey,
+                        false
                     )
+                    if (!sent && isHub) {
+                        hotspotWakeController.startSystemTetheredHotspot(preferredBand)
+                        onClientJoined?.invoke()
+                    }
+                } else if (isHub) {
+                    hotspotWakeController.startSystemTetheredHotspot(preferredBand)
+                    if (!requireClientJoin) {
+                        onClientJoined?.invoke()
+                    }
+                } else {
+                    val sent = requestRemoteHotspotOverBtAction(null, true, preferredBand)
+                    if (!sent) {
+                        sendPacketAction(
+                            ControlPacket.HotspotWakeCommand(enableHotspot = true, preferredBand = preferredBand),
+                            null,
+                            true
+                        )
+                    }
                 }
-            }
 
-            resetTetheringAutoOffWatchdog()
+                resetTetheringAutoOffWatchdog()
+            } finally {
+                isEscalatingHotspot.set(false)
+            }
         }
     }
 
@@ -280,26 +292,28 @@ class HotspotConnectionCoordinator(
         preferredBand: HotspotBand,
         expectedPeerId: String?
     ) {
-        val host = boundTargetIp?.takeIf { it.isNotBlank() }
-            ?: fallbackTargetIp?.takeIf { it.isNotBlank() }
-            ?: "192.168.43.1"
-        val isHub = healthStateReader().isHubRole
-        val role = if (isHub) TopologyMode.HOST else TopologyMode.RECEIVER
-        if (!lanTransport.isRunning) lanTransport.start(isHub, role)
-        lanTransport.connectToHost(
-            host = host,
-            port = LanDiscoveryAndTcpTransport.TCP_CONTROL_PORT,
-            expectedPeerId = expectedPeerId
-        )
-        if (expectedPeerId != null) {
-            packetCoordinatorProvider().upsertDiscoveredPeer(
-                expectedPeerId,
-                host,
-                LanDiscoveryAndTcpTransport.TCP_CONTROL_PORT,
-                TransportType.HOTSPOT_AP
+        scope.launch(Dispatchers.IO) {
+            val host = boundTargetIp?.takeIf { it.isNotBlank() }
+                ?: fallbackTargetIp?.takeIf { it.isNotBlank() }
+                ?: "192.168.43.1"
+            val isHub = healthStateReader().isHubRole
+            val role = if (isHub) TopologyMode.HOST else TopologyMode.RECEIVER
+            if (!lanTransport.isRunning) lanTransport.start(isHub, role)
+            lanTransport.connectToHost(
+                host = host,
+                port = LanDiscoveryAndTcpTransport.TCP_CONTROL_PORT,
+                expectedPeerId = expectedPeerId
             )
+            if (expectedPeerId != null) {
+                packetCoordinatorProvider().upsertDiscoveredPeer(
+                    expectedPeerId,
+                    host,
+                    LanDiscoveryAndTcpTransport.TCP_CONTROL_PORT,
+                    TransportType.HOTSPOT_AP
+                )
+            }
+            refreshHealthAction("Auto-joined hotspot $ssid (${preferredBand.label}) -> $host")
         }
-        refreshHealthAction("Auto-joined hotspot $ssid (${preferredBand.label}) -> $host")
     }
 
     companion object {

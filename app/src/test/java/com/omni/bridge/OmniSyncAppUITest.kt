@@ -75,14 +75,15 @@ class OmniSyncAppUITest {
         composeRule.onNodeWithTag("standby_peer_chip").assertDoesNotExist()
         composeRule.onNodeWithTag("top_bar_quick_share_button").assertIsDisplayed()
 
-        // Studio offline: local tools visible, peer-only controls hidden
+        // Studio is independent from permanent pairing: local tools, Temp Nearby strip, and Group remain active
         composeRule.onNodeWithTag("nav_studio").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("pick_local_media_button").assertIsDisplayed()
         composeRule.onNodeWithTag("toggle_live_mic_button").assertIsDisplayed()
         composeRule.onNodeWithTag("start_capture_button").assertIsDisplayed()
         composeRule.onNodeWithTag("studio_speakers_sheet_button").assertDoesNotExist()
-        composeRule.onNodeWithTag("create_sharing_group_button").assertDoesNotExist()
+        composeRule.onNodeWithTag("create_sharing_group_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("temp_nearby_control_strip").assertIsDisplayed()
 
         // Phone/Comms offline: peer switcher and remote sync hidden while local tabs remain
         composeRule.onNodeWithTag("nav_comms").performClick()

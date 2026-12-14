@@ -112,12 +112,15 @@ fun CommsHubScreen(
     val isInCallActive = callState.activeCall != null &&
         callState.activeCall.state != CallSyncState.IDLE &&
         callState.activeCall.state != CallSyncState.DISCONNECTED
+    val isReadOnlyOffline = !hasConnectedPeer && activeCommsSource !is CommsSourceTarget.ThisDeviceLocalSim
 
-    // Automatically request call logs, contacts, and SMS threads on first mount if empty
-    LaunchedEffect(peerName) {
-        if (personalData.callHistory.isEmpty()) onSyncCallHistory()
-        if (personalData.smsThreads.isEmpty()) onSyncSmsThreads()
-        if (personalData.contacts.isEmpty()) onSyncContacts()
+    // Automatically request call logs, contacts, and SMS threads on first mount if empty and online
+    LaunchedEffect(peerName, isReadOnlyOffline) {
+        if (!isReadOnlyOffline) {
+            if (personalData.callHistory.isEmpty()) onSyncCallHistory()
+            if (personalData.smsThreads.isEmpty()) onSyncSmsThreads()
+            if (personalData.contacts.isEmpty()) onSyncContacts()
+        }
     }
 
     fun triggerDialWithSimCheck(number: String) {
@@ -153,62 +156,6 @@ fun CommsHubScreen(
 
     Box(modifier = Modifier.fillMaxSize().testTag("keypad_dialer_card")) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Dual-Persona Top Source Switcher: [📱 This Phone | 🔗 Peer Name] (only when a peer is connected)
-            AnimatedVisibility(
-                visible = hasConnectedPeer && (isLocalDefaultDialerOrSms || topologyMode == TopologyMode.SIMULTANEOUS),
-                enter = fadeIn() + expandVertically(),
-                exit = fadeOut() + shrinkVertically()
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 6.dp)
-                        .testTag("comms_source_switcher")
-                ) {
-                    Row(modifier = Modifier.padding(3.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        val isLocal = activeCommsSource is CommsSourceTarget.ThisDeviceLocalSim
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = if (isLocal) MaterialTheme.colorScheme.primary else Color.Transparent,
-                            contentColor = if (isLocal) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier
-                                .weight(1f)
-                                .clickable { onSelectCommsSource(CommsSourceTarget.ThisDeviceLocalSim) }
-                        ) {
-                            Text(
-                                text = "📱 This Phone",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
-                                textAlign = TextAlign.Center,
-                                maxLines = 1,
-                                softWrap = false,
-                                modifier = Modifier.padding(vertical = 6.dp)
-                            )
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = if (!isLocal) MaterialTheme.colorScheme.primary else Color.Transparent,
-                            contentColor = if (!isLocal) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier
-                                .weight(1f)
-                                .clickable { onSelectCommsSource(CommsSourceTarget.RemotePeer("", peerName)) }
-                        ) {
-                            Text(
-                                text = "🔗 $peerName",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
-                                textAlign = TextAlign.Center,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(vertical = 6.dp)
-                            )
-                        }
-                    }
-                }
-            }
-
             // Floating Copy OTP Chip
             AnimatedVisibility(
                 visible = latestOtp != null && latestOtp.code.isNotBlank() && !otpBannerDismissed,
@@ -480,22 +427,25 @@ fun CommsHubScreen(
                                 callLogs = personalData.callHistory,
                                 hasMore = personalData.hasMoreCallHistory,
                                 expandedCallLogId = expandedCallLogId,
+                                isReadOnlyOffline = isReadOnlyOffline,
                                 onToggleExpand = { id -> expandedCallLogId = if (expandedCallLogId == id) null else id },
-                                onCallNumber = { triggerDialWithSimCheck(it) },
+                                onCallNumber = { if (!isReadOnlyOffline) triggerDialWithSimCheck(it) },
                                 onMessageNumber = { num, name ->
-                                    if (workspaceMode == CommsWorkspaceMode.CALLS_ONLY && onSwitchToSmsTab != null) {
-                                        onSwitchToSmsTab()
-                                    } else {
-                                        selectedSection = 2
-                                        val t = personalData.smsThreads.firstOrNull { it.address == num }
-                                        activeChatThreadId = t?.threadId ?: 0L
-                                        activeChatAddress = num
-                                        activeChatName = name ?: t?.contactName
-                                        onSelectSmsThread(activeChatThreadId ?: 0L, num)
+                                    if (!isReadOnlyOffline) {
+                                        if (workspaceMode == CommsWorkspaceMode.CALLS_ONLY && onSwitchToSmsTab != null) {
+                                            onSwitchToSmsTab()
+                                        } else {
+                                            selectedSection = 2
+                                            val t = personalData.smsThreads.firstOrNull { it.address == num }
+                                            activeChatThreadId = t?.threadId ?: 0L
+                                            activeChatAddress = num
+                                            activeChatName = name ?: t?.contactName
+                                            onSelectSmsThread(activeChatThreadId ?: 0L, num)
+                                        }
                                     }
                                 },
                                 onCopyNumber = { copyToClipboard(context, "Phone Number", it) },
-                                onDeleteCallLog = onDeleteCallLog,
+                                onDeleteCallLog = { if (!isReadOnlyOffline) onDeleteCallLog(it) },
                                 onSyncCallHistory = onSyncCallHistory,
                                 onLoadOlder = { onLoadOlderPage(DataSyncScope.CALL_HISTORY) }
                             )
@@ -504,17 +454,20 @@ fun CommsHubScreen(
                                 hasMore = personalData.hasMoreContacts,
                                 peerName = peerName,
                                 searchQuery = contactSearchQuery,
+                                isReadOnlyOffline = isReadOnlyOffline,
                                 onSearchQueryChange = { contactSearchQuery = it },
-                                onCallNumber = { triggerDialWithSimCheck(it) },
+                                onCallNumber = { if (!isReadOnlyOffline) triggerDialWithSimCheck(it) },
                                 onMessageNumber = { num, name ->
-                                    selectedSection = 2
-                                    val t = personalData.smsThreads.firstOrNull { it.address == num }
-                                    activeChatThreadId = t?.threadId ?: 0L
-                                    activeChatAddress = num
-                                    activeChatName = name
-                                    onSelectSmsThread(activeChatThreadId ?: 0L, num)
+                                    if (!isReadOnlyOffline) {
+                                        selectedSection = 2
+                                        val t = personalData.smsThreads.firstOrNull { it.address == num }
+                                        activeChatThreadId = t?.threadId ?: 0L
+                                        activeChatAddress = num
+                                        activeChatName = name
+                                        onSelectSmsThread(activeChatThreadId ?: 0L, num)
+                                    }
                                 },
-                                onMutateContact = onMutateContact,
+                                onMutateContact = { if (!isReadOnlyOffline) onMutateContact(it) },
                                 onSyncContacts = onSyncContacts,
                                 onLoadOlder = { onLoadOlderPage(DataSyncScope.CONTACTS) }
                             )
@@ -560,6 +513,42 @@ fun CommsHubScreen(
                                 onSpeakMessage = onSpeakSmsMessage,
                                 onStopSpeaking = onStopSpeakingSms
                             )
+                        } else if (isReadOnlyOffline) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(20.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(20.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("tablet_offline_dialpad_placeholder")
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(20.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Call,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                                            modifier = Modifier.size(30.dp)
+                                        )
+                                        Text(
+                                            text = "Device Disconnected",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
                         } else {
                             NativeT9DialpadView(
                                 dialInput = dialInput,
@@ -583,18 +572,21 @@ fun CommsHubScreen(
                         callLogs = personalData.callHistory,
                         hasMore = personalData.hasMoreCallHistory,
                         expandedCallLogId = expandedCallLogId,
+                        isReadOnlyOffline = isReadOnlyOffline,
                         onToggleExpand = { id -> expandedCallLogId = if (expandedCallLogId == id) null else id },
-                        onCallNumber = { triggerDialWithSimCheck(it) },
+                        onCallNumber = { if (!isReadOnlyOffline) triggerDialWithSimCheck(it) },
                         onMessageNumber = { num, name ->
-                            selectedSection = 2
-                            val t = personalData.smsThreads.firstOrNull { it.address == num }
-                            activeChatThreadId = t?.threadId ?: 0L
-                            activeChatAddress = num
-                            activeChatName = name ?: t?.contactName
-                            onSelectSmsThread(activeChatThreadId ?: 0L, num)
+                            if (!isReadOnlyOffline) {
+                                selectedSection = 2
+                                val t = personalData.smsThreads.firstOrNull { it.address == num }
+                                activeChatThreadId = t?.threadId ?: 0L
+                                activeChatAddress = num
+                                activeChatName = name ?: t?.contactName
+                                onSelectSmsThread(activeChatThreadId ?: 0L, num)
+                            }
                         },
                         onCopyNumber = { copyToClipboard(context, "Phone Number", it) },
-                        onDeleteCallLog = onDeleteCallLog,
+                        onDeleteCallLog = { if (!isReadOnlyOffline) onDeleteCallLog(it) },
                         onSyncCallHistory = onSyncCallHistory,
                         onLoadOlder = { onLoadOlderPage(DataSyncScope.CALL_HISTORY) }
                     )
@@ -603,17 +595,20 @@ fun CommsHubScreen(
                         hasMore = personalData.hasMoreContacts,
                         peerName = peerName,
                         searchQuery = contactSearchQuery,
+                        isReadOnlyOffline = isReadOnlyOffline,
                         onSearchQueryChange = { contactSearchQuery = it },
-                        onCallNumber = { triggerDialWithSimCheck(it) },
+                        onCallNumber = { if (!isReadOnlyOffline) triggerDialWithSimCheck(it) },
                         onMessageNumber = { num, name ->
-                            selectedSection = 2
-                            val t = personalData.smsThreads.firstOrNull { it.address == num }
-                            activeChatThreadId = t?.threadId ?: 0L
-                            activeChatAddress = num
-                            activeChatName = name
-                            onSelectSmsThread(activeChatThreadId ?: 0L, num)
+                            if (!isReadOnlyOffline) {
+                                selectedSection = 2
+                                val t = personalData.smsThreads.firstOrNull { it.address == num }
+                                activeChatThreadId = t?.threadId ?: 0L
+                                activeChatAddress = num
+                                activeChatName = name
+                                onSelectSmsThread(activeChatThreadId ?: 0L, num)
+                            }
                         },
-                        onMutateContact = onMutateContact,
+                        onMutateContact = { if (!isReadOnlyOffline) onMutateContact(it) },
                         onSyncContacts = onSyncContacts,
                         onLoadOlder = { onLoadOlderPage(DataSyncScope.CONTACTS) }
                     )
@@ -664,8 +659,8 @@ fun CommsHubScreen(
             }
         }
 
-        // Floating Action Buttons on Phone
-        if (!isTabletLayout) {
+        // Floating Action Buttons on Phone (hidden when viewing disconnected peer read-only call info)
+        if (!isTabletLayout && !isReadOnlyOffline) {
             if (selectedSection == 0 || selectedSection == 1) {
                 FloatingActionButton(
                     onClick = { showDialpadSheet = true },

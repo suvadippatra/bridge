@@ -97,7 +97,14 @@ fun InstantDropAndClipboardSheet(
     onShareViaSystemApp: (List<Uri>, String?) -> Unit = { _, _ -> },
     onSendClipboardNow: (String?) -> Unit,
     onToggleAutoClipboardSync: (Boolean) -> Unit,
-    onCopyHistoryItem: (String) -> Unit
+    onCopyHistoryItem: (String) -> Unit,
+    developerDiagnosticsEnabled: Boolean = false,
+    tempNearbyState: com.omni.bridge.transport.TempNearbyUiState = com.omni.bridge.transport.TempNearbyUiState(),
+    onStartTempBroadcast: (com.omni.bridge.transport.TempBroadcastKind, String, String) -> Unit = { _, _, _ -> },
+    onStopTempBroadcast: () -> Unit = {},
+    onToggleTempReceive: (Boolean) -> Unit = {},
+    onJoinTempBroadcast: (com.omni.bridge.transport.DiscoveredTempBroadcast, String) -> String? = { _, _ -> null },
+    onLeaveTempGuestSession: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var manualClipInput by remember { mutableStateOf("") }
@@ -275,6 +282,20 @@ fun InstantDropAndClipboardSheet(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     contentPadding = PaddingValues(bottom = 6.dp)
                 ) {
+                    // 0. Battery-Safe Opt-In Nearby Visibility (Quick Share Temp Connect)
+                    item {
+                        com.omni.bridge.ui.components.TempNearbyControlStrip(
+                            state = tempNearbyState,
+                            defaultKind = com.omni.bridge.transport.TempBroadcastKind.QUICK_SHARE,
+                            onStartBroadcast = onStartTempBroadcast,
+                            onStopBroadcast = onStopTempBroadcast,
+                            onToggleReceive = onToggleTempReceive,
+                            onJoinBroadcast = onJoinTempBroadcast,
+                            onLeaveGuestSession = onLeaveTempGuestSession,
+                            filterKinds = setOf(com.omni.bridge.transport.TempBroadcastKind.QUICK_SHARE)
+                        )
+                    }
+
                     // 1. Send Files Card
                     item {
                         Surface(
@@ -316,8 +337,10 @@ fun InstantDropAndClipboardSheet(
                                     Spacer(Modifier.width(8.dp))
                                     Button(
                                         onClick = { multiFilePicker.launch(arrayOf("*/*")) },
-                                        modifier = Modifier.testTag("quick_share_pick_files_button"),
-                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("quick_share_pick_files_button"),
+                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                                         shape = RoundedCornerShape(999.dp)
                                     ) {
                                         Icon(
@@ -327,16 +350,17 @@ fun InstantDropAndClipboardSheet(
                                         )
                                         Spacer(Modifier.width(6.dp))
                                         Text(
-                                            text = if (hasSelectedFiles) "Change Files" else "Select Files",
+                                            text = if (hasSelectedFiles) "Change" else "Select Files",
                                             maxLines = 1,
-                                            softWrap = false
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis
                                         )
                                     }
                                 }
 
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
                                     FilledTonalButton(
                                         onClick = {
@@ -348,6 +372,7 @@ fun InstantDropAndClipboardSheet(
                                         },
                                         modifier = Modifier
                                             .weight(1f)
+                                            .heightIn(min = 48.dp)
                                             .testTag("quick_share_bt_opp_button"),
                                         shape = RoundedCornerShape(14.dp),
                                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
@@ -362,7 +387,8 @@ fun InstantDropAndClipboardSheet(
                                             text = "Bluetooth",
                                             style = MaterialTheme.typography.labelLarge,
                                             maxLines = 1,
-                                            softWrap = false
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis
                                         )
                                     }
 
@@ -379,6 +405,7 @@ fun InstantDropAndClipboardSheet(
                                         },
                                         modifier = Modifier
                                             .weight(1f)
+                                            .heightIn(min = 48.dp)
                                             .testTag("quick_share_system_app_button"),
                                         shape = RoundedCornerShape(14.dp),
                                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
@@ -393,7 +420,8 @@ fun InstantDropAndClipboardSheet(
                                             text = "More Apps",
                                             style = MaterialTheme.typography.labelLarge,
                                             maxLines = 1,
-                                            softWrap = false
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis
                                         )
                                     }
                                 }
@@ -756,109 +784,111 @@ fun InstantDropAndClipboardSheet(
                         }
                     }
 
-                    // 5. Expandable Pro Tools (Host FTPS Server)
-                    item {
-                        Surface(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(16.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerLow
-                        ) {
-                            Column(modifier = Modifier.fillMaxWidth()) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { showProTools = !showProTools }
-                                        .padding(horizontal = 14.dp, vertical = 10.dp)
-                                        .testTag("quick_share_pro_tools_toggle"),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "Pro Tools",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                    Icon(
-                                        painter = if (showProTools) painterResource(R.drawable.ic_expand_less) else painterResource(R.drawable.ic_expand_more),
-                                        contentDescription = if (showProTools) "Collapse Pro Tools" else "Expand Pro Tools",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                                AnimatedVisibility(
-                                    visible = showProTools,
-                                    enter = expandVertically() + fadeIn(),
-                                    exit = shrinkVertically() + fadeOut()
-                                ) {
-                                    Surface(
-                                        shape = RoundedCornerShape(14.dp),
-                                        color = if (state.ftpServerState.isRunning) {
-                                            MaterialTheme.colorScheme.primaryContainer
-                                        } else {
-                                            MaterialTheme.colorScheme.surfaceContainerHigh
-                                        },
+                    // 5. Developer Pro Tools (Host FTPS Server) — hidden unless Developer Diagnostics is enabled
+                    if (developerDiagnosticsEnabled || state.ftpServerState.isRunning) {
+                        item {
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(16.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerLow
+                            ) {
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(start = 12.dp, end = 12.dp, bottom = 12.dp)
+                                            .clickable { showProTools = !showProTools }
+                                            .padding(horizontal = 14.dp, vertical = 10.dp)
+                                            .testTag("quick_share_pro_tools_toggle"),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Row(
+                                        Text(
+                                            text = "Developer FTPS Server",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        Icon(
+                                            painter = if (showProTools) painterResource(R.drawable.ic_expand_less) else painterResource(R.drawable.ic_expand_more),
+                                            contentDescription = if (showProTools) "Collapse Developer Tools" else "Expand Developer Tools",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                    AnimatedVisibility(
+                                        visible = showProTools,
+                                        enter = expandVertically() + fadeIn(),
+                                        exit = shrinkVertically() + fadeOut()
+                                    ) {
+                                        Surface(
+                                            shape = RoundedCornerShape(14.dp),
+                                            color = if (state.ftpServerState.isRunning) {
+                                                MaterialTheme.colorScheme.primaryContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.surfaceContainerHigh
+                                            },
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
+                                                .padding(start = 12.dp, end = 12.dp, bottom = 12.dp)
                                         ) {
                                             Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                modifier = Modifier.weight(1f)
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
                                             ) {
-                                                Icon(
-                                                    painter = painterResource(R.drawable.ic_dns),
-                                                    contentDescription = "FTPS Server",
-                                                    tint = if (state.ftpServerState.isRunning) {
-                                                        MaterialTheme.colorScheme.primary
-                                                    } else {
-                                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    Icon(
+                                                        painter = painterResource(R.drawable.ic_dns),
+                                                        contentDescription = "FTPS Server",
+                                                        tint = if (state.ftpServerState.isRunning) {
+                                                            MaterialTheme.colorScheme.primary
+                                                        } else {
+                                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                                        },
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                    Text(
+                                                        text = if (state.ftpServerState.isRunning) {
+                                                            state.ftpServerState.ftpUrl
+                                                        } else {
+                                                            "Host FTPS Server (Port ${state.ftpServerState.listenPort})"
+                                                        },
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        fontFamily = if (state.ftpServerState.isRunning) {
+                                                            FontFamily.Monospace
+                                                        } else {
+                                                            FontFamily.Default
+                                                        },
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                                Spacer(Modifier.width(8.dp))
+                                                FilledTonalButton(
+                                                    onClick = {
+                                                        val turningOn = !state.ftpServerState.isRunning
+                                                        onToggleFtpServer()
+                                                        showFtpQrInsteadOfHttp = turningOn
                                                     },
-                                                    modifier = Modifier.size(18.dp)
-                                                )
-                                                Text(
-                                                    text = if (state.ftpServerState.isRunning) {
-                                                        state.ftpServerState.ftpUrl
-                                                    } else {
-                                                        "Host FTPS Server (Port ${state.ftpServerState.listenPort})"
-                                                    },
-                                                    style = MaterialTheme.typography.labelMedium,
-                                                    fontFamily = if (state.ftpServerState.isRunning) {
-                                                        FontFamily.Monospace
-                                                    } else {
-                                                        FontFamily.Default
-                                                    },
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                            }
-                                            Spacer(Modifier.width(8.dp))
-                                            FilledTonalButton(
-                                                onClick = {
-                                                    val turningOn = !state.ftpServerState.isRunning
-                                                    onToggleFtpServer()
-                                                    showFtpQrInsteadOfHttp = turningOn
-                                                },
-                                                shape = RoundedCornerShape(999.dp),
-                                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                                modifier = Modifier.testTag("quick_share_ftp_toggle_button")
-                                            ) {
-                                                Text(
-                                                    text = if (state.ftpServerState.isRunning) "Stop FTPS" else "Host FTPS Server",
-                                                    style = MaterialTheme.typography.labelMedium,
-                                                    fontWeight = FontWeight.Bold,
-                                                    maxLines = 1,
-                                                    softWrap = false
-                                                )
+                                                    shape = RoundedCornerShape(999.dp),
+                                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                                    modifier = Modifier.testTag("quick_share_ftp_toggle_button")
+                                                ) {
+                                                    Text(
+                                                        text = if (state.ftpServerState.isRunning) "Stop FTPS" else "Host FTPS Server",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        fontWeight = FontWeight.Bold,
+                                                        maxLines = 1,
+                                                        softWrap = false
+                                                    )
+                                                }
                                             }
                                         }
                                     }

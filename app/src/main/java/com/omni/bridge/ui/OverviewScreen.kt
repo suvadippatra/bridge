@@ -62,6 +62,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
@@ -142,7 +143,9 @@ fun OverviewScreen(
     onOpenDocsAndPdfs: () -> Unit = {
         onEnableQuickDropWebAndFtp()
         onTriggerHotspotWake()
-    }
+    },
+    onSetConnectionPriority: (com.omni.bridge.data.ConnectionPriority) -> Unit = {},
+    onOpenTempConnect: (() -> Unit)? = null
 ) {
     var showAddDeviceSheet by remember { mutableStateOf(false) }
     var showActivityLog by remember { mutableStateOf(false) }
@@ -331,7 +334,10 @@ fun OverviewScreen(
                             },
                             connectionStatusNote = uiState.transportHealth.lastWatchdogNote,
                             isBluetoothDiscoverable = isBluetoothDiscoverable,
-                            onRequestBtDiscoverable = onRequestBtDiscoverable
+                            onRequestBtDiscoverable = onRequestBtDiscoverable,
+                            connectionPriority = uiState.connectionPriority,
+                            onSelectConnectionPriority = onSetConnectionPriority,
+                            onOpenTempConnect = onOpenTempConnect
                         )
                     }
 
@@ -714,26 +720,6 @@ fun OverviewScreen(
                 }
             }
 
-            // Offline Student Study Bar
-            item {
-                StudentStudyBar(
-                    onSendToDesk = onSendToDesk,
-                    onLectureAudio = {
-                        onOpenLectureAudio()
-                        if (connectedMergedDevices.isNotEmpty()) {
-                            onOpenDeviceWorkspace(connectedMergedDevices.first().deviceId)
-                        }
-                    },
-                    onListenTogether = {
-                        onOpenListenTogether()
-                        uiState.audioAccessoryHub.savedAccessories.firstOrNull()?.let {
-                            onOpenAudioAccessoryWorkspace(it.macAddress)
-                        }
-                    },
-                    onDocsAndPdfs = onOpenDocsAndPdfs
-                )
-            }
-
             // Minimalist Empty State when neither Connected, Saved, nor Bluetooth Audio devices exist
             if (connectedMergedDevices.isEmpty() && savedOfflineDevices.isEmpty() && uiState.audioAccessoryHub.savedAccessories.isEmpty()) {
                 item {
@@ -801,6 +787,11 @@ fun OverviewScreen(
                         )
                         Text(
                             text = if (activeSheetDevice.livePeer != null) {
+                                val roleLabel = when (activeSheetDevice.livePeer.topologyMode) {
+                                    TopologyMode.RECEIVER -> "Receiver"
+                                    TopologyMode.HOST -> "Host"
+                                    else -> if (activeSheetDevice.livePeer.hasSimCard) "Host" else "Receiver"
+                                }
                                 val transportLabel = when (activeSheetDevice.livePeer.activeTransport) {
                                     TransportType.BLUETOOTH_RFCOMM -> "Bluetooth"
                                     TransportType.BLE_GATT -> "Bluetooth LE"
@@ -809,7 +800,7 @@ fun OverviewScreen(
                                     TransportType.LAN_MDNS -> "Wi-Fi LAN"
                                     TransportType.NONE -> "Connecting"
                                 }
-                                "Connected · $transportLabel"
+                                "Connected as $roleLabel · $transportLabel"
                             } else {
                                 "Saved Offline"
                             },
@@ -1050,109 +1041,6 @@ fun OverviewScreen(
     }
 }
 
-@Composable
-private fun StudentStudyBar(
-    onSendToDesk: () -> Unit,
-    onLectureAudio: () -> Unit,
-    onListenTogether: () -> Unit,
-    onDocsAndPdfs: () -> Unit
-) {
-    Surface(
-        shape = RoundedCornerShape(22.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        tonalElevation = 0.dp,
-        shadowElevation = 0.dp,
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("student_study_bar")
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Text(
-                text = "Student Study",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                StudentStudyActionTile(
-                    icon = rememberVectorPainter(Icons.Default.Send),
-                    label = "Send to Desk",
-                    onClick = onSendToDesk,
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("study_send_to_desk")
-                )
-                StudentStudyActionTile(
-                    icon = painterResource(R.drawable.ic_mic),
-                    label = "Lecture Audio",
-                    onClick = onLectureAudio,
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("study_lecture_audio")
-                )
-                StudentStudyActionTile(
-                    icon = painterResource(R.drawable.ic_headphones),
-                    label = "Listen Together",
-                    onClick = onListenTogether,
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("study_listen_together")
-                )
-                StudentStudyActionTile(
-                    icon = painterResource(R.drawable.ic_description),
-                    label = "Docs & PDFs",
-                    onClick = onDocsAndPdfs,
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("study_docs_pdfs")
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun StudentStudyActionTile(
-    icon: androidx.compose.ui.graphics.painter.Painter,
-    label: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    FilledTonalButton(
-        onClick = onClick,
-        shape = RoundedCornerShape(16.dp),
-        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 10.dp),
-        modifier = modifier
-    ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            Icon(
-                painter = icon,
-                contentDescription = label,
-                modifier = Modifier.size(18.dp)
-            )
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-    }
-}
-
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MergedPeerDeviceCard(
@@ -1164,10 +1052,16 @@ private fun MergedPeerDeviceCard(
     val live = item.livePeer
     val isConnected = live != null
     val isTablet = live?.isTablet == true
+    val roleLabel = when (live?.topologyMode ?: item.savedPeer?.topologyMode) {
+        TopologyMode.RECEIVER -> "Receiver"
+        TopologyMode.HOST -> "Host"
+        else -> if (live?.hasSimCard == false || item.savedPeer?.hasSimCard == false) "Receiver" else "Host"
+    }
 
     Surface(
         modifier = Modifier
             .fillMaxWidth()
+            .alpha(if (isConnected) 1f else 0.68f)
             .clip(RoundedCornerShape(24.dp))
             .combinedClickable(
                 onClick = onTapOpenWorkspace,
@@ -1257,6 +1151,30 @@ private fun MergedPeerDeviceCard(
                         MaterialTheme.colorScheme.onSecondaryContainer
                     } else {
                         MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (isConnected) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        },
+                        modifier = Modifier.testTag("peer_role_badge_${item.deviceId}")
+                    ) {
+                        Text(
+                            text = roleLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = if (isConnected) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
                     }
 
                     if (live?.hasSimCard == true) {
@@ -1369,9 +1287,10 @@ private fun BluetoothAudioAccessoryCard(
     Surface(
         modifier = Modifier
             .fillMaxWidth()
+            .alpha(if (isConnected) 1f else 0.56f)
             .clip(RoundedCornerShape(24.dp))
             .combinedClickable(
-                onClick = onOpen,
+                onClick = { if (isConnected) onOpen() },
                 onLongClick = onRemove
             )
             .testTag("audio_accessory_card_${saved.macAddress}"),
@@ -1444,6 +1363,7 @@ private fun BluetoothAudioAccessoryCard(
 
             FilledTonalButton(
                 onClick = onOpen,
+                enabled = isConnected,
                 shape = RoundedCornerShape(999.dp),
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                 modifier = Modifier

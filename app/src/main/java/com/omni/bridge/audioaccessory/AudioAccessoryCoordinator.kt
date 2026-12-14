@@ -362,10 +362,43 @@ class AudioAccessoryCoordinator(
         action: suspend (AudioAccessoryProtocolAdapter) -> Result<Unit>
     ) {
         val normalized = macAddress.uppercase()
-        if (!detector.isDeviceAudioConnected(normalized)) return
         scope.launch(Dispatchers.IO) {
-            val adapter = activeAdapters[normalized] ?: return@launch
-            action(adapter)
+            var adapter = activeAdapters[normalized]
+            if (adapter == null) {
+                connectAccessory(normalized)
+                adapter = activeAdapters[normalized]
+            }
+            if (adapter != null) {
+                action(adapter)
+            }
+        }
+    }
+
+    /**
+     * Disconnects ANY connected device from Dual-Device Control:
+     * - If the target is THIS_DEVICE (or empty MAC), disconnects this device's Bluetooth A2DP/HFP
+     *   audio profiles and closes the accessory control session.
+     * - Otherwise sends the vendor multipoint disconnect command for the secondary host.
+     */
+    fun disconnectMultipointHost(accessoryMac: String, hostMacBytes: ByteArray) {
+        val normalized = accessoryMac.uppercase()
+        scope.launch(Dispatchers.IO) {
+            var adapter = activeAdapters[normalized]
+            if (adapter == null) {
+                connectAccessory(normalized)
+                adapter = activeAdapters[normalized]
+            }
+            val matchingHost = adapter?.state?.value?.pairedHostDevices?.firstOrNull {
+                it.macBytes.contentEquals(hostMacBytes)
+            }
+            if (hostMacBytes.isEmpty() || matchingHost?.status == MultipointHostStatus.THIS_DEVICE) {
+                runCatching {
+                    headphoneControllerProvider()?.disconnectHeadphoneProfilesByMac(normalized)
+                }
+                disconnectAccessory(normalized)
+            } else if (adapter != null) {
+                adapter.disconnectSecondaryHost(hostMacBytes)
+            }
         }
     }
 

@@ -790,12 +790,24 @@ class RemoteFileAndStreamServer(
             try {
                 val code = conn.responseCode
                 val body = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty()
+                if (code == 403) {
+                    throw SecurityException("Ask host or receiver to allow file access")
+                }
                 if (code !in 200..299) throw IOException("HTTP $code: $body")
                 val listing = PacketCodec.json.decodeFromString<RemoteDirectoryListing>(body)
                 _state.value = _state.value.copy(isLoading = false, isBluetoothFallbackActive = false, isTransportElevating = false, selectedPeerHost = cleanHost, currentPath = listing.currentPath, parentPath = listing.parentPath, freeSpaceBytes = listing.freeSpaceBytes, totalSpaceBytes = listing.totalSpaceBytes, entries = listing.entries, lastError = null, statusNote = "Loaded ${listing.entries.size} items from $cleanHost")
                 listing
             } finally { conn.disconnect() }
         }.onFailure { err ->
+            if (err is SecurityException || (err.message?.contains("allow file access", ignoreCase = true) == true)) {
+                val friendly = "Ask host or receiver to allow file access"
+                _state.value = _state.value.copy(
+                    isLoading = false,
+                    lastError = friendly,
+                    statusNote = friendly
+                )
+                return@onFailure
+            }
             val reqPath = if (bucketFilter == MediaBucketFilter.ALL) remotePath else "__BUCKET__:${bucketFilter.name}"
             val sentBt = onRequestBtFileList?.invoke(reqPath) == true
             if (sentBt) {

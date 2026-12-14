@@ -54,11 +54,54 @@ class MainActivity : ComponentActivity() {
     private val pendingOpenQuickShare = MutableStateFlow(false)
     private val pendingOpenStudioVideo = MutableStateFlow(false)
 
+    private val shutdownReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: android.content.Context?, intent: Intent?) {
+            if (intent?.action == ACTION_FINISH_FOR_SHUTDOWN) {
+                runCatching { finishAndRemoveTask() }
+                runCatching { finishAffinity() }
+            }
+        }
+    }
+
     @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         extractSharedUrisAsync(intent)
-        enableEdgeToEdge()
+        androidx.core.content.ContextCompat.registerReceiver(
+            this,
+            shutdownReceiver,
+            android.content.IntentFilter(ACTION_FINISH_FOR_SHUTDOWN),
+            androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            enableEdgeToEdge()
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            enableEdgeToEdge(
+                statusBarStyle = SystemBarStyle.auto(
+                    lightScrim = AndroidColor.parseColor("#FFF8F9FA"),
+                    darkScrim = AndroidColor.parseColor("#FF121216")
+                ),
+                navigationBarStyle = SystemBarStyle.auto(
+                    lightScrim = AndroidColor.parseColor("#FFF8F9FA"),
+                    darkScrim = AndroidColor.parseColor("#FF121216")
+                )
+            )
+        } else {
+            // Android 8 / 8.1 (API 26–27): avoid translucent edge-to-edge inset relayout flicker
+            // near the notification panel and 3-button navigation bar.
+            WindowCompat.setDecorFitsSystemWindows(window, true)
+            val nightMode = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                Configuration.UI_MODE_NIGHT_YES
+            val barColor = if (nightMode) {
+                AndroidColor.parseColor("#FF121216")
+            } else {
+                AndroidColor.parseColor("#FFF8F9FA")
+            }
+            @Suppress("DEPRECATION")
+            window.statusBarColor = barColor
+            @Suppress("DEPRECATION")
+            window.navigationBarColor = barColor
+        }
         if (isInMultiWindowMode) {
             WindowCompat.setDecorFitsSystemWindows(window, true)
         }
@@ -78,6 +121,23 @@ class MainActivity : ComponentActivity() {
                 val insetsController = WindowCompat.getInsetsController(window, window.decorView)
                 insetsController.isAppearanceLightStatusBars = !useDarkTheme
                 insetsController.isAppearanceLightNavigationBars = !useDarkTheme
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+                        WindowCompat.setDecorFitsSystemWindows(window, true)
+                    }
+                    @Suppress("DEPRECATION")
+                    window.statusBarColor = if (useDarkTheme) {
+                        AndroidColor.parseColor("#FF121216")
+                    } else {
+                        AndroidColor.parseColor("#FFF8F9FA")
+                    }
+                    @Suppress("DEPRECATION")
+                    window.navigationBarColor = if (useDarkTheme) {
+                        AndroidColor.parseColor("#FF121216")
+                    } else {
+                        AndroidColor.parseColor("#FFF8F9FA")
+                    }
+                }
                 if (isInMultiWindowMode) {
                     WindowCompat.setDecorFitsSystemWindows(window, true)
                 }
@@ -133,6 +193,11 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onDestroy() {
+        runCatching { unregisterReceiver(shutdownReceiver) }
+        super.onDestroy()
     }
 
     override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: Configuration) {
@@ -258,6 +323,7 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
+        const val ACTION_FINISH_FOR_SHUTDOWN = "com.omni.bridge.action.FINISH_FOR_SHUTDOWN"
         const val EXTRA_OPEN_QUICK_SHARE = "com.omni.bridge.extra.OPEN_QUICK_SHARE"
         const val EXTRA_FORWARD_FILE_PATH = "com.omni.bridge.extra.FORWARD_FILE_PATH"
         const val EXTRA_FORWARD_FILE_NAME = "com.omni.bridge.extra.FORWARD_FILE_NAME"

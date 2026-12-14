@@ -91,7 +91,10 @@ fun SynchronizedTopMediaPlayerDeck(
     onSeekDeltaMs: (Long) -> Unit,
     onToggleAudioTrack: () -> Unit,
     onToggleSubtitles: () -> Unit,
-    onStopAndClose: () -> Unit
+    onStopAndClose: () -> Unit,
+    connectedPeers: List<com.omni.bridge.PeerDeviceState> = emptyList(),
+    tempGuestSession: com.omni.bridge.transport.ActiveTempGuestSession? = null,
+    onResyncNow: () -> Unit = {}
 ) {
     var isUserDraggingSlider by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableFloatStateOf(0f) }
@@ -105,18 +108,32 @@ fun SynchronizedTopMediaPlayerDeck(
         audioState.activeStreamType == StudioStreamType.LOCAL_VIDEO ||
         MultiSpeakerAudioEngine.isLikelyVideoTitleOrUrl(audioState.currentMediaTitle, audioState.currentMediaUri)
 
+    val cleanedTitle = audioState.currentMediaTitle
+        ?.replace(Regex("\\(https?://[^)]+\\)"), "")
+        ?.replace(Regex("https?://\\S+"), "")
+        ?.trim()
+        .orEmpty()
+
     val headlineTitle = when {
-        audioState.isLiveMicCapturing -> "Live Microphone Broadcast (${audioState.activeAudioTransportLabel})"
-        audioState.isCapturing -> "System / App Audio Stream (${audioState.activeAudioTransportLabel})"
-        !audioState.currentMediaTitle.isNullOrBlank() -> audioState.currentMediaTitle.orEmpty()
-        audioState.isReceiving -> "Synced Group Broadcast Active"
-        else -> "Studio Broadcast Player"
+        audioState.isLiveMicCapturing -> "Live Mic"
+        audioState.isCapturing -> "Cast Audio"
+        cleanedTitle.isNotBlank() -> cleanedTitle
+        audioState.isReceiving -> tempGuestSession?.hostName?.let { "$it · Live" } ?: "Synced Broadcast"
+        else -> "Sync Play"
     }
 
     val effectiveProgress = if (isUserDraggingSlider) {
         dragFraction
     } else {
         audioState.playbackProgressFraction
+    }
+
+    val isMultiDevice = connectedPeers.isNotEmpty() || tempGuestSession != null
+    val absOffsetMs = kotlin.math.abs(audioState.syncedClockOffsetMs)
+    val syncPillText = when {
+        !isMultiDevice -> if (isVideoTitle) "Solo Video" else "Solo Audio"
+        audioState.isClockSyncing -> "Syncing..."
+        else -> "In Sync · ${absOffsetMs}ms"
     }
 
     Surface(
@@ -133,33 +150,53 @@ fun SynchronizedTopMediaPlayerDeck(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Top bar inside player: Live Sync Badge + Close button
+            // Top bar inside player: Color-coded Live Sync Pill + 1-tap Re-Sync + Close button
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text(
-                        text = if (isVideoTitle) {
-                            "LIVE MOVIE SYNC · Offset ${audioState.syncedClockOffsetMs}ms"
-                        } else {
-                            "LIVE AUDIO SYNC · Offset ${audioState.syncedClockOffsetMs}ms"
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
-                    )
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.testTag("sync_play_status_pill")
+                    ) {
+                        Text(
+                            text = syncPillText,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                        )
+                    }
+                    if (isMultiDevice) {
+                        FilledTonalButton(
+                            onClick = onResyncNow,
+                            shape = RoundedCornerShape(999.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier
+                                .height(30.dp)
+                                .testTag("sync_play_resync_button")
+                        ) {
+                            Text(
+                                text = "Re-Sync",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
                 }
 
                 IconButton(
                     onClick = onStopAndClose,
                     modifier = Modifier
-                        .size(32.dp)
+                        .size(40.dp)
                         .testTag("close_studio_player_button")
                 ) {
                     Icon(
@@ -167,6 +204,50 @@ fun SynchronizedTopMediaPlayerDeck(
                         contentDescription = "Close Player",
                         modifier = Modifier.size(18.dp)
                     )
+                }
+            }
+
+            // Participant chips (Paired peers + Temp Guest badge)
+            if (connectedPeers.isNotEmpty() || tempGuestSession != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("sync_play_participants_row"),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    connectedPeers.take(3).forEach { peer ->
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer
+                        ) {
+                            Text(
+                                text = peer.customAliasName?.takeIf { it.isNotBlank() } ?: peer.deviceName,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                    if (tempGuestSession != null) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.tertiaryContainer
+                        ) {
+                            Text(
+                                text = "${tempGuestSession.hostName} · Guest",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
                 }
             }
 

@@ -191,10 +191,18 @@ fun AudioSyncScreen(
     onRequestPeerCastScreen: (String) -> Unit = {},
     onRespondCastConsent: (String, Boolean) -> Unit = { _, _ -> },
     onOpenRemoteScreenDialog: () -> Unit = {},
-    onShowOfflineToast: (String) -> Unit = {}
+    onShowOfflineToast: (String) -> Unit = {},
+    developerDiagnosticsEnabled: Boolean = false,
+    onOpenQuickDrop: () -> Unit = {},
+    onOpenDocsAndPdfs: () -> Unit = {},
+    tempNearbyState: com.omni.bridge.transport.TempNearbyUiState = com.omni.bridge.transport.TempNearbyUiState(),
+    onStartTempBroadcast: (com.omni.bridge.transport.TempBroadcastKind, String, String) -> Unit = { _, _, _ -> },
+    onStopTempBroadcast: () -> Unit = {},
+    onToggleTempReceive: (Boolean) -> Unit = {},
+    onJoinTempBroadcast: (com.omni.bridge.transport.DiscoveredTempBroadcast, String) -> String? = { _, _ -> null },
+    onLeaveTempGuestSession: () -> Unit = {}
 ) {
     var dismissedStatusMessage by remember(audioState.statusMessage) { mutableStateOf(false) }
-    val isOffline = peers.isEmpty()
     var localOfflineToast by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(localOfflineToast) {
         if (localOfflineToast != null) {
@@ -202,13 +210,9 @@ fun AudioSyncScreen(
             localOfflineToast = null
         }
     }
+    // Studio is independent of permanent device pairing (works solo, with Temp Nearby guests, or paired peers)
     fun guardOnline(action: () -> Unit) {
-        if (isOffline) {
-            localOfflineToast = "Connect a device first"
-            onShowOfflineToast("Connect a device first")
-        } else {
-            action()
-        }
+        action()
     }
 
     // Unified Create/Start Group Popup state
@@ -230,6 +234,8 @@ fun AudioSyncScreen(
     var showSpeakersBottomSheet by remember { mutableStateOf(false) }
     var showCastBottomSheet by remember { mutableStateOf(false) }
     var showTuneBottomSheet by remember { mutableStateOf(false) }
+    var showLectureAudioDialog by remember { mutableStateOf(false) }
+    var showListenTogetherDialog by remember { mutableStateOf(false) }
 
     val allPeerIds = remember(peers) { peers.map { it.deviceId }.toSet() }
 
@@ -294,7 +300,7 @@ fun AudioSyncScreen(
 
     fun startStreamOrPromptGroup(streamType: StudioStreamType) {
         if (streamType == StudioStreamType.SYSTEM_AUDIO && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            val msg = "Android 10+ required for System Audio — use Live Play or Live Mic"
+            val msg = "Android 10+ required for Cast Audio — use Sync Play or Live Mic"
             localOfflineToast = msg
             onShowOfflineToast(msg)
             return
@@ -333,9 +339,16 @@ fun AudioSyncScreen(
         audioState.groupName,
         audioState.hasActiveMediaOrStream,
         audioState.syncedClockOffsetMs,
-        peers.size
+        peers.size,
+        tempNearbyState.isBroadcasting,
+        tempNearbyState.broadcastKind,
+        tempNearbyState.activeGuestSession
     ) {
         when {
+            tempNearbyState.activeGuestSession != null ->
+                "Guest · ${tempNearbyState.activeGuestSession.hostName}"
+            tempNearbyState.isBroadcasting ->
+                "Nearby · ${tempNearbyState.broadcastKind.label}"
             !audioState.activeGroupId.isNullOrBlank() || audioState.hasActiveMediaOrStream -> {
                 val gName = audioState.groupName.ifBlank { "Studio Live" }
                 "$gName · ${audioState.syncedClockOffsetMs}ms"
@@ -343,7 +356,7 @@ fun AudioSyncScreen(
             peers.isNotEmpty() -> {
                 "${peers.size + 1} Speakers · ${audioState.syncedClockOffsetMs}ms"
             }
-            else -> "Standalone & Cast Studio"
+            else -> "Studio Ready"
         }
     }
 
@@ -369,7 +382,7 @@ fun AudioSyncScreen(
                     item {
                         StudioMinimalTopStatusStrip(
                             summaryText = statusStripSummary,
-                            showSpeakersControl = peers.isNotEmpty() || audioState.is8dOrbitEnabled,
+                            showSpeakersControl = peers.isNotEmpty() || audioState.is8dOrbitEnabled || tempNearbyState.isBroadcasting || tempNearbyState.activeGuestSession != null,
                             is8dActive = audioState.is8dOrbitEnabled,
                             onOpenSpeakersSheet = { showSpeakersBottomSheet = true },
                             onOpenCastSheet = { showCastBottomSheet = true },
@@ -377,10 +390,26 @@ fun AudioSyncScreen(
                         )
                     }
                     item {
+                        com.omni.bridge.ui.components.TempNearbyControlStrip(
+                            state = tempNearbyState,
+                            defaultKind = com.omni.bridge.transport.TempBroadcastKind.SYNC_PLAY,
+                            onStartBroadcast = onStartTempBroadcast,
+                            onStopBroadcast = onStopTempBroadcast,
+                            onToggleReceive = onToggleTempReceive,
+                            onJoinBroadcast = onJoinTempBroadcast,
+                            onLeaveGuestSession = onLeaveTempGuestSession,
+                            filterKinds = setOf(
+                                com.omni.bridge.transport.TempBroadcastKind.SYNC_PLAY,
+                                com.omni.bridge.transport.TempBroadcastKind.AUDIO_SHARE,
+                                com.omni.bridge.transport.TempBroadcastKind.STUDIO_GROUP
+                            )
+                        )
+                    }
+                    item {
                         if (hostPermitsReceiverBroadcast || peers.isEmpty()) {
                             StudioTop2x2ActionGrid(
                                 audioState = audioState,
-                                hasConnectedPeers = peers.isNotEmpty(),
+                                hasConnectedPeers = true,
                                 onLivePlayClick = { startStreamOrPromptGroup(StudioStreamType.LOCAL_AUDIO) },
                                 onLiveMicClick = { startStreamOrPromptGroup(StudioStreamType.LIVE_MIC) },
                                 onSystemAudioClick = { startStreamOrPromptGroup(StudioStreamType.SYSTEM_AUDIO) },
@@ -419,7 +448,10 @@ fun AudioSyncScreen(
                                         audioState.isReceiving -> onToggleReceiver()
                                         else -> onCloseMediaPlayer()
                                     }
-                                }
+                                },
+                                connectedPeers = peers,
+                                tempGuestSession = tempNearbyState.activeGuestSession,
+                                onResyncNow = onRunNtpClockSync
                             )
                         }
                     }
@@ -427,6 +459,14 @@ fun AudioSyncScreen(
                         StudioCasualEqPresetStrip(
                             selectedPreset = audioState.audioEqPreset,
                             onSelectPreset = onSetAudioEqPreset
+                        )
+                    }
+                    item {
+                        StudioStudentStudyCard(
+                            onSendToDeskClick = onOpenQuickDrop,
+                            onLectureAudioClick = { showLectureAudioDialog = true },
+                            onListenTogetherClick = { showListenTogetherDialog = true },
+                            onDocsAndPdfsClick = onOpenDocsAndPdfs
                         )
                     }
                     if (ongoingGroupsList.isNotEmpty()) {
@@ -491,6 +531,7 @@ fun AudioSyncScreen(
                         com.omni.bridge.ui.cast.UniversalCastStudioCard(
                             castState = castState,
                             connectedPeers = peers,
+                            developerDiagnosticsEnabled = developerDiagnosticsEnabled,
                             onSelectProtocol = onSelectCastProtocol,
                             onSelectContentMode = onSelectCastContentMode,
                             onToggleReceiverMode = onToggleCastReceiverMode,
@@ -540,7 +581,7 @@ fun AudioSyncScreen(
                 item {
                     StudioMinimalTopStatusStrip(
                         summaryText = statusStripSummary,
-                        showSpeakersControl = peers.isNotEmpty() || audioState.is8dOrbitEnabled,
+                        showSpeakersControl = peers.isNotEmpty() || audioState.is8dOrbitEnabled || tempNearbyState.isBroadcasting || tempNearbyState.activeGuestSession != null,
                         is8dActive = audioState.is8dOrbitEnabled,
                         onOpenSpeakersSheet = { showSpeakersBottomSheet = true },
                         onOpenCastSheet = { showCastBottomSheet = true },
@@ -548,11 +589,31 @@ fun AudioSyncScreen(
                     )
                 }
 
-                // Optional Status Banner
-                val statusMsg = audioState.statusMessage
-                val isRoutineReady = statusMsg.equals("Ready", ignoreCase = true) ||
+                // 0b. Battery-Safe Opt-In Temp Nearby Broadcast & Receive Strip
+                item {
+                    com.omni.bridge.ui.components.TempNearbyControlStrip(
+                        state = tempNearbyState,
+                        defaultKind = com.omni.bridge.transport.TempBroadcastKind.SYNC_PLAY,
+                        onStartBroadcast = onStartTempBroadcast,
+                        onStopBroadcast = onStopTempBroadcast,
+                        onToggleReceive = onToggleTempReceive,
+                        onJoinBroadcast = onJoinTempBroadcast,
+                        onLeaveGuestSession = onLeaveTempGuestSession,
+                        filterKinds = setOf(
+                            com.omni.bridge.transport.TempBroadcastKind.SYNC_PLAY,
+                            com.omni.bridge.transport.TempBroadcastKind.AUDIO_SHARE,
+                            com.omni.bridge.transport.TempBroadcastKind.STUDIO_GROUP
+                        )
+                    )
+                }
+
+                // Optional Compact Status Banner (never displays raw URLs or multi-line blocks)
+                val rawStatusMsg = audioState.statusMessage
+                val statusMsg = rawStatusMsg.replace(Regex("\\(https?://[^)]+\\)"), "").trim()
+                val isRoutineReady = statusMsg.isBlank() ||
+                    statusMsg.equals("Ready", ignoreCase = true) ||
                     statusMsg.equals("Audio Engine ready", ignoreCase = true)
-                if (!statusMsg.isNullOrBlank() && !isRoutineReady && !dismissedStatusMessage) {
+                if (!isRoutineReady && !dismissedStatusMessage) {
                     val isError = statusMsg.contains("expired", ignoreCase = true) ||
                         statusMsg.contains("incorrect", ignoreCase = true) ||
                         statusMsg.contains("rejected", ignoreCase = true) ||
@@ -588,11 +649,13 @@ fun AudioSyncScreen(
                                     text = statusMsg,
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.Medium,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f)
                                 )
                                 IconButton(
                                     onClick = { dismissedStatusMessage = true },
-                                    modifier = Modifier.size(24.dp)
+                                    modifier = Modifier.size(32.dp)
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.Close,
@@ -605,12 +668,12 @@ fun AudioSyncScreen(
                     }
                 }
 
-                // 1. Top Section: 2x2 Minimal Hero Source Deck OR Receiver Listener-Only Mode Pill
+                // 1. Top Section: Sync Play + Group + Audio Share (Always Active)
                 item {
                     if (hostPermitsReceiverBroadcast || peers.isEmpty()) {
                         StudioTop2x2ActionGrid(
                             audioState = audioState,
-                            hasConnectedPeers = peers.isNotEmpty(),
+                            hasConnectedPeers = true,
                             onLivePlayClick = { startStreamOrPromptGroup(StudioStreamType.LOCAL_AUDIO) },
                             onLiveMicClick = { startStreamOrPromptGroup(StudioStreamType.LIVE_MIC) },
                             onSystemAudioClick = { startStreamOrPromptGroup(StudioStreamType.SYSTEM_AUDIO) },
@@ -633,7 +696,7 @@ fun AudioSyncScreen(
                     }
                 }
 
-                // 2. Contextual Active Media Player Deck
+                // 2. Contextual Active Sync Play / Media Player Deck
                 if (audioState.hasActiveMediaOrStream) {
                     item {
                         SynchronizedTopMediaPlayerDeck(
@@ -651,7 +714,10 @@ fun AudioSyncScreen(
                                     audioState.isReceiving -> onToggleReceiver()
                                     else -> onCloseMediaPlayer()
                                 }
-                            }
+                            },
+                            connectedPeers = peers,
+                            tempGuestSession = tempNearbyState.activeGuestSession,
+                            onResyncNow = onRunNtpClockSync
                         )
                     }
                 }
@@ -661,6 +727,16 @@ fun AudioSyncScreen(
                     StudioCasualEqPresetStrip(
                         selectedPreset = audioState.audioEqPreset,
                         onSelectPreset = onSetAudioEqPreset
+                    )
+                }
+
+                // 2c. Student Study Section right inside Studio tab
+                item {
+                    StudioStudentStudyCard(
+                        onSendToDeskClick = onOpenQuickDrop,
+                        onLectureAudioClick = { showLectureAudioDialog = true },
+                        onListenTogetherClick = { showListenTogetherDialog = true },
+                        onDocsAndPdfsClick = onOpenDocsAndPdfs
                     )
                 }
 
@@ -744,38 +820,58 @@ fun AudioSyncScreen(
     }
 
     if (showCastBottomSheet) {
-        StudioProToolModalSheet(
-            title = "Universal Cast",
-            closeDescription = "Close Cast",
-            testTag = "studio_cast_bottom_sheet",
-            onDismiss = { showCastBottomSheet = false }
+        val castSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showCastBottomSheet = false },
+            sheetState = castSheetState,
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            modifier = Modifier.testTag("studio_cast_bottom_sheet")
         ) {
-            com.omni.bridge.ui.cast.UniversalCastStudioCard(
-                castState = castState,
-                connectedPeers = peers,
-                onSelectProtocol = onSelectCastProtocol,
-                onSelectContentMode = onSelectCastContentMode,
-                onToggleReceiverMode = onToggleCastReceiverMode,
-                onOpenCastReceiverFullScreen = {
-                    showCastBottomSheet = false
-                    onOpenCastReceiverFullScreen()
-                },
-                onAttachReceiverSurface = onAttachCastReceiverSurface,
-                onStartDiscovery = onStartCastDiscovery,
-                onStartCastSender = onStartCastSender,
-                onStartAudioCast = onStartAudioCast,
-                onStartCameraMicCast = onStartCameraMicCast,
-                onStopCastSender = onStopCastSender,
-                onRequestPeerScreen = { ip ->
-                    showCastBottomSheet = false
-                    onRequestPeerCastScreen(ip)
-                },
-                onRespondCastConsent = onRespondCastConsent,
-                onOpenRemoteScreenDialog = {
-                    showCastBottomSheet = false
-                    onOpenRemoteScreenDialog()
-                }
-            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 24.dp)
+            ) {
+                com.omni.bridge.ui.cast.UniversalCastStudioCard(
+                    castState = castState,
+                    connectedPeers = peers,
+                    developerDiagnosticsEnabled = developerDiagnosticsEnabled,
+                    onSelectProtocol = onSelectCastProtocol,
+                    onSelectContentMode = onSelectCastContentMode,
+                    onToggleReceiverMode = onToggleCastReceiverMode,
+                    onOpenCastReceiverFullScreen = {
+                        showCastBottomSheet = false
+                        onOpenCastReceiverFullScreen()
+                    },
+                    onAttachReceiverSurface = onAttachCastReceiverSurface,
+                    onStartDiscovery = onStartCastDiscovery,
+                    onStartCastSender = { ip, desktop ->
+                        showCastBottomSheet = false
+                        onStartCastSender(ip, desktop)
+                    },
+                    onStartAudioCast = {
+                        showCastBottomSheet = false
+                        onStartAudioCast()
+                    },
+                    onStartCameraMicCast = { ip ->
+                        showCastBottomSheet = false
+                        onStartCameraMicCast(ip)
+                    },
+                    onStopCastSender = onStopCastSender,
+                    onRequestPeerScreen = { ip ->
+                        showCastBottomSheet = false
+                        onRequestPeerCastScreen(ip)
+                    },
+                    onRespondCastConsent = onRespondCastConsent,
+                    onOpenRemoteScreenDialog = {
+                        showCastBottomSheet = false
+                        onOpenRemoteScreenDialog()
+                    },
+                    onClose = { showCastBottomSheet = false }
+                )
+            }
         }
     }
 
@@ -818,7 +914,7 @@ fun AudioSyncScreen(
                     text = when (pendingStreamAction) {
                         StudioStreamType.LOCAL_AUDIO, StudioStreamType.LOCAL_VIDEO -> "Live Play Group"
                         StudioStreamType.LIVE_MIC -> "Live Mic Group"
-                        StudioStreamType.SYSTEM_AUDIO -> "System Audio Group"
+                        StudioStreamType.SYSTEM_AUDIO -> "Cast Audio Group"
                         null -> "Create Group"
                     },
                     style = MaterialTheme.typography.titleMedium,
@@ -1042,6 +1138,158 @@ fun AudioSyncScreen(
             }
         )
     }
+
+    // Simple, spacious Lecture Audio Popup (Zero text cutout, only essential buttons)
+    if (showLectureAudioDialog) {
+        AlertDialog(
+            onDismissRequest = { showLectureAudioDialog = false },
+            title = {
+                Text(
+                    text = "Lecture Audio",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("student_lecture_audio_dialog"),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            showLectureAudioDialog = false
+                            startStreamOrPromptGroup(StudioStreamType.LIVE_MIC)
+                        },
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("lecture_live_mic_button")
+                    ) {
+                        Icon(painterResource(R.drawable.ic_mic), contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = if (audioState.isLiveMicCapturing) "Stop Live Mic" else "Start Live Mic",
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            showLectureAudioDialog = false
+                            startStreamOrPromptGroup(StudioStreamType.SYSTEM_AUDIO)
+                        },
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("lecture_cast_audio_button")
+                    ) {
+                        Icon(painterResource(R.drawable.ic_graphic_eq), contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = if (audioState.isCapturing && !audioState.isLiveMicCapturing) "Stop Cast Audio" else "Cast Lecture Audio",
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { showLectureAudioDialog = false },
+                    modifier = Modifier.height(44.dp)
+                ) {
+                    Text("Close", maxLines = 1, softWrap = false)
+                }
+            }
+        )
+    }
+
+    // Simple, spacious Listen Together Popup (Zero text cutout, only essential buttons)
+    if (showListenTogetherDialog) {
+        AlertDialog(
+            onDismissRequest = { showListenTogetherDialog = false },
+            title = {
+                Text(
+                    text = "Listen Together",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("student_listen_together_dialog"),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            showListenTogetherDialog = false
+                            startStreamOrPromptGroup(StudioStreamType.LOCAL_AUDIO)
+                        },
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("listen_together_pick_media_button")
+                    ) {
+                        Icon(painterResource(R.drawable.ic_play_circle_filled), contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Pick Audio or Video",
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                    if (peers.isNotEmpty() || !audioState.activeGroupId.isNullOrBlank()) {
+                        FilledTonalButton(
+                            onClick = {
+                                showListenTogetherDialog = false
+                                pendingStreamAction = null
+                                groupNameDraft = audioState.groupName.ifBlank { defaultGroupName12Hr() }
+                                usePasswordInDialog = audioState.isGroupPasswordProtected
+                                passwordDraftInDialog = ""
+                                showCreateGroupDialog = true
+                            },
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("listen_together_group_button")
+                        ) {
+                            Icon(painterResource(R.drawable.ic_add_circle_outline), contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "Create Group",
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { showListenTogetherDialog = false },
+                    modifier = Modifier.height(44.dp)
+                ) {
+                    Text("Close", maxLines = 1, softWrap = false)
+                }
+            }
+        )
+    }
 }
 
 /**
@@ -1255,11 +1503,9 @@ private fun ReceiverListenerModeCard(
 }
 
 /**
- * Top 2x2 Minimalist Hero Source Deck (Zero Subtitles):
- * 1. Live Play (Audio/Video file sync)
- * 2. Live Mic (Microphone broadcast)
- * 3. System Audio (Internal app/device audio capture)
- * 4. Create Group (Open vs Password group setup)
+ * Studio Primary Deck:
+ * - Row 1: Live Play (File Sync) + Create Group (when peers connected or group active)
+ * - Card 2: Audio Share containing mutually-exclusive Live Mic (Mic & Speaker) and Cast Audio (Broadcast)
  */
 @Composable
 private fun StudioTop2x2ActionGrid(
@@ -1270,9 +1516,9 @@ private fun StudioTop2x2ActionGrid(
     onSystemAudioClick: () -> Unit,
     onCreateGroupClick: () -> Unit
 ) {
-    val isLivePlayActive = !audioState.currentMediaTitle.isNullOrBlank() && !audioState.isCapturing
     val isLiveMicActive = audioState.isLiveMicCapturing
-    val isSystemAudioActive = audioState.isCapturing && !audioState.isLiveMicCapturing
+    val isCastAudioActive = audioState.isCapturing && !audioState.isLiveMicCapturing
+    val isLivePlayActive = !audioState.currentMediaTitle.isNullOrBlank() && !isLiveMicActive && !isCastAudioActive
     val isGroupActive = !audioState.activeGroupId.isNullOrBlank()
     val showCreateGroupTile = hasConnectedPeers || isGroupActive
     val supportsSystemAudio = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
@@ -1281,12 +1527,13 @@ private fun StudioTop2x2ActionGrid(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        // Row 1: Sync Play + Group
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             StudioGridTile(
-                title = "Live Play",
+                title = "Sync Play",
                 icon = if (audioState.isLocalVideoStream) painterResource(R.drawable.ic_movie) else painterResource(R.drawable.ic_play_circle_filled),
                 isActive = isLivePlayActive,
                 onClick = onLivePlayClick,
@@ -1295,43 +1542,169 @@ private fun StudioTop2x2ActionGrid(
                     .testTag("pick_local_media_button")
             )
             StudioGridTile(
-                title = "Live Mic",
-                icon = painterResource(R.drawable.ic_mic),
-                isActive = isLiveMicActive,
-                onClick = onLiveMicClick,
+                title = "Group",
+                icon = painterResource(R.drawable.ic_add_circle_outline),
+                isActive = isGroupActive,
+                onClick = onCreateGroupClick,
                 modifier = Modifier
                     .weight(1f)
-                    .testTag("toggle_live_mic_button")
+                    .testTag("create_sharing_group_button")
             )
         }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+
+        // Card 2: Audio Share (Live Mic + Cast Audio)
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("studio_audio_share_card")
         ) {
-            StudioGridTile(
-                title = if (supportsSystemAudio) "System Audio" else "System Audio (10+)",
-                icon = painterResource(R.drawable.ic_graphic_eq),
-                isActive = isSystemAudioActive,
-                onClick = onSystemAudioClick,
+            Column(
                 modifier = Modifier
-                    .weight(1f)
-                    .testTag("start_capture_button")
-            )
-            AnimatedVisibility(
-                visible = showCreateGroupTile,
-                modifier = if (showCreateGroupTile) Modifier.weight(1f) else Modifier,
-                enter = fadeIn() + expandHorizontally(),
-                exit = fadeOut() + shrinkHorizontally()
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                StudioGridTile(
-                    title = "Create Group",
-                    icon = painterResource(R.drawable.ic_add_circle_outline),
-                    isActive = isGroupActive,
-                    onClick = onCreateGroupClick,
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Audio Share",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    if (isLiveMicActive || isCastAudioActive) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer
+                        ) {
+                            Text(
+                                text = if (isLiveMicActive) "Live Mic On" else "Casting Audio",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    StudioGridTile(
+                        title = "Live Mic",
+                        icon = painterResource(R.drawable.ic_mic),
+                        isActive = isLiveMicActive,
+                        onClick = onLiveMicClick,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("toggle_live_mic_button")
+                    )
+                    StudioGridTile(
+                        title = if (supportsSystemAudio) "Cast Audio" else "Cast Audio (10+)",
+                        icon = painterResource(R.drawable.ic_graphic_eq),
+                        isActive = isCastAudioActive,
+                        onClick = onSystemAudioClick,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("start_capture_button")
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StudioStudentStudyCard(
+    onSendToDeskClick: () -> Unit,
+    onLectureAudioClick: () -> Unit,
+    onListenTogetherClick: () -> Unit,
+    onDocsAndPdfsClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("studio_student_study_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "Study Tools",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = onSendToDeskClick,
+                    shape = RoundedCornerShape(16.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp),
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("create_sharing_group_button")
-                )
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("study_send_to_desk_button")
+                ) {
+                    Icon(painterResource(R.drawable.ic_ios_share), contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Send to Desk", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                }
+                FilledTonalButton(
+                    onClick = onLectureAudioClick,
+                    shape = RoundedCornerShape(16.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("study_lecture_audio_button")
+                ) {
+                    Icon(painterResource(R.drawable.ic_mic), contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Lecture Audio", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = onListenTogetherClick,
+                    shape = RoundedCornerShape(16.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("study_listen_together_button")
+                ) {
+                    Icon(painterResource(R.drawable.ic_headphones), contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Listen Sync", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                }
+                FilledTonalButton(
+                    onClick = onDocsAndPdfsClick,
+                    shape = RoundedCornerShape(16.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("study_docs_pdfs_button")
+                ) {
+                    Icon(painterResource(R.drawable.ic_folder_open), contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Docs & PDFs", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                }
             }
         }
     }
@@ -1477,7 +1850,7 @@ private fun OngoingGroupsSearchResultsSection(
                         text = if (isListenerOnlyMode) {
                             "Waiting for Host to start a broadcast group. Open groups will play automatically."
                         } else {
-                            "No ongoing broadcast groups right now. Tap Live Play, Live Mic, System Audio, or Create Group above to start."
+                            "No ongoing broadcast groups right now. Tap Live Play, Live Mic, Cast Audio, or Create Group above to start."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant

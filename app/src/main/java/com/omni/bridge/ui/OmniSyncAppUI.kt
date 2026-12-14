@@ -857,6 +857,12 @@ fun OmniSyncAppUI(
                                                     }
                                                 }
                                             }
+                                        },
+                                        onSetConnectionPriority = { priority ->
+                                            viewModel.setConnectionPriority(priority)
+                                        },
+                                        onOpenTempConnect = {
+                                            currentTab = PrimaryTab.STUDIO
                                         }
                                     )
                                 }
@@ -996,12 +1002,13 @@ fun OmniSyncAppUI(
                                 onStartCastDiscovery = { viewModel.startCastDiscovery() },
                                 onStartCastSender = { ip, desktop ->
                                     pendingCastTargetIp = ip
-                                    viewModel.startCastSenderSession(
-                                        targetIp = ip,
-                                        protocol = uiState.universalCast.selectedProtocol,
-                                        enableDesktopMode = desktop
-                                    )
-                                    if (!desktop) {
+                                    if (desktop) {
+                                        viewModel.startCastSenderSession(
+                                            targetIp = ip,
+                                            protocol = uiState.universalCast.selectedProtocol,
+                                            enableDesktopMode = true
+                                        )
+                                    } else {
                                         val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
                                         if (mgr != null) {
                                             runCatching { castMediaProjectionLauncher.launch(mgr.createScreenCaptureIntent()) }
@@ -1018,71 +1025,110 @@ fun OmniSyncAppUI(
                                     viewModel.respondToCastConsent(sessionId, accepted)
                                 },
                                 onOpenRemoteScreenDialog = { viewModel.setRemoteHostDialogVisible(true) },
-                                onShowOfflineToast = { msg -> offlineToastMessage = msg }
+                                onShowOfflineToast = { msg -> offlineToastMessage = msg },
+                                developerDiagnosticsEnabled = uiState.developerDiagnosticsEnabled,
+                                onOpenQuickDrop = { viewModel.openQuickShareSheet() },
+                                onOpenDocsAndPdfs = { currentTab = PrimaryTab.FILES },
+                                tempNearbyState = uiState.tempNearby,
+                                onStartTempBroadcast = { kind, title, passcode ->
+                                    viewModel.startTempNearbyBroadcast(kind, title, passcode)
+                                },
+                                onStopTempBroadcast = { viewModel.stopTempNearbyBroadcast() },
+                                onToggleTempReceive = { enabled -> viewModel.setTempNearbyReceiving(enabled) },
+                                onJoinTempBroadcast = { broadcast, passcode ->
+                                    viewModel.joinTempNearbyBroadcast(broadcast, passcode)
+                                },
+                                onLeaveTempGuestSession = { viewModel.leaveTempGuestSession() }
                             )
 
                             PrimaryTab.COMMS -> {
-                                val activePeer = activeTargetPeer
-                                    ?: connectedPeers.firstOrNull { it.isDefaultPeer }
-                                    ?: connectedPeers.firstOrNull()
-                                val savedDefaultPeer = uiState.savedPeers.firstOrNull { it.isDefault }
-                                    ?: uiState.savedPeers.firstOrNull()
-                                val peerLabel = activePeer?.customAliasName?.takeIf { it.isNotBlank() }
-                                    ?: activePeer?.deviceName
-                                    ?: savedDefaultPeer?.customName
-                                    ?: "SIM Host"
-                                val simSlotLabels = activePeer?.capabilities?.simSlotLabels?.takeIf { it.isNotEmpty() }
-                                    ?: savedDefaultPeer?.capabilities?.simSlotLabels?.takeIf { it.isNotEmpty() }
-                                    ?: uiState.localNode.capabilities.simSlotLabels
-                                val commsTargetPeerId = activePeer?.deviceId
-                                    ?: savedDefaultPeer?.deviceId
-                                    ?: uiState.defaultPeerId
-                                CommsHubScreen(
-                                    callState = uiState.callBridge,
-                                    personalData = uiState.personalData,
-                                    peerName = peerLabel,
-                                    isExpanded = isInnerTabExpanded,
-                                    dismissedCapabilityNotice = uiState.dismissedCommsCapabilityNotice,
-                                    onDismissCapabilityNotice = { viewModel.dismissCommsCapabilityNotice() },
-                                    onDialNumber = { number, simSlot ->
-                                        viewModel.dialNumberWithSim(number, simSlot)
-                                    },
-                                    onSendSms = { addr, body, threadId, simSlot ->
-                                        viewModel.sendSmsReply(addr, body, threadId, simSlot)
-                                    },
-                                    onSelectSmsThread = { threadId, address ->
-                                        viewModel.loadSmsThreadMessages(threadId, address)
-                                    },
-                                    onSyncContacts = { viewModel.syncContactsNow() },
-                                    onSyncCallHistory = { viewModel.syncCallHistoryNow() },
-                                    onSyncSmsThreads = { viewModel.syncSmsThreadsNow() },
-                                    onLoadOlderPage = { scope -> viewModel.loadOlderCommsPage(scope) },
-                                    onCopyOtp = { viewModel.copyOtpToClipboard(it) },
-                                    onMutateContact = { cmd -> viewModel.mutateContactForPeer(commsTargetPeerId, cmd) },
-                                    onDeleteCallLog = { id -> viewModel.deleteCallLogForPeer(commsTargetPeerId, id) },
-                                    activeCommsSource = activeCommsSource,
-                                    hasConnectedPeer = connectedPeers.isNotEmpty(),
-                                    isLocalDefaultDialerOrSms = isLocalDefaultDialerOrSms,
-                                    topologyMode = uiState.topologyMode,
-                                    onSelectCommsSource = { targetSource ->
-                                        if (targetSource is com.omni.bridge.ui.viewmodel.CommsSourceTarget.ThisDeviceLocalSim) {
-                                            viewModel.checkPermissionsOrRun(PreConnectScope.CALLS) {
-                                                viewModel.setActiveCommsSource(targetSource)
+                                // Homepage Dialer/Comms strictly represents THIS device's own SIM card.
+                                // Remote peer calls/SMS live exclusively inside that peer's Device Workspace.
+                                androidx.compose.runtime.LaunchedEffect(uiState.localNode.hasSimCard) {
+                                    if (uiState.localNode.hasSimCard) {
+                                        viewModel.refreshLocalSimPersonalData()
+                                    }
+                                }
+                                if (!uiState.localNode.hasSimCard) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .padding(24.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Surface(
+                                            shape = RoundedCornerShape(24.dp),
+                                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                            modifier = Modifier
+                                                .widthIn(max = 420.dp)
+                                                .fillMaxWidth()
+                                                .testTag("local_no_sim_card_notice")
+                                        ) {
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(24.dp),
+                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Call,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.size(36.dp)
+                                                )
+                                                Text(
+                                                    text = "No SIM card on this device",
+                                                    style = MaterialTheme.typography.titleMedium,
+                                                    fontWeight = FontWeight.Bold
+                                                )
                                             }
-                                        } else {
-                                            viewModel.setActiveCommsSource(targetSource)
                                         }
-                                    },
-                                    simSlotLabels = simSlotLabels,
-                                    preferredSimSlot = uiState.preferredOutgoingSimSlot,
-                                    onSelectPreferredSimSlot = { viewModel.setPreferredOutgoingSimSlot(it) },
-                                    onSendDtmf = { digit -> viewModel.sendCallDtmf(digit) },
-                                    activeSpeakingSmsMessageId = uiState.activeSpeakingSmsMessageId,
-                                    onSpeakSmsMessage = { msgId, sender, body ->
-                                        viewModel.toggleSpeakSmsMessage(msgId, sender, body)
-                                    },
-                                    onStopSpeakingSms = { viewModel.stopVoiceAnnouncement() }
-                                )
+                                    }
+                                } else {
+                                    CommsHubScreen(
+                                        callState = uiState.callBridge,
+                                        personalData = uiState.localPersonalData,
+                                        peerName = uiState.localNode.deviceName.ifBlank { "This Device" },
+                                        isExpanded = isInnerTabExpanded,
+                                        dismissedCapabilityNotice = uiState.dismissedCommsCapabilityNotice,
+                                        onDismissCapabilityNotice = { viewModel.dismissCommsCapabilityNotice() },
+                                        onDialNumber = { number, simSlot ->
+                                            viewModel.checkPermissionsOrRun(PreConnectScope.CALLS) {
+                                                viewModel.dialLocalSimNumber(number, simSlot)
+                                            }
+                                        },
+                                        onSendSms = { addr, body, threadId, simSlot ->
+                                            viewModel.checkPermissionsOrRun(PreConnectScope.CALLS) {
+                                                viewModel.sendLocalSimSms(addr, body, threadId, simSlot)
+                                            }
+                                        },
+                                        onSelectSmsThread = { threadId, _ ->
+                                            viewModel.loadLocalSmsThreadMessages(threadId)
+                                        },
+                                        onSyncContacts = { viewModel.refreshLocalSimPersonalData() },
+                                        onSyncCallHistory = { viewModel.refreshLocalSimPersonalData() },
+                                        onSyncSmsThreads = { viewModel.refreshLocalSimPersonalData() },
+                                        onLoadOlderPage = { _ -> viewModel.refreshLocalSimPersonalData() },
+                                        onCopyOtp = { viewModel.copyOtpToClipboard(it) },
+                                        onMutateContact = { cmd -> viewModel.mutateLocalContact(cmd) },
+                                        onDeleteCallLog = { id -> viewModel.deleteLocalCallLog(id) },
+                                        activeCommsSource = com.omni.bridge.ui.viewmodel.CommsSourceTarget.ThisDeviceLocalSim,
+                                        hasConnectedPeer = false,
+                                        isLocalDefaultDialerOrSms = true,
+                                        topologyMode = uiState.topologyMode,
+                                        onSelectCommsSource = { _ -> },
+                                        simSlotLabels = uiState.localNode.capabilities.simSlotLabels,
+                                        preferredSimSlot = uiState.preferredOutgoingSimSlot,
+                                        onSelectPreferredSimSlot = { viewModel.setPreferredOutgoingSimSlot(it) },
+                                        onSendDtmf = { digit -> viewModel.sendCallDtmf(digit) },
+                                        activeSpeakingSmsMessageId = uiState.activeSpeakingSmsMessageId,
+                                        onSpeakSmsMessage = { msgId, sender, body ->
+                                            viewModel.toggleSpeakSmsMessage(msgId, sender, body)
+                                        },
+                                        onStopSpeakingSms = { viewModel.stopVoiceAnnouncement() }
+                                    )
+                                }
                             }
 
                             PrimaryTab.FILES -> FileExplorerScreen(
@@ -1219,6 +1265,14 @@ fun OmniSyncAppUI(
                                 },
                                 onAutoReadIncomingSmsAloudChange = { enabled ->
                                     viewModel.setAutoReadIncomingSmsAloud(enabled)
+                                },
+                                onConnectByIp = { ip ->
+                                    viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_WIFI) {
+                                        viewModel.connectByIp(ip)
+                                    }
+                                },
+                                onShutDownApp = {
+                                    viewModel.shutDownAppCompletely()
                                 }
                             )
                         }
@@ -1343,6 +1397,17 @@ fun OmniSyncAppUI(
                 localIpv4 = uiState.localNode.ipAddress,
                 webDropUrl = uiState.fileExplorer.webDropUrl,
                 lanHttpPortalEnabled = uiState.lanHttpPortalEnabled,
+                developerDiagnosticsEnabled = uiState.developerDiagnosticsEnabled,
+                tempNearbyState = uiState.tempNearby,
+                onStartTempBroadcast = { kind, title, passcode ->
+                    viewModel.startTempNearbyBroadcast(kind, title, passcode)
+                },
+                onStopTempBroadcast = { viewModel.stopTempNearbyBroadcast() },
+                onToggleTempReceive = { enabled -> viewModel.setTempNearbyReceiving(enabled) },
+                onJoinTempBroadcast = { broadcast, passcode ->
+                    viewModel.joinTempNearbyBroadcast(broadcast, passcode)
+                },
+                onLeaveTempGuestSession = { viewModel.leaveTempGuestSession() },
                 onToggleLanHttpPortal = { enabled -> viewModel.setLanHttpPortalEnabled(enabled) },
                 onDismiss = { viewModel.closeQuickShareSheet() },
                 onPickQuickShareFiles = { uris -> viewModel.shareQuickFiles(uris) },
@@ -1371,20 +1436,22 @@ fun OmniSyncAppUI(
                 localPayload = activeQrPayload,
                 isScanningCamera = uiState.isQrCameraScanning,
                 scanStatus = uiState.qrScanStatus,
+                isConnecting = uiState.isConnectingPeerId != null,
                 onStartCameraScan = {
                     viewModel.startCameraQrScanner { payload ->
                         viewModel.stopCameraQrScanner()
                         viewModel.connectFromQrPayload(payload)
-                        showQrPairingModal = false
                     }
                 },
                 onStopCameraScan = { viewModel.stopCameraQrScanner() },
                 onConnectFromQrPayload = { payload ->
                     viewModel.stopCameraQrScanner()
                     viewModel.connectFromQrPayload(payload)
+                },
+                onDismiss = {
+                    viewModel.stopCameraQrScanner()
                     showQrPairingModal = false
                 },
-                onDismiss = { showQrPairingModal = false },
                 onPrepareWifiDirectQrGroup = { viewModel.prepareWifiDirectQrGroup() },
                 onPrepareBluetoothQrHost = { viewModel.prepareBluetoothQrHost() },
                 onBindPreviewTextureView = { viewModel.bindQrPreviewTextureView(it) },
@@ -1581,6 +1648,7 @@ fun OmniSyncAppUI(
         if (uiState.isCastReceiverFullScreenOpen) {
             CastReceiverFullScreen(
                 castState = uiState.universalCast,
+                isAudioReceiverActive = uiState.audioEngine.isReceiving,
                 onAttachReceiverSurface = { surface ->
                     viewModel.attachCastReceiverSurface(surface)
                 },

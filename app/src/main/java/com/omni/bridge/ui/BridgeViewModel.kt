@@ -88,6 +88,7 @@ data class BridgeUiState(
     val audioEngine: AudioEngineState = AudioEngineState(), val callBridge: CallBridgeState = CallBridgeState(),
     val headphoneHandoff: HeadphoneHandoffState = HeadphoneHandoffState(),
     val personalData: PersonalDataUiState = PersonalDataUiState(),
+    val localPersonalData: PersonalDataUiState = PersonalDataUiState(),
     val fileExplorer: FileExplorerUiState = FileExplorerUiState(),
     val discoveredBtDevices: List<DiscoveredBtDevice> = emptyList(),
     val discoveredLanPeers: List<DiscoveredLanPeer> = emptyList(),
@@ -117,6 +118,7 @@ data class BridgeUiState(
     val wakeOnDemandCommandsEnabled: Boolean = true,
     val activityLogEntries: List<ActivityLogEntry> = emptyList(),
     val walkieTalkie: com.omni.bridge.audio.WalkieTalkieUiState = com.omni.bridge.audio.WalkieTalkieUiState(),
+    val tempNearby: com.omni.bridge.transport.TempNearbyUiState = com.omni.bridge.transport.TempNearbyUiState(),
     val hasConnectedInSession: Boolean = false,
     val isCastReceiverFullScreenOpen: Boolean = false,
     val isConnectingPeerId: String? = null,
@@ -159,6 +161,12 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     private var routerJob: Job? = null
     private var fallbackCollectorJob: Job? = null
     private var pendingPreConnectAction: (() -> Unit)? = null
+    private val localContactsCallsEngine by lazy {
+        com.omni.bridge.telephony.OmniContactsAndCallsEngine(application)
+    }
+    private val localSmsMmsEngine by lazy {
+        com.omni.bridge.telephony.OmniSmsMmsEngine(application)
+    }
 
     private val fallbackPowerManager by lazy {
         BackpackAndPowerManager(application, "node-local", onSendPacket = { (boundRouter ?: HybridTransportService.activeRouter)?.sendPacket(it, preferLowPowerBt = true) })
@@ -203,6 +211,23 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
     private val fallbackAudioEngine by lazy { MultiSpeakerAudioEngine(application, "node-local", { boundRouter ?: HybridTransportService.activeRouter }, { activeFileServer() }) }
+    private val fallbackTempNearbyEngine by lazy {
+        com.omni.bridge.transport.TempNearbyBroadcastEngine(
+            context = application,
+            scope = viewModelScope,
+            localDeviceId = _uiState.value.localNode.deviceId,
+            localDeviceNameProvider = { _uiState.value.localNode.deviceName },
+            localIpv4Provider = { _uiState.value.transportHealth.localIpv4.orEmpty() },
+            quickShareUrlProvider = {
+                _uiState.value.clipboardQuickShare.activeShareUrl
+                    .ifBlank { _uiState.value.clipboardQuickShare.authenticatedWebDropUrl }
+            },
+            activeMemberCountProvider = {
+                (_uiState.value.audioEngine.joinedGroupMemberIds.size + 1).coerceAtLeast(1)
+            },
+            isLowBatteryGatedProvider = { activePowerTaskGateMonitor().shouldPauseNonCriticalSync() }
+        )
+    }
     private val fallbackHeadphoneController by lazy { HeadphoneMultipointController(application) { (boundRouter ?: HybridTransportService.activeRouter)?.sendPacket(it) == true } }
     private val fallbackPersonalDataManager by lazy {
         PersonalDataSyncManager(
@@ -431,6 +456,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         refreshSystemStatus()
+        refreshLocalSimPersonalData()
         viewModelScope.launch {
             combine(
                 BankingAppPauseGuard.isPaused,
@@ -526,6 +552,11 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
             launch {
                 fallbackNotificationFilterManager.mirroredNotifications.collect { notifs ->
                     _uiState.update { it.copy(mirroredNotifications = notifs) }
+                }
+            }
+            launch {
+                fallbackTempNearbyEngine.state.collect { tempState ->
+                    _uiState.update { it.copy(tempNearby = tempState) }
                 }
             }
         }
@@ -665,6 +696,11 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
             launch {
                 router.walkieTalkieController.uiState.collect { wtState ->
                     _uiState.update { it.copy(walkieTalkie = wtState) }
+                }
+            }
+            launch {
+                router.tempNearbyEngine.state.collect { tempState ->
+                    _uiState.update { it.copy(tempNearby = tempState) }
                 }
             }
             launch {
@@ -1045,7 +1081,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     fun connectAccessorySecondaryHost(macAddress: String, hostMac: ByteArray) =
         activeAudioAccessoryCoordinator().executeControl(macAddress) { it.connectSecondaryHost(hostMac) }
     fun disconnectAccessorySecondaryHost(macAddress: String, hostMac: ByteArray) =
-        activeAudioAccessoryCoordinator().executeControl(macAddress) { it.disconnectSecondaryHost(hostMac) }
+        activeAudioAccessoryCoordinator().disconnectMultipointHost(macAddress, hostMac)
     fun swapAccessorySecondaryHost(macAddress: String, currentMac: ByteArray, targetMac: ByteArray) =
         activeAudioAccessoryCoordinator().executeControl(macAddress) { it.swapSecondaryHost(currentMac, targetMac) }
     fun setAccessoryControlMapping(macAddress: String, entries: List<com.omni.bridge.audioaccessory.ButtonConfigEntry>) =
@@ -1209,6 +1245,20 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     fun openCastReceiverFullScreen(open: Boolean) {
         val engine = activeUniversalCastEngine()
         engine.setReceiverModeEnabled(open)
+        val audioEngine = activeAudioEngine()
+        if (open && engine.uiState.value.selectedContentMode == com.omni.bridge.cast.CastContentMode.AUDIO_CAST) {
+            if (!audioEngine.state.value.isReceiving) {
+                audioEngine.startSecondaryReceiver()
+            }
+        } else if (!open &&
+            engine.uiState.value.selectedContentMode == com.omni.bridge.cast.CastContentMode.AUDIO_CAST &&
+            audioEngine.state.value.activeGroupId == null &&
+            activeTempNearbyEngine().state.value.activeGuestSession == null
+        ) {
+            if (audioEngine.state.value.isReceiving) {
+                audioEngine.stopReceiverPipeline()
+            }
+        }
         _uiState.update { it.copy(universalCast = engine.uiState.value, isCastReceiverFullScreenOpen = open) }
     }
     fun attachCastReceiverSurface(surface: android.view.Surface?) = activeUniversalCastEngine().attachReceiverSurface(surface)
@@ -1227,15 +1277,19 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     )
     fun startAudioCastToPeers() {
         val connected = _connectedPeers.value.filter { it.connectionLifecycleState == ConnectionLifecycleState.CONNECTED }
-        if (connected.isEmpty()) return
+        val isTempBroadcasting = _uiState.value.tempNearby.isBroadcasting
+        if (connected.isEmpty() && !isTempBroadcasting) return
         activeUniversalCastEngine().setSelectedContentMode(com.omni.bridge.cast.CastContentMode.AUDIO_CAST)
-        activeUniversalCastEngine().startSenderSession(
-            targetIp = connected.firstOrNull { !it.ipAddress.isNullOrBlank() }?.ipAddress.orEmpty(),
-            protocol = _uiState.value.universalCast.selectedProtocol,
-            enableDesktopMode = false,
-            mediaProjection = null,
-            contentMode = com.omni.bridge.cast.CastContentMode.AUDIO_CAST
-        )
+        val firstIp = connected.firstOrNull { !it.ipAddress.isNullOrBlank() }?.ipAddress.orEmpty()
+        if (firstIp.isNotBlank()) {
+            activeUniversalCastEngine().startSenderSession(
+                targetIp = firstIp,
+                protocol = _uiState.value.universalCast.selectedProtocol,
+                enableDesktopMode = false,
+                mediaProjection = null,
+                contentMode = com.omni.bridge.cast.CastContentMode.AUDIO_CAST
+            )
+        }
         studioController.createBroadcastGroup(StudioStreamType.SYSTEM_AUDIO)
     }
     fun startCameraAndMicCast(targetIp: String, enableLocalMonitor: Boolean = false) {
@@ -1337,6 +1391,95 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    // Homepage Local-SIM Only Dialer, Contacts & SMS (strictly THIS device's own SIM)
+    fun refreshLocalSimPersonalData() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val contacts = runCatching { localContactsCallsEngine.loadRichContacts(maxContacts = 1500, includeThumbnails = false) }.getOrDefault(emptyList())
+            val calls = runCatching { localContactsCallsEngine.loadPagedCallLogs(limit = 120, offset = 0) }.getOrDefault(emptyList())
+            val (threads, msgsByThread) = runCatching {
+                localSmsMmsEngine.loadThreadsAndMessages(
+                    maxMessages = 250,
+                    maxMessagesPerThread = 25,
+                    resolveContactName = { addr -> localContactsCallsEngine.resolveContactNameForNumber(addr) }
+                )
+            }.getOrDefault(emptyList<SmsThreadSummary>() to emptyMap())
+            val now = System.currentTimeMillis()
+            _uiState.update { cur ->
+                val activeTid = cur.localPersonalData.activeThreadId
+                val activeMsgs = activeTid?.let { msgsByThread[it] } ?: cur.localPersonalData.activeThreadMessages
+                cur.copy(
+                    localPersonalData = cur.localPersonalData.copy(
+                        activePeerId = "node-local",
+                        contacts = contacts,
+                        callHistory = calls,
+                        smsThreads = threads,
+                        threadMessagesByThreadId = msgsByThread,
+                        activeThreadMessages = activeMsgs,
+                        lastContactsSyncMs = now,
+                        lastCallHistorySyncMs = now,
+                        lastSmsSyncMs = now,
+                        lastStatusNote = if (cur.localNode.hasSimCard) "This device SIM" else "No SIM card on this device"
+                    )
+                )
+            }
+        }
+    }
+
+    fun loadLocalSmsThreadMessages(threadId: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val msgs = runCatching { localSmsMmsEngine.loadThreadMessages(threadId, limit = 120) }.getOrDefault(emptyList())
+            _uiState.update { cur ->
+                cur.copy(
+                    localPersonalData = cur.localPersonalData.copy(
+                        activeThreadId = threadId,
+                        activeThreadMessages = msgs,
+                        threadMessagesByThreadId = cur.localPersonalData.threadMessagesByThreadId + (threadId to msgs)
+                    )
+                )
+            }
+        }
+    }
+
+    fun dialLocalSimNumber(phoneNumber: String, simSlotIndex: Int = -1) {
+        val clean = phoneNumber.trim()
+        if (clean.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val slots = runCatching { localContactsCallsEngine.loadActiveSimSlots() }.getOrDefault(emptyList())
+            val subId = slots.firstOrNull { it.slotIndex == simSlotIndex }?.subscriptionId ?: -1
+            localContactsCallsEngine.placePhoneCall(clean, subId = subId)
+        }
+    }
+
+    fun sendLocalSimSms(recipientAddress: String, messageBody: String, threadId: Long? = null, simSlotIndex: Int = -1) {
+        val cleanAddr = recipientAddress.trim()
+        val cleanBody = messageBody.trim()
+        if (cleanAddr.isEmpty() || cleanBody.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val slots = runCatching { localContactsCallsEngine.loadActiveSimSlots() }.getOrDefault(emptyList())
+            val subId = slots.firstOrNull { it.slotIndex == simSlotIndex }?.subscriptionId ?: -1
+            localSmsMmsEngine.sendMultipartSmsImmediate(cleanAddr, cleanBody, subId = subId)
+            kotlinx.coroutines.delay(500L)
+            if (threadId != null) {
+                loadLocalSmsThreadMessages(threadId)
+            }
+            refreshLocalSimPersonalData()
+        }
+    }
+
+    fun deleteLocalCallLog(callLogId: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            localContactsCallsEngine.deleteCallLogEntries(listOf(callLogId))
+            refreshLocalSimPersonalData()
+        }
+    }
+
+    fun mutateLocalContact(cmd: ControlPacket.RemoteContactMutationCommand) {
+        viewModelScope.launch(Dispatchers.IO) {
+            localContactsCallsEngine.executeContactMutation(cmd)
+            refreshLocalSimPersonalData()
+        }
+    }
+
     // Comms / Dialer / SMS (Fixes Bug C1 & D1: Never dispatch duplicate DIAL or SMS packets!)
     fun dialNumberWithSim(phoneNumber: String, simSlotIndex: Int = -1) {
         val clean = phoneNumber.trim()
@@ -1345,7 +1488,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         if (!workspacePeerId.isNullOrBlank()) {
             workspaceController.dialNumber(workspacePeerId, clean, simSlotIndex)
         } else {
-            activeTelecomBridge().dialFromCompanion(clean, simSlotIndex = simSlotIndex)
+            dialLocalSimNumber(clean, simSlotIndex)
         }
     }
     fun dialFromCompanion(phoneNumber: String, simSlotIndex: Int = -1) {
@@ -1361,36 +1504,29 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         val cleanBody = messageBody.trim()
         if (cleanAddr.isEmpty() || cleanBody.isEmpty()) return
         val peerId = _uiState.value.selectedWorkspacePeerId
-        val useLocalSimHost = _uiState.value.isHubRole && peerId.isNullOrBlank()
-        activePersonalDataManager().sendOrDispatchSms(
-            recipient = cleanAddr,
-            body = cleanBody,
-            threadId = threadId,
-            simSlotIndex = simSlotIndex,
-            isHubRole = useLocalSimHost
-        )
         if (!peerId.isNullOrBlank()) {
-            workspaceController.onPersonalDataUpdated(peerId, activePersonalDataManager().state.value)
+            workspaceController.sendSms(peerId, cleanAddr, cleanBody, threadId, simSlotIndex)
+        } else {
+            sendLocalSimSms(cleanAddr, cleanBody, threadId, simSlotIndex)
         }
     }
     fun loadSmsThreadMessages(threadId: Long, recipientAddress: String? = null) {
         _uiState.value.selectedWorkspacePeerId?.let { selectSmsThreadForPeer(it, threadId, recipientAddress) }
-            ?: activePersonalDataManager().loadOrRequestThreadMessages(threadId, recipientAddress, _uiState.value.isHubRole)
+            ?: loadLocalSmsThreadMessages(threadId)
     }
-    fun syncContactsNow() { _uiState.value.selectedWorkspacePeerId?.let { syncContactsForPeer(it) } ?: activePersonalDataManager().syncOrRequestContacts(_uiState.value.isHubRole) }
-    fun syncCallHistoryNow() { _uiState.value.selectedWorkspacePeerId?.let { syncCallHistoryForPeer(it) } ?: activePersonalDataManager().syncOrRequestCallHistory(_uiState.value.isHubRole) }
-    fun syncSmsThreadsNow() { _uiState.value.selectedWorkspacePeerId?.let { syncSmsThreadsForPeer(it) } ?: activePersonalDataManager().syncOrRequestSmsThreads(_uiState.value.isHubRole) }
+    fun syncContactsNow() { _uiState.value.selectedWorkspacePeerId?.let { syncContactsForPeer(it) } ?: refreshLocalSimPersonalData() }
+    fun syncCallHistoryNow() { _uiState.value.selectedWorkspacePeerId?.let { syncCallHistoryForPeer(it) } ?: refreshLocalSimPersonalData() }
+    fun syncSmsThreadsNow() { _uiState.value.selectedWorkspacePeerId?.let { syncSmsThreadsForPeer(it) } ?: refreshLocalSimPersonalData() }
     fun loadOlderCommsPage(scope: DataSyncScope) {
         val peerId = _uiState.value.selectedWorkspacePeerId
-        val useLocalHub = _uiState.value.isHubRole && peerId.isNullOrBlank()
+        if (peerId.isNullOrBlank()) {
+            refreshLocalSimPersonalData()
+            return
+        }
         val mgr = activePersonalDataManager()
-        if (!peerId.isNullOrBlank()) {
-            mgr.setActivePeerId(peerId)
-        }
-        mgr.loadNextPage(scope, useLocalHub)
-        if (!peerId.isNullOrBlank()) {
-            workspaceController.onPersonalDataUpdated(peerId, mgr.state.value)
-        }
+        mgr.setActivePeerId(peerId)
+        mgr.loadNextPage(scope, isHubRole = false)
+        workspaceController.onPersonalDataUpdated(peerId, mgr.state.value)
     }
     fun copyOtpToClipboard(otpCode: String) {
         val cm = getApplication<Application>().getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -1829,7 +1965,51 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     }
     fun disconnectBluetoothDevice(deviceId: String) { (boundRouter ?: HybridTransportService.activeRouter)?.disconnectBtDevice(deviceId) }
     fun upsertSavedPeer(record: SavedPeerRecord) { settingsStore.upsertSavedPeer(record); _uiState.update { it.copy(savedPeers = settingsStore.savedPeers.value) } }
-    fun removeSavedPeer(deviceId: String) { settingsStore.removeSavedPeer(deviceId); _uiState.update { it.copy(savedPeers = settingsStore.savedPeers.value) } }
+    fun removeSavedPeer(deviceId: String) {
+        val router = boundRouter ?: HybridTransportService.activeRouter
+        if (router != null) {
+            router.forgetPeerPermanently(
+                peerId = deviceId,
+                notifyRemotePeer = true,
+                onPeerWiped = {
+                    workspaceController.removePeerWorkspace(deviceId)
+                    _uiState.update { cur ->
+                        cur.copy(
+                            savedPeers = settingsStore.savedPeers.value,
+                            defaultPeerId = settingsStore.defaultPeerId.value.orEmpty(),
+                            selectedWorkspacePeerId = if (cur.selectedWorkspacePeerId == deviceId) null else cur.selectedWorkspacePeerId,
+                            isConnectingPeerId = if (cur.isConnectingPeerId == deviceId) null else cur.isConnectingPeerId
+                        )
+                    }
+                }
+            )
+        } else {
+            val saved = settingsStore.savedPeers.value.firstOrNull { it.deviceId == deviceId }
+            settingsStore.removeSavedPeer(deviceId)
+            activeDeviceTlsKeystore().removePinnedPeer(deviceId)
+            deviceChatHubStore.deleteAllChatsForPeer(deviceId, setOfNotNull(saved?.btMac, saved?.lastIp))
+            activePersonalDataManager().clearPeerCache(deviceId)
+            fallbackNotificationFilterManager.clearNotificationsForPeer(deviceId)
+            workspaceController.removePeerWorkspace(deviceId)
+        }
+        _uiState.update { cur ->
+            cur.copy(
+                savedPeers = settingsStore.savedPeers.value,
+                defaultPeerId = settingsStore.defaultPeerId.value.orEmpty(),
+                selectedWorkspacePeerId = if (cur.selectedWorkspacePeerId == deviceId) null else cur.selectedWorkspacePeerId,
+                isConnectingPeerId = if (cur.isConnectingPeerId == deviceId) null else cur.isConnectingPeerId
+            )
+        }
+    }
+    fun connectByIp(ip: String) {
+        val cleanIp = ip.trim()
+        if (cleanIp.isEmpty()) return
+        _uiState.update { it.copy(isConnectingPeerId = cleanIp) }
+        (boundRouter ?: HybridTransportService.activeRouter)?.connectSavedPeerByIp("manual-$cleanIp", cleanIp)
+    }
+    fun shutDownAppCompletely() {
+        HybridTransportService.shutDownApp(getApplication())
+    }
     fun renameSavedPeer(deviceId: String, name: String) { settingsStore.renameSavedPeer(deviceId, name); _uiState.update { it.copy(savedPeers = settingsStore.savedPeers.value) } }
     fun setDefaultSavedPeer(deviceId: String) { settingsStore.setDefaultPeerId(deviceId); _uiState.update { it.copy(defaultPeerId = deviceId, savedPeers = settingsStore.savedPeers.value) } }
     fun disconnectPeerKeepSaved(deviceId: String) { (boundRouter ?: HybridTransportService.activeRouter)?.disconnectPeerKeepSaved(deviceId) }
@@ -1933,12 +2113,17 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         )
     }
     fun startCameraQrScanner(previewTextureView: TextureView? = null, onScanned: (ControlPacket.QrPairingPayload) -> Unit = { connectFromQrPayload(it) }) {
-        _uiState.update { it.copy(isQrCameraScanning = true) }
+        _uiState.update { it.copy(isQrCameraScanning = true, qrScanStatus = "Scanning Host QR...") }
+        val mainSafeCallback: (ControlPacket.QrPairingPayload) -> Unit = { decoded ->
+            viewModelScope.launch {
+                onScanned(decoded)
+            }
+        }
         val router = boundRouter ?: HybridTransportService.activeRouter
         if (router != null) {
-            router.qrPairingManager.startCameraQrScanner(previewTextureView, onScanned)
+            router.qrPairingManager.startCameraQrScanner(previewTextureView, mainSafeCallback)
         } else {
-            fallbackQrPairingManager.startCameraQrScanner(previewTextureView, onScanned)
+            fallbackQrPairingManager.startCameraQrScanner(previewTextureView, mainSafeCallback)
         }
     }
     fun stopCameraQrScanner() {
@@ -1962,9 +2147,18 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         val targetKey = payload.deviceId.ifBlank {
             payload.btMac.ifBlank { payload.lanIpv4.ifBlank { payload.groupOwnerIp } }
         }
+        val targetLabel = payload.deviceName.ifBlank { targetKey.ifBlank { "Host" } }
+        val expectedPriority = if (payload.qrTransportMode == QrTransportMode.BLUETOOTH) {
+            ConnectionPriority.BLUETOOTH_LOW_POWER
+        } else {
+            ConnectionPriority.WIFI_HOTSPOT_FIRST
+        }
+        settingsStore.setConnectionPriority(expectedPriority)
         _uiState.update {
             it.copy(
-                isConnectingPeerId = targetKey
+                connectionPriority = expectedPriority,
+                isConnectingPeerId = targetKey,
+                qrScanStatus = "Connecting to $targetLabel..."
             )
         }
         val router = boundRouter ?: HybridTransportService.activeRouter
@@ -1973,6 +2167,12 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
             router.connectFromQrPayload(payload)
         } else {
             pendingQrConnectPayload = payload
+            runCatching {
+                HybridTransportService.start(
+                    getApplication(),
+                    hubMode = settingsStore.resolveIsHubRole()
+                )
+            }
         }
     }
 
@@ -1983,7 +2183,11 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         (boundRouter ?: HybridTransportService.activeRouter)?.setRole(isHub)
         _uiState.update { it.copy(topologyMode = mode, isHubRole = isHub) }
     }
-    fun setConnectionPriority(p: ConnectionPriority) { settingsStore.setConnectionPriority(p); _uiState.update { it.copy(connectionPriority = p) } }
+    fun setConnectionPriority(p: ConnectionPriority) {
+        settingsStore.setConnectionPriority(p)
+        _uiState.update { it.copy(connectionPriority = p) }
+        (boundRouter ?: HybridTransportService.activeRouter)?.setRole(settingsStore.resolveIsHubRole())
+    }
     fun setHotspotBand(b: HotspotBand) { _uiState.update { it.copy(selectedHotspotBand = b) } }
     fun setHotspotAutoWakeEnabled(e: Boolean) { settingsStore.setHotspotAutoWakeEnabled(e); _uiState.update { it.copy(hotspotAutoWakeEnabled = e) } }
     fun setAllowHotspotPasswordSharing(e: Boolean) { settingsStore.setAllowHotspotPasswordSharing(e); _uiState.update { it.copy(allowHotspotPasswordSharing = e) } }
@@ -2283,14 +2487,30 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     fun permissionsForCapability(capId: String): Array<String> =
         PermissionRequirementChecker.getMissingRuntimePermissionsForCapability(getApplication(), capId).toTypedArray()
 
+    private fun detectLocalSimPresence(context: Context): Boolean {
+        val hasTelephony = context.packageManager?.hasSystemFeature(android.content.pm.PackageManager.FEATURE_TELEPHONY) == true
+        if (!hasTelephony) return false
+        return runCatching {
+            val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? android.telephony.TelephonyManager
+            val simState = tm?.simState ?: android.telephony.TelephonyManager.SIM_STATE_UNKNOWN
+            when (simState) {
+                android.telephony.TelephonyManager.SIM_STATE_ABSENT,
+                android.telephony.TelephonyManager.SIM_STATE_NOT_READY,
+                android.telephony.TelephonyManager.SIM_STATE_PERM_DISABLED -> false
+                else -> true
+            }
+        }.getOrDefault(false)
+    }
+
     private fun readLocalDeviceState(isBackpack: Boolean): PeerDeviceState {
         val app = getApplication<Application>()
         val isTab = app.resources.configuration.smallestScreenWidthDp >= 600
+        val hasSim = detectLocalSimPresence(app)
         val allowReceiver = settingsStore.allowReceiverStudioBroadcast.value ||
             settingsStore.topologyMode.value == TopologyMode.SIMULTANEOUS
         val caps = PermissionRequirementChecker.readLocalCapabilities(
             context = app,
-            hasSimCard = true,
+            hasSimCard = hasSim,
             allowReceiverBroadcast = allowReceiver
         )
         return PeerDeviceState(
@@ -2302,8 +2522,63 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
             isBackpackMode = isBackpack,
             activeTransport = TransportType.NONE,
             isTablet = isTab,
-            hasSimCard = true,
+            hasSimCard = hasSim,
             capabilities = caps
         )
+    }
+
+    private fun activeTempNearbyEngine(): com.omni.bridge.transport.TempNearbyBroadcastEngine =
+        (boundRouter ?: HybridTransportService.activeRouter)?.tempNearbyEngine ?: fallbackTempNearbyEngine
+
+    fun startTempNearbyBroadcast(
+        kind: com.omni.bridge.transport.TempBroadcastKind,
+        title: String = "",
+        passcode: String = ""
+    ) {
+        activeTempNearbyEngine().startBroadcast(kind = kind, title = title, passcode = passcode)
+    }
+
+    fun stopTempNearbyBroadcast() {
+        activeTempNearbyEngine().stopBroadcast()
+    }
+
+    fun setTempNearbyReceiving(enabled: Boolean) {
+        activeTempNearbyEngine().setReceivingEnabled(enabled)
+    }
+
+    fun joinTempNearbyBroadcast(
+        broadcast: com.omni.bridge.transport.DiscoveredTempBroadcast,
+        enteredPasscode: String = ""
+    ): String? {
+        val result = activeTempNearbyEngine().joinDiscoveredBroadcast(broadcast, enteredPasscode)
+        val guest = result.getOrElse { return it.message ?: "Incorrect passcode" }
+        when (guest.kind) {
+            com.omni.bridge.transport.TempBroadcastKind.AUDIO_SHARE,
+            com.omni.bridge.transport.TempBroadcastKind.STUDIO_GROUP,
+            com.omni.bridge.transport.TempBroadcastKind.SYNC_PLAY -> {
+                if (!activeAudioEngine().state.value.isReceiving) {
+                    activeAudioEngine().startSecondaryReceiver()
+                }
+            }
+            com.omni.bridge.transport.TempBroadcastKind.QUICK_SHARE -> {
+                if (guest.quickShareUrl.isNotBlank()) {
+                    runCatching {
+                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(guest.quickShareUrl)).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        getApplication<Application>().startActivity(intent)
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    fun leaveTempGuestSession() {
+        val activeKind = activeTempNearbyEngine().state.value.activeGuestSession?.kind
+        activeTempNearbyEngine().leaveGuestSession()
+        if (activeKind != null && activeKind != com.omni.bridge.transport.TempBroadcastKind.QUICK_SHARE) {
+            activeAudioEngine().stopReceiverPipeline()
+        }
     }
 }

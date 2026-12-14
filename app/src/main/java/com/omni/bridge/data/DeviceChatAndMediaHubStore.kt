@@ -111,7 +111,10 @@ data class DeviceChatHubUiState(
     val statusBannerText: String? = null
 ) {
     fun itemsForPeer(peerId: String, filter: DeviceChatFilter = activeFilter): List<DeviceChatItem> {
-        val raw = threadsByPeerId[peerId.trim()].orEmpty()
+        val clean = peerId.trim()
+        val raw = threadsByPeerId[clean]
+            ?: threadsByPeerId.entries.firstOrNull { it.key.equals(clean, ignoreCase = true) }?.value
+            ?: emptyList()
         return when (filter) {
             DeviceChatFilter.ALL -> raw
             DeviceChatFilter.TEXT -> raw.filter { it.kind == DeviceChatItemKind.TEXT }
@@ -121,8 +124,13 @@ data class DeviceChatHubUiState(
         }
     }
 
-    fun queuedCountForPeer(peerId: String): Int =
-        threadsByPeerId[peerId.trim()].orEmpty().count { it.status == DeviceChatDeliveryStatus.QUEUED_OFFLINE }
+    fun queuedCountForPeer(peerId: String): Int {
+        val clean = peerId.trim()
+        val raw = threadsByPeerId[clean]
+            ?: threadsByPeerId.entries.firstOrNull { it.key.equals(clean, ignoreCase = true) }?.value
+            ?: emptyList()
+        return raw.count { it.status == DeviceChatDeliveryStatus.QUEUED_OFFLINE }
+    }
 }
 
 /**
@@ -220,21 +228,23 @@ class DeviceChatAndMediaHubStore(
         upsertItem(cleanPeerId, item)
 
         if (isOnline) {
-            val sent = onSendPacket(
-                ControlPacket.DirectChatMessagePacket(
-                    messageId = item.messageId,
-                    senderDeviceId = item.senderDeviceId,
-                    senderName = item.senderName,
-                    targetDeviceId = cleanPeerId,
-                    timestampMs = item.timestampMs,
-                    kind = item.kind.name,
-                    textBody = item.textBody,
-                    forwardedFromDeviceName = forwardedFromDeviceName
-                ),
-                cleanPeerId
-            )
-            if (!sent) {
-                upsertItem(cleanPeerId, item.copy(status = DeviceChatDeliveryStatus.QUEUED_OFFLINE))
+            scope.launch(Dispatchers.IO) {
+                val sent = onSendPacket(
+                    ControlPacket.DirectChatMessagePacket(
+                        messageId = item.messageId,
+                        senderDeviceId = item.senderDeviceId,
+                        senderName = item.senderName,
+                        targetDeviceId = cleanPeerId,
+                        timestampMs = item.timestampMs,
+                        kind = item.kind.name,
+                        textBody = item.textBody,
+                        forwardedFromDeviceName = forwardedFromDeviceName
+                    ),
+                    cleanPeerId
+                )
+                if (!sent) {
+                    upsertItem(cleanPeerId, item.copy(status = DeviceChatDeliveryStatus.QUEUED_OFFLINE))
+                }
             }
         } else {
             onTriggerContinuousDiscoveryForOfflineTarget(cleanPeerId)
@@ -455,8 +465,15 @@ class DeviceChatAndMediaHubStore(
         peerIp: String?,
         peerHttpPort: Int
     ) {
-        val threadPeerId = packet.senderDeviceId.takeIf { it.isNotBlank() } ?: fallbackPeerId
+        val rawCandidateId = packet.senderDeviceId.takeIf { it.isNotBlank() } ?: fallbackPeerId
+        val resolvedPeer = connectedPeerResolver(rawCandidateId)
+            ?: connectedPeerResolver(fallbackPeerId)
+        val threadPeerId = (resolvedPeer?.deviceId?.takeIf { it.isNotBlank() } ?: rawCandidateId).trim()
         if (threadPeerId.isBlank()) return
+        // Merge any earlier alias thread (e.g. bt-<MAC> / lan-<IP>) into the canonical peer ID
+        if (fallbackPeerId.isNotBlank() && !fallbackPeerId.equals(threadPeerId, ignoreCase = true)) {
+            mergeAliasThreadIfPresent(aliasPeerId = fallbackPeerId.trim(), canonicalPeerId = threadPeerId)
+        }
 
         if (packet.messageId.isNotBlank()) {
             synchronized(processedLock) {
@@ -867,14 +884,77 @@ class DeviceChatAndMediaHubStore(
         _state.update { it.copy(threadsByPeerId = nextMap) }
         persistThreadsToDisk(nextMap)
         if (notifyPeer) {
-            onSendPacket(
-                ControlPacket.DirectChatDeletePacket(
-                    messageId = messageId,
-                    senderDeviceId = localDeviceIdProvider(),
-                    targetDeviceId = cleanPeerId
-                ),
-                cleanPeerId
+            scope.launch(Dispatchers.IO) {
+                onSendPacket(
+                    ControlPacket.DirectChatDeletePacket(
+                        messageId = messageId,
+                        senderDeviceId = localDeviceIdProvider(),
+                        targetDeviceId = cleanPeerId
+                    ),
+                    cleanPeerId
+                )
+            }
+        }
+    }
+
+    /**
+     * Permanently wipes every chat message and cached local chat media file associated
+     * with a forgotten peer (including any transport alias keys).
+     */
+    fun deleteAllChatsForPeer(peerId: String, aliasIds: Set<String> = emptySet()) {
+        val keysToPurge = (aliasIds + peerId)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        if (keysToPurge.isEmpty()) return
+
+        val filesToDelete = mutableListOf<String>()
+        _state.update { cur ->
+            val remaining = LinkedHashMap<String, List<DeviceChatItem>>()
+            cur.threadsByPeerId.forEach { (key, items) ->
+                val matches = keysToPurge.any { it.equals(key, ignoreCase = true) }
+                if (matches) {
+                    items.forEach { item ->
+                        if (item.localFilePath.isNotBlank()) filesToDelete += item.localFilePath
+                    }
+                } else {
+                    remaining[key] = items
+                }
+            }
+            persistThreadsToDisk(remaining)
+            cur.copy(
+                threadsByPeerId = remaining,
+                forwardCandidateItem = cur.forwardCandidateItem?.takeUnless { cand ->
+                    keysToPurge.any { it.equals(cand.peerDeviceId, ignoreCase = true) }
+                }
             )
+        }
+        scope.launch(Dispatchers.IO) {
+            filesToDelete.forEach { path ->
+                runCatching {
+                    val f = File(path)
+                    if (f.exists() && f.absolutePath.contains("ChatMedia", ignoreCase = true)) {
+                        f.delete()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun mergeAliasThreadIfPresent(aliasPeerId: String, canonicalPeerId: String) {
+        val current = _state.value.threadsByPeerId
+        val aliasItems = current[aliasPeerId].orEmpty()
+        if (aliasItems.isEmpty()) return
+        _state.update { cur ->
+            val existingCanonical = cur.threadsByPeerId[canonicalPeerId].orEmpty()
+            val merged = (existingCanonical + aliasItems.map { it.copy(peerDeviceId = canonicalPeerId) })
+                .associateBy { it.messageId }
+                .values
+                .sortedBy { it.timestampMs }
+                .takeLast(MAX_ITEMS_PER_PEER)
+            val nextMap = (cur.threadsByPeerId - aliasPeerId) + (canonicalPeerId to merged)
+            persistThreadsToDisk(nextMap)
+            cur.copy(threadsByPeerId = nextMap)
         }
     }
 

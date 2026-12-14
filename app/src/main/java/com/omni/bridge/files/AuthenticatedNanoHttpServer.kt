@@ -672,11 +672,18 @@ class AuthenticatedNanoHttpServer(
     }
 
     private fun handleList(rawPath: String?, rawBucket: String? = null): Response {
-        val primaryRoot = rootProvider().canonicalFile
-        val root = if (primaryRoot.listFiles() != null) {
+        val primaryRoot = runCatching { rootProvider().canonicalFile }.getOrElse {
+            return newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "Ask host or receiver to allow file access")
+        }
+        val canListPrimary = runCatching { primaryRoot.listFiles() != null }.getOrDefault(false)
+        val root = if (canListPrimary) {
             primaryRoot
         } else {
-            RemoteFileAndStreamServer.defaultDownloadsDirectory(appContext).canonicalFile
+            val fallback = RemoteFileAndStreamServer.defaultDownloadsDirectory(appContext).canonicalFile
+            if (!rawPath.isNullOrBlank()) {
+                return newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "Ask host or receiver to allow file access")
+            }
+            fallback
         }
         val secret = sessionTokenProvider()?.takeIf { it.isNotBlank() }
             ?: return newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "Session token unavailable")
@@ -689,10 +696,14 @@ class AuthenticatedNanoHttpServer(
             val freeBytes = (stat?.availableBytes?.takeIf { it > 0L } ?: root.usableSpace).coerceAtLeast(1024L * 1024L)
             val totalBytes = (stat?.totalBytes?.takeIf { it > 0L } ?: root.totalSpace).coerceAtLeast(freeBytes)
             val extRoot = runCatching { Environment.getExternalStorageDirectory()?.canonicalFile }.getOrNull()
-            val bucketEntries = mediaStoreEngine.queryMediaBucketEntries(
-                bucketFilter = bucketFilter,
-                sessionSecret = secret
-            ).map { entry ->
+            val bucketEntries = runCatching {
+                mediaStoreEngine.queryMediaBucketEntries(
+                    bucketFilter = bucketFilter,
+                    sessionSecret = secret
+                )
+            }.getOrElse {
+                return newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "Ask host or receiver to allow file access")
+            }.map { entry ->
                 val canonEntry = runCatching { File(entry.path).canonicalFile }.getOrNull()
                 val relBase = if (extRoot != null && canonEntry != null &&
                     (canonEntry.path == extRoot.path || canonEntry.path.startsWith(extRoot.path + File.separator))
@@ -715,12 +726,14 @@ class AuthenticatedNanoHttpServer(
         if (!targetDir.exists() || !targetDir.isDirectory) {
             return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Directory not found")
         }
+        val listedFiles = runCatching { targetDir.listFiles() }.getOrNull()
+            ?: return newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "Ask host or receiver to allow file access")
         val stat = runCatching { StatFs(targetDir.absolutePath) }.getOrNull()
         val freeBytes = (stat?.availableBytes?.takeIf { it > 0L } ?: targetDir.usableSpace).coerceAtLeast(1024L * 1024L)
         val totalBytes = (stat?.totalBytes?.takeIf { it > 0L } ?: targetDir.totalSpace).coerceAtLeast(freeBytes)
 
-        val directChildren = targetDir.listFiles()?.sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase() }))
-            ?.map { file ->
+        val directChildren = listedFiles.sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase() }))
+            .map { file ->
                 val rel = file.canonicalFile.relativeToOrSelf(root).path.replace('\\', '/')
                 val isDir = file.isDirectory
                 val mime = if (isDir) "inode/directory" else RemoteFileAndStreamServer.guessMimeType(file.name)

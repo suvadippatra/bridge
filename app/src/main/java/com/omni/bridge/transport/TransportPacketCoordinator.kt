@@ -397,7 +397,11 @@ class TransportPacketCoordinator(
                     else -> router.bluetoothTransport.getPeerBtSignalPercent(btAddress ?: canonicalId)
                 }
                 val isSavedPeer = router.settingsStore.findSavedPeerByIdOrMac(canonicalId, btAddress) != null
-                val isStillVerifying = !isSavedPeer &&
+                val isForgotten = router.isPeerForgotten(canonicalId, btAddress)
+                if (isForgotten) {
+                    return rawPacket
+                }
+                val isStillVerifying = !isSavedPeer ||
                     mergedExisting?.connectionLifecycleState == ConnectionLifecycleState.VERIFYING
                 val base = rawPacket.state.copy(
                     deviceId = canonicalId,

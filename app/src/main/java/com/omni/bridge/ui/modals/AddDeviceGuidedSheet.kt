@@ -60,6 +60,15 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import android.Manifest
+import android.bluetooth.BluetoothManager
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
 import com.omni.bridge.BtDeviceClassIcon
 import com.omni.bridge.ConnectionLifecycleState
 import com.omni.bridge.DiscoveredBtDevice
@@ -69,6 +78,7 @@ import com.omni.bridge.PendingPairingSession
 import com.omni.bridge.QrTransportMode
 import com.omni.bridge.TopologyMode
 import com.omni.bridge.WifiDirectPeerInfo
+import com.omni.bridge.data.ConnectionPriority
 
 /**
  * Compact active verification banner shown ONLY when a 6-digit pairing verification handshake
@@ -170,17 +180,73 @@ fun AddDeviceGuidedSheet(
     isBluetoothDiscoverable: Boolean = true,
     onRequestBtDiscoverable: () -> Unit = {},
     onConnectByIp: ((String) -> Unit)? = null,
+    connectionPriority: ConnectionPriority = ConnectionPriority.WIFI_HOTSPOT_FIRST,
+    onSelectConnectionPriority: (ConnectionPriority) -> Unit = {},
+    onOpenTempConnect: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     var activeTabIndex by remember { mutableStateOf(0) } // 0 = Scan / Show QR, 1 = Nearby Devices
     var selectedRole by remember(topologyMode) {
         mutableStateOf(if (topologyMode == TopologyMode.RECEIVER) TopologyMode.RECEIVER else TopologyMode.HOST)
     }
-    var selectedTransport by remember { mutableStateOf(QrTransportMode.WIFI) }
+    var selectedTransport by remember(connectionPriority) {
+        mutableStateOf(
+            if (connectionPriority == ConnectionPriority.BLUETOOTH_LOW_POWER) {
+                QrTransportMode.BLUETOOTH
+            } else {
+                QrTransportMode.WIFI
+            }
+        )
+    }
     var isAudioModeSelected by remember { mutableStateOf(false) }
     var promptedBtDiscoverable by remember { mutableStateOf(false) }
-    var showProTools by remember { mutableStateOf(false) }
-    var manualIpInput by remember { mutableStateOf("") }
+    var btPermissionHint by remember { mutableStateOf("") }
+
+    val requiredBtScanPermissions = remember {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            arrayOf(
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.BLUETOOTH_CONNECT
+            )
+        } else {
+            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+    }
+
+    fun hasBtDiscoveryPermissions(): Boolean {
+        return requiredBtScanPermissions.all { perm ->
+            ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    val btPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val granted = results.values.all { it } || hasBtDiscoveryPermissions()
+        if (granted) {
+            btPermissionHint = ""
+            onStartBluetoothScan()
+        } else {
+            btPermissionHint = "Bluetooth discovery permission is required to search Bluetooth devices."
+        }
+    }
+
+    fun requestBluetoothScanWithPermission() {
+        if (hasBtDiscoveryPermissions()) {
+            btPermissionHint = ""
+            onStartBluetoothScan()
+        } else {
+            btPermissionLauncher.launch(requiredBtScanPermissions)
+        }
+    }
+
+    val isBluetoothAdapterEnabled = remember(context, activeTabIndex, selectedTransport, discoveredBtDevices.size) {
+        runCatching {
+            val mgr = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            mgr?.adapter?.isEnabled == true
+        }.getOrDefault(false)
+    }
 
     androidx.compose.runtime.LaunchedEffect(selectedRole, selectedTransport, isBluetoothDiscoverable, activeTabIndex) {
         if (selectedRole == TopologyMode.HOST &&
@@ -196,12 +262,18 @@ fun AddDeviceGuidedSheet(
     val effectiveRole = selectedRole
     val targetOppositeRole = if (effectiveRole == TopologyMode.HOST) TopologyMode.RECEIVER else TopologyMode.HOST
 
+    // Symmetric role filtering:
+    // - When local role is HOST, hide other HOST devices.
+    // - When local role is RECEIVER, hide other RECEIVER devices.
     val roleFilteredBtPeers = remember(discoveredBtDevices, effectiveRole, targetOppositeRole) {
         discoveredBtDevices
             .filter { dev ->
                 if (dev.deviceClass == BtDeviceClassIcon.AUDIO) return@filter false
-                // Strictly show live available devices (never already-connected or stale offline saved entries)
-                dev.hasLiveRssi && dev.connectionStatus != com.omni.bridge.BtConnectionStatus.CONNECTED
+                if (!dev.hasLiveRssi || dev.connectionStatus == com.omni.bridge.BtConnectionStatus.CONNECTED) {
+                    return@filter false
+                }
+                val peerRole = dev.advertisedRole
+                peerRole == null || peerRole == TopologyMode.SIMULTANEOUS || peerRole != effectiveRole
             }
             .sortedWith(
                 compareByDescending<com.omni.bridge.DiscoveredBtDevice> {
@@ -213,11 +285,15 @@ fun AddDeviceGuidedSheet(
     }
 
     val roleFilteredWifiPeers = remember(discoveredLanPeers, effectiveRole, targetOppositeRole) {
-        discoveredLanPeers.sortedWith(
-            compareByDescending<com.omni.bridge.DiscoveredLanPeer> {
-                it.topologyMode == targetOppositeRole
-            }.thenBy { it.deviceName.lowercase() }
-        )
+        discoveredLanPeers
+            .filter { peer ->
+                peer.topologyMode == TopologyMode.SIMULTANEOUS || peer.topologyMode != effectiveRole
+            }
+            .sortedWith(
+                compareByDescending<com.omni.bridge.DiscoveredLanPeer> {
+                    it.topologyMode == targetOppositeRole
+                }.thenBy { it.deviceName.lowercase() }
+            )
     }
 
     val roleFilteredP2pPeers = remember(discoveredWifiDirectPeers, roleFilteredWifiPeers, effectiveRole, targetOppositeRole) {
@@ -225,7 +301,9 @@ fun AddDeviceGuidedSheet(
         val lanNames = roleFilteredWifiPeers.map { it.deviceName.trim().lowercase() }.toSet()
         discoveredWifiDirectPeers
             .filter { p2p ->
-                (p2p.peerDeviceId.isBlank() || !lanIds.contains(p2p.peerDeviceId.lowercase())) &&
+                val roleOk = p2p.role == null || p2p.role == TopologyMode.SIMULTANEOUS || p2p.role != effectiveRole
+                roleOk &&
+                    (p2p.peerDeviceId.isBlank() || !lanIds.contains(p2p.peerDeviceId.lowercase())) &&
                     !lanNames.contains(p2p.deviceName.trim().lowercase())
             }
             .sortedWith(
@@ -281,7 +359,7 @@ fun AddDeviceGuidedSheet(
                                 when {
                                     isAudioModeSelected -> onStartAudioScan()
                                     selectedTransport == QrTransportMode.WIFI -> onStartWifiScan()
-                                    else -> onStartBluetoothScan()
+                                    else -> requestBluetoothScanWithPermission()
                                 }
                             },
                             modifier = Modifier
@@ -330,7 +408,7 @@ fun AddDeviceGuidedSheet(
                             when {
                                 isAudioModeSelected -> onStartAudioScan()
                                 selectedTransport == QrTransportMode.WIFI -> onStartWifiScan()
-                                else -> onStartBluetoothScan()
+                                else -> requestBluetoothScanWithPermission()
                             }
                         },
                         modifier = Modifier
@@ -394,6 +472,7 @@ fun AddDeviceGuidedSheet(
                                 onClick = {
                                     isAudioModeSelected = false
                                     selectedTransport = QrTransportMode.WIFI
+                                    onSelectConnectionPriority(ConnectionPriority.WIFI_HOTSPOT_FIRST)
                                 },
                                 modifier = Modifier
                                     .weight(1f)
@@ -406,6 +485,7 @@ fun AddDeviceGuidedSheet(
                                 onClick = {
                                     isAudioModeSelected = false
                                     selectedTransport = QrTransportMode.BLUETOOTH
+                                    onSelectConnectionPriority(ConnectionPriority.BLUETOOTH_LOW_POWER)
                                 },
                                 modifier = Modifier
                                     .weight(1f)
@@ -491,6 +571,7 @@ fun AddDeviceGuidedSheet(
                                 onClick = {
                                     isAudioModeSelected = false
                                     selectedTransport = QrTransportMode.WIFI
+                                    onSelectConnectionPriority(ConnectionPriority.WIFI_HOTSPOT_FIRST)
                                     onStartWifiScan()
                                 },
                                 modifier = Modifier
@@ -503,7 +584,8 @@ fun AddDeviceGuidedSheet(
                                 onClick = {
                                     isAudioModeSelected = false
                                     selectedTransport = QrTransportMode.BLUETOOTH
-                                    onStartBluetoothScan()
+                                    onSelectConnectionPriority(ConnectionPriority.BLUETOOTH_LOW_POWER)
+                                    requestBluetoothScanWithPermission()
                                 },
                                 modifier = Modifier
                                     .weight(1f)
@@ -684,6 +766,31 @@ fun AddDeviceGuidedSheet(
                             }
 
                             if (activeTransport == QrTransportMode.BLUETOOTH) {
+                                if (btPermissionHint.isNotBlank()) {
+                                    Surface(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = MaterialTheme.colorScheme.errorContainer
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = btPermissionHint,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            TextButton(onClick = { requestBluetoothScanWithPermission() }) {
+                                                Text("Allow")
+                                            }
+                                        }
+                                    }
+                                }
                                 if (roleFilteredBtPeers.isEmpty()) {
                                     Surface(
                                         modifier = Modifier.fillMaxWidth(),
@@ -711,6 +818,11 @@ fun AddDeviceGuidedSheet(
                                             val friendlyName = btPeer.name.trim()
                                                 .takeIf { it.isNotEmpty() && !it.equals(btPeer.macAddress, ignoreCase = true) }
                                                 ?: "Bluetooth Device"
+                                            val roleBadge = when (btPeer.advertisedRole) {
+                                                TopologyMode.HOST -> "Host"
+                                                TopologyMode.RECEIVER -> "Receiver"
+                                                else -> targetOppositeRole.label
+                                            }
                                             Surface(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
@@ -748,7 +860,7 @@ fun AddDeviceGuidedSheet(
                                                                 overflow = TextOverflow.Ellipsis
                                                             )
                                                             Text(
-                                                                text = "Signal ${btPeer.btSignalPercent}% (${btPeer.rssi} dBm)",
+                                                                text = "$roleBadge · Signal ${btPeer.btSignalPercent}%",
                                                                 style = MaterialTheme.typography.labelSmall,
                                                                 color = MaterialTheme.colorScheme.primary,
                                                                 maxLines = 1
@@ -846,14 +958,19 @@ fun AddDeviceGuidedSheet(
                                                                 maxLines = 1,
                                                                 overflow = TextOverflow.Ellipsis
                                                             )
+                                                            val wifiRoleLabel = when (wifiPeer.topologyMode) {
+                                                                TopologyMode.HOST -> "Host"
+                                                                TopologyMode.RECEIVER -> "Receiver"
+                                                                else -> targetOppositeRole.label
+                                                            }
                                                             Text(
-                                                                text = "Signal $signalPct% · ${
+                                                                text = "$wifiRoleLabel · ${
                                                                     when {
                                                                         isDirect -> "Wi-Fi Direct"
                                                                         isHotspot -> "Hotspot"
                                                                         else -> "Same Wi-Fi"
                                                                     }
-                                                                } (${wifiPeer.host})",
+                                                                }",
                                                                 style = MaterialTheme.typography.labelSmall,
                                                                 color = MaterialTheme.colorScheme.primary,
                                                                 maxLines = 1
@@ -892,6 +1009,11 @@ fun AddDeviceGuidedSheet(
                                             val friendlyName = p2pPeer.deviceName.trim()
                                                 .takeIf { it.isNotEmpty() && !it.equals(p2pPeer.deviceAddress, ignoreCase = true) }
                                                 ?: "Wi-Fi Direct Device"
+                                            val p2pRoleLabel = when (p2pPeer.role) {
+                                                TopologyMode.HOST -> "Host"
+                                                TopologyMode.RECEIVER -> "Receiver"
+                                                else -> targetOppositeRole.label
+                                            }
                                             Surface(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
@@ -925,7 +1047,7 @@ fun AddDeviceGuidedSheet(
                                                                 overflow = TextOverflow.Ellipsis
                                                             )
                                                             Text(
-                                                                text = "Signal 95% · Wi-Fi Direct",
+                                                                text = "$p2pRoleLabel · Wi-Fi Direct",
                                                                 style = MaterialTheme.typography.labelSmall,
                                                                 color = MaterialTheme.colorScheme.primary,
                                                                 maxLines = 1
@@ -957,90 +1079,90 @@ fun AddDeviceGuidedSheet(
                                         }
                                     }
                                 }
+
+                                // Optional subtle Bluetooth peer suggestion ONLY when Bluetooth is already ON
+                                val suggestedBtPeer = remember(isBluetoothAdapterEnabled, roleFilteredBtPeers, targetOppositeRole) {
+                                    if (!isBluetoothAdapterEnabled) null
+                                    else roleFilteredBtPeers.firstOrNull {
+                                        it.advertisedRole == targetOppositeRole ||
+                                            (it.advertisedRole == null && (it.isBleVerifiedBridge || it.supportsBridgeUuid))
+                                    }
+                                }
+                                if (suggestedBtPeer != null) {
+                                    val btSuggestedRole = suggestedBtPeer.advertisedRole?.label ?: targetOppositeRole.label
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("guided_wifi_bt_suggestion")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                Icon(
+                                                    painter = painterResource(R.drawable.ic_bluetooth),
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                                Text(
+                                                    text = "Bluetooth available: ${suggestedBtPeer.name} ($btSuggestedRole)",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            TextButton(
+                                                onClick = { onConnectBtPeer(suggestedBtPeer) },
+                                                modifier = Modifier.height(36.dp)
+                                            ) {
+                                                Text("Connect", maxLines = 1, softWrap = false)
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
 
-            // Expandable Pro Tools -> Connect by IP
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { showProTools = !showProTools }
-                            .padding(horizontal = 14.dp, vertical = 10.dp)
-                            .testTag("guided_pro_tools_toggle"),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Pro Tools -> Connect by IP",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Icon(
-                            painter = if (showProTools) painterResource(R.drawable.ic_expand_less) else painterResource(R.drawable.ic_expand_more),
-                            contentDescription = if (showProTools) "Collapse Pro Tools" else "Expand Pro Tools",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                    AnimatedVisibility(
-                        visible = showProTools,
-                        enter = expandVertically(animationSpec = tween(200)) + fadeIn(),
-                        exit = shrinkVertically(animationSpec = tween(180)) + fadeOut()
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(start = 14.dp, end = 14.dp, bottom = 12.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            OutlinedTextField(
-                                value = manualIpInput,
-                                onValueChange = { manualIpInput = it },
-                                placeholder = { Text("192.168.1.42") },
-                                singleLine = true,
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("guided_manual_ip_input")
-                            )
-                            Button(
-                                onClick = {
-                                    val ip = manualIpInput.trim()
-                                    if (ip.isNotEmpty()) {
-                                        if (onConnectByIp != null) {
-                                            onConnectByIp(ip)
-                                        } else {
-                                            onConnectLanPeer(
-                                                DiscoveredLanPeer(
-                                                    deviceId = "manual-$ip",
-                                                    deviceName = ip,
-                                                    host = ip
-                                                )
-                                            )
-                                        }
-                                    }
-                                },
-                                enabled = manualIpInput.isNotBlank(),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier
-                                    .height(48.dp)
-                                    .testTag("guided_manual_ip_connect_button")
-                            ) {
-                                Text("Connect", maxLines = 1, softWrap = false)
-                            }
-                        }
-                    }
+            if (onOpenTempConnect != null) {
+                FilledTonalButton(
+                    onClick = {
+                        onDismiss()
+                        onOpenTempConnect()
+                    },
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("guided_temp_connect_button")
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_graphic_eq),
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Temp Connect · Studio & Quick Share",
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }

@@ -53,6 +53,8 @@ class GenericBluetoothAudioAdapter(
     private var systemEqualizer: android.media.audiofx.Equalizer? = null
     private var systemBassBoost: android.media.audiofx.BassBoost? = null
     private var systemLoudnessEnhancer: android.media.audiofx.LoudnessEnhancer? = null
+    @Suppress("DEPRECATION")
+    private var systemVirtualizer: android.media.audiofx.Virtualizer? = null
 
     private val _state = MutableStateFlow(
         AudioAccessoryLiveState(
@@ -186,6 +188,37 @@ class GenericBluetoothAudioAdapter(
         Result.success(Unit)
     }
 
+    override suspend fun setSpatialAudio(enabled: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
+        initSystemAudioEffectsOnce()
+        var applied = false
+        runCatching {
+            val virt = systemVirtualizer
+            if (virt != null) {
+                virt.enabled = enabled
+                if (enabled && virt.strengthSupported) {
+                    virt.setStrength(1000.toShort())
+                }
+                applied = true
+            }
+        }
+        val android13SpatialReady = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            runCatching {
+                val sp = audioManager?.spatializer
+                sp != null && sp.isAvailable && sp.isEnabled
+            }.getOrDefault(false)
+        } else false
+        _state.update {
+            it.copy(
+                spatialAudioEnabled = enabled,
+                lastError = if (!applied && !android13SpatialReady && enabled) {
+                    "System Spatializer unavailable on this device"
+                } else null,
+                statusNotice = "360° Spatial Audio ${if (enabled) "On" else "Off"}"
+            )
+        }
+        Result.success(Unit)
+    }
+
     private fun initSystemAudioEffectsOnce() {
         if (systemEqualizer == null) {
             systemEqualizer = runCatching { android.media.audiofx.Equalizer(0, 0).apply { enabled = true } }.getOrNull()
@@ -196,6 +229,10 @@ class GenericBluetoothAudioAdapter(
         if (systemLoudnessEnhancer == null) {
             systemLoudnessEnhancer = runCatching { android.media.audiofx.LoudnessEnhancer(0) }.getOrNull()
         }
+        if (systemVirtualizer == null) {
+            @Suppress("DEPRECATION")
+            systemVirtualizer = runCatching { android.media.audiofx.Virtualizer(0, 0) }.getOrNull()
+        }
     }
 
     override suspend fun disconnect() {
@@ -204,6 +241,7 @@ class GenericBluetoothAudioAdapter(
         runCatching { systemEqualizer?.release() }; systemEqualizer = null
         runCatching { systemBassBoost?.release() }; systemBassBoost = null
         runCatching { systemLoudnessEnhancer?.release() }; systemLoudnessEnhancer = null
+        runCatching { systemVirtualizer?.release() }; systemVirtualizer = null
         bluetoothAdapter?.let { adapter ->
             runCatching {
                 a2dpProxy?.let { adapter.closeProfileProxy(BluetoothProfile.A2DP, it) }

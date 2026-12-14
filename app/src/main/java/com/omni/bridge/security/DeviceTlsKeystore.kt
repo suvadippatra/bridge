@@ -257,6 +257,24 @@ class DeviceTlsKeystore(
 
     fun getPinnedRecord(peerId: String): PinnedPeerSecurityRecord? = pinnedMap[peerId]
 
+    fun removePinnedPeer(peerId: String) {
+        val cleanId = peerId.trim()
+        if (cleanId.isEmpty()) return
+        val removed = pinnedMap.remove(cleanId)
+        val extraKeys = pinnedMap.keys.filter { it.equals(cleanId, ignoreCase = true) }
+        extraKeys.forEach { pinnedMap.remove(it) }
+        if (removed != null || extraKeys.isNotEmpty()) {
+            persistPinnedRecords()
+        }
+        _state.update {
+            it.copy(
+                pinnedPeers = pinnedMap.toMap(),
+                mitmAlertPeerId = if (it.mitmAlertPeerId?.equals(cleanId, ignoreCase = true) == true) null else it.mitmAlertPeerId,
+                mitmAlertPeerName = if (it.mitmAlertPeerId?.equals(cleanId, ignoreCase = true) == true) null else it.mitmAlertPeerName
+            )
+        }
+    }
+
     private fun ensureIdentityReady() {
         if (cachedCert != null && cachedPrivateKey != null) return
         synchronized(this) {

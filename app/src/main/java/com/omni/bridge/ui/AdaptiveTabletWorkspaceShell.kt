@@ -57,6 +57,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -69,6 +70,7 @@ import androidx.compose.ui.unit.dp
 import com.omni.bridge.ControlPacket
 import com.omni.bridge.PeerDeviceState
 import com.omni.bridge.SavedPeerRecord
+import com.omni.bridge.TopologyMode
 import com.omni.bridge.TransportType
 import com.omni.bridge.ui.components.ResizableSplitPane
 import com.omni.bridge.ui.theme.LocalBridgeSemanticColors
@@ -260,7 +262,11 @@ fun AdaptiveTabletWorkspaceShell(
                                 modifier = Modifier.testTag("ltw_toggle_sidebar_chip")
                             )
 
+                            val hasAnySimAvailable = uiState.localNode.hasSimCard || (activePeer?.hasSimCard == true)
                             TabletTopSection.entries.forEach { section ->
+                                if ((section == TabletTopSection.CALLS || section == TabletTopSection.MESSAGES) && !hasAnySimAvailable) {
+                                    return@forEach
+                                }
                                 val isAvailable = visibleTabs.contains(section.targetTab)
                                 val selected = when {
                                     currentTab == PrimaryTab.SETTINGS -> false
@@ -471,6 +477,11 @@ private fun LinkToWindowsDeviceHeaderCard(
                             softWrap = false,
                             overflow = TextOverflow.Ellipsis
                         )
+                        val roleLabel = when (activePeer?.topologyMode ?: savedDefaultPeer?.topologyMode) {
+                            TopologyMode.RECEIVER -> "Receiver"
+                            TopologyMode.HOST -> "Host"
+                            else -> if (activePeer?.hasSimCard == false || savedDefaultPeer?.hasSimCard == false) "Receiver" else "Host"
+                        }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -483,9 +494,9 @@ private fun LinkToWindowsDeviceHeaderCard(
                             )
                             Text(
                                 text = when {
-                                    isConnected -> shortTransportLabel(activeTransport)
+                                    isConnected -> "$roleLabel · ${shortTransportLabel(activeTransport)}"
                                     isConnecting -> "Connecting..."
-                                    savedDefaultPeer != null -> "Offline"
+                                    savedDefaultPeer != null -> "$roleLabel · Offline"
                                     else -> "Unpaired"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
@@ -714,7 +725,9 @@ private fun MirroredNotificationsFeed(
     Surface(
         shape = RoundedCornerShape(18.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLowest,
-        modifier = modifier.testTag("ltw_mirrored_notifications_feed")
+        modifier = modifier
+            .alpha(if (isConnected) 1f else 0.55f)
+            .testTag("ltw_mirrored_notifications_feed")
     ) {
         Column(
             modifier = Modifier
@@ -744,7 +757,7 @@ private fun MirroredNotificationsFeed(
                         maxLines = 1,
                         softWrap = false
                     )
-                    if (notifications.isNotEmpty()) {
+                    if (isConnected && notifications.isNotEmpty()) {
                         Surface(
                             shape = RoundedCornerShape(999.dp),
                             color = MaterialTheme.colorScheme.primaryContainer
@@ -781,7 +794,7 @@ private fun MirroredNotificationsFeed(
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
-            if (notifications.isEmpty()) {
+            if (!isConnected || notifications.isEmpty()) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -799,7 +812,7 @@ private fun MirroredNotificationsFeed(
                             modifier = Modifier.size(24.dp)
                         )
                         Text(
-                            text = "No notifications",
+                            text = if (!isConnected) "Device disconnected" else "No notifications",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

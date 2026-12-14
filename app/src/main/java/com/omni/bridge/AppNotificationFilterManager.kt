@@ -166,6 +166,14 @@ class AppNotificationFilterManager(
         _mirroredNotifications.value = emptyList()
     }
 
+    fun clearNotificationsForPeer(peerId: String) {
+        val cleanId = peerId.trim()
+        if (cleanId.isEmpty()) return
+        _mirroredNotifications.value = _mirroredNotifications.value.filterNot {
+            it.sourceDeviceId.equals(cleanId, ignoreCase = true)
+        }
+    }
+
     fun notificationsForPeer(peerId: String): List<ControlPacket.MirroredNotificationPacket> {
         val list = _mirroredNotifications.value
         if (peerId.isBlank()) return list

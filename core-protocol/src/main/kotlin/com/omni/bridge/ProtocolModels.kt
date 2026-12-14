@@ -1216,7 +1216,8 @@ enum class PeerLifecycleSignal {
     PEER_SERVICE_STOPPED,
     PEER_MANUAL_DISCONNECT,
     PEER_SLEEP,
-    PEER_RESUMED
+    PEER_RESUMED,
+    PEER_FORGOT_TRUST
 }
 
 @Serializable

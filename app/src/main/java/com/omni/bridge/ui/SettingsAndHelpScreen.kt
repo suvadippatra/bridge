@@ -28,7 +28,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
@@ -36,6 +40,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
@@ -132,7 +137,9 @@ fun SettingsAndHelpScreen(
     onAnnounceCallerIdOnHostAccessoriesChange: (Boolean) -> Unit = {},
     onAutoReadIncomingSmsAloudChange: (Boolean) -> Unit = {},
     onHotspotBandChange: (HotspotBand) -> Unit = {},
-    onToggleFtpServer: (() -> Unit)? = null
+    onToggleFtpServer: (() -> Unit)? = null,
+    onConnectByIp: (String) -> Unit = {},
+    onShutDownApp: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val settingsStore = remember(context) { BridgeSettingsStore(context.applicationContext) }
@@ -324,7 +331,8 @@ fun SettingsAndHelpScreen(
                 ProtocolScreen(
                     uiState = uiState,
                     isExpanded = isExpanded,
-                    onSelectKind = onSelectPacketKind
+                    onSelectKind = onSelectPacketKind,
+                    onConnectByIp = onConnectByIp
                 )
             }
 
@@ -432,6 +440,10 @@ fun SettingsAndHelpScreen(
                         selectedSubPage = tabletDetailPage,
                         onSelectSubPage = { activeSubPage = it }
                     )
+                }
+
+                item {
+                    ShutDownAppRowCard(onShutDownApp = onShutDownApp)
                 }
 
                 item {
@@ -580,7 +592,12 @@ fun SettingsAndHelpScreen(
                 )
             }
 
-            // 4. Version Badge Row
+            // 4. Shut Down App Row
+            item {
+                ShutDownAppRowCard(onShutDownApp = onShutDownApp)
+            }
+
+            // 5. Version Badge Row
             item {
                 AboutVersionRowCard()
             }
@@ -698,6 +715,91 @@ private fun PixelCategoryListSection(
             selected = selectedSubPage == PixelSettingsSubPage.PRO_ADVANCED,
             onClick = { onSelectSubPage(PixelSettingsSubPage.PRO_ADVANCED) },
             rowTestTag = "pixel_row_pro_advanced"
+        )
+    }
+}
+
+@Composable
+private fun ShutDownAppRowCard(
+    onShutDownApp: () -> Unit
+) {
+    var showConfirm by rememberSaveable { mutableStateOf(false) }
+
+    Surface(
+        onClick = { showConfirm = true },
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("settings_shutdown_app_card")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 56.dp)
+                .padding(horizontal = 18.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "Shut down Bridge",
+                    tint = MaterialTheme.colorScheme.error
+                )
+                Text(
+                    text = "Shut Down App",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onErrorContainer
+                )
+            }
+            Text(
+                text = "Exit",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.error
+            )
+        }
+    }
+
+    if (showConfirm) {
+        AlertDialog(
+            onDismissRequest = { showConfirm = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error
+                )
+            },
+            title = { Text("Shut Down Bridge?", fontWeight = FontWeight.Bold) },
+            text = {
+                Text("Disconnects active devices, stops background services and notifications, and closes the app completely.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showConfirm = false
+                        onShutDownApp()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
+                    modifier = Modifier.testTag("confirm_shutdown_app_button")
+                ) {
+                    Text("Shut Down")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { showConfirm = false }) {
+                    Text("Cancel")
+                }
+            }
         )
     }
 }

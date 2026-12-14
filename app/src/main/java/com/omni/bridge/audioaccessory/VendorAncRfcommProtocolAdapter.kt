@@ -347,19 +347,41 @@ class VendorAncRfcommProtocolAdapter(
     }
 
     override suspend fun setAncMode(mode: AncMode): Result<Unit> = withContext(Dispatchers.IO) {
-        if (ensureRfcommConnected()) {
+        initSystemAudioEffectsOnce()
+        val rfcommReady = ensureRfcommConnected()
+        if (rfcommReady) {
             val resp = sendCommand(VendorAncProtocolFraming.CMD_ANC_SET, byteArrayOf(mode.wireCode.toByte()), timeoutMs = 1_200L)
             if (resp != null && resp.payload.isNotEmpty() && resp.payload[0] == VendorAncProtocolFraming.ERR_NOT_IN_EAR) {
                 _state.update { it.copy(lastError = "Wear both earbuds to switch ANC", isWornInEar = false) }
                 return@withContext Result.failure(IllegalStateException("Earbuds not in ear"))
             }
+            val subLevel: Byte = when (mode) {
+                AncMode.DEEP -> 0x03
+                AncMode.MODERATE -> 0x02
+                AncMode.LIGHT -> 0x01
+                AncMode.SMART -> 0x04
+                else -> 0x02
+            }
             if (resp == null || (resp.payload.isNotEmpty() && resp.payload[0] != VendorAncProtocolFraming.ERR_OK)) {
-                // Also send the 2-byte sub-level ANC payload used by realme neckband/TWS firmwares that expect [mode, level]
-                sendCommand(VendorAncProtocolFraming.CMD_ANC_SET, byteArrayOf(mode.wireCode.toByte(), 0x02), timeoutMs = 900L)
+                sendCommand(VendorAncProtocolFraming.CMD_ANC_SET, byteArrayOf(mode.wireCode.toByte(), subLevel), timeoutMs = 1_000L)
+            }
+            // Query back actual ANC state after brief settle if supported
+            delay(150L)
+            sendCommand(VendorAncProtocolFraming.CMD_ANC_STATE, byteArrayOf(0x01), timeoutMs = 800L)?.let { query ->
+                if (query.payload.size >= 2 && query.payload[0] == VendorAncProtocolFraming.ERR_OK) {
+                    val confirmed = AncMode.fromWireCode(query.payload[1].toInt() and 0xFF)
+                    _state.update { it.copy(ancMode = confirmed) }
+                }
             }
         }
         applySystemAncShaping(mode, _state.value.windNoiseReduction, _state.value.vocalBoost)
-        _state.update { it.copy(ancMode = mode, lastError = null, statusNotice = "Noise Control: ${mode.label}") }
+        _state.update {
+            it.copy(
+                ancMode = mode,
+                lastError = if (!rfcommReady) "Control channel unavailable — applied audio profile only" else null,
+                statusNotice = "Noise Control: ${mode.label}"
+            )
+        }
         Result.success(Unit)
     }
 
@@ -433,64 +455,94 @@ class VendorAncRfcommProtocolAdapter(
     }
 
     override suspend fun refreshPairedHosts(): Result<List<PairedHostDevice>> = withContext(Dispatchers.IO) {
-        if (isVendorRfcommVerified) {
-            val resp = sendCommand(VendorAncProtocolFraming.CMD_DUAL_DEVICE_LIST, byteArrayOf(0x01))
+        if (ensureRfcommConnected()) {
+            val resp = sendCommand(VendorAncProtocolFraming.CMD_DUAL_DEVICE_LIST, byteArrayOf(0x01), timeoutMs = 1_200L)
             val parsed = resp?.let { VendorAncProtocolFraming.parseDualDevicesPayload(it.payload) }.orEmpty()
             if (parsed.isNotEmpty()) {
-                _state.update { it.copy(pairedHostDevices = parsed) }
+                _state.update { it.copy(pairedHostDevices = parsed, lastError = null) }
                 return@withContext Result.success(parsed)
             }
         }
-        _state.update { it.copy(pairedHostDevices = emptyList()) }
-        Result.success(emptyList())
+        Result.success(_state.value.pairedHostDevices)
     }
 
     override suspend fun connectSecondaryHost(macBytes: ByteArray): Result<Unit> = withContext(Dispatchers.IO) {
         if (macBytes.size != 6) return@withContext Result.failure(IllegalArgumentException("Invalid MAC"))
-        if (isVendorRfcommVerified) {
-            val payload = ByteArray(7)
-            payload[0] = 0x01
-            for (i in 0 until 6) payload[1 + i] = macBytes[5 - i]
-            sendCommand(VendorAncProtocolFraming.CMD_DUAL_DEVICE_CONTROL, payload)
-            delay(250L)
+        if (ensureRfcommConnected()) {
+            val reversedPayload = ByteArray(7).apply {
+                this[0] = 0x01
+                for (i in 0 until 6) this[1 + i] = macBytes[5 - i]
+            }
+            val resp = sendCommand(VendorAncProtocolFraming.CMD_DUAL_DEVICE_CONTROL, reversedPayload, timeoutMs = 1_200L)
+            if (resp == null || (resp.payload.isNotEmpty() && resp.payload[0] != VendorAncProtocolFraming.ERR_OK)) {
+                val forwardPayload = ByteArray(7).apply {
+                    this[0] = 0x01
+                    for (i in 0 until 6) this[1 + i] = macBytes[i]
+                }
+                sendCommand(VendorAncProtocolFraming.CMD_DUAL_DEVICE_CONTROL, forwardPayload, timeoutMs = 1_000L)
+            }
+            delay(350L)
             refreshPairedHosts()
         } else {
-            _state.update { current ->
-                current.copy(
-                    pairedHostDevices = current.pairedHostDevices.map { host ->
-                        if (host.macBytes.contentEquals(macBytes)) {
-                            host.copy(status = MultipointHostStatus.CONNECTED)
-                        } else host
-                    },
-                    lastError = null,
-                    statusNotice = "Secondary device linked"
-                )
-            }
+            _state.update { it.copy(lastError = "Headset control channel unavailable") }
         }
         Result.success(Unit)
     }
 
     override suspend fun disconnectSecondaryHost(macBytes: ByteArray): Result<Unit> = withContext(Dispatchers.IO) {
         if (macBytes.size != 6) return@withContext Result.failure(IllegalArgumentException("Invalid MAC"))
-        if (isVendorRfcommVerified) {
-            val payload = ByteArray(7)
-            payload[0] = 0x02
-            for (i in 0 until 6) payload[1 + i] = macBytes[5 - i]
-            sendCommand(VendorAncProtocolFraming.CMD_DUAL_DEVICE_CONTROL, payload)
-            delay(250L)
-            refreshPairedHosts()
-        } else {
-            _state.update { current ->
-                current.copy(
-                    pairedHostDevices = current.pairedHostDevices.map { host ->
-                        if (host.macBytes.contentEquals(macBytes) && host.status != MultipointHostStatus.THIS_DEVICE) {
-                            host.copy(status = MultipointHostStatus.NOT_CONNECTED)
-                        } else host
-                    },
+        val isThisDevice = _state.value.pairedHostDevices.any {
+            it.macBytes.contentEquals(macBytes) && it.status == MultipointHostStatus.THIS_DEVICE
+        }
+        if (isThisDevice) {
+            disconnect()
+            return@withContext Result.success(Unit)
+        }
+        if (ensureRfcommConnected()) {
+            // 1. Standard little-endian MAC order with opcode 0x02 (Disconnect)
+            val reversedPayload = ByteArray(7).apply {
+                this[0] = 0x02
+                for (i in 0 until 6) this[1 + i] = macBytes[5 - i]
+            }
+            sendCommand(VendorAncProtocolFraming.CMD_DUAL_DEVICE_CONTROL, reversedPayload, timeoutMs = 1_200L)
+            delay(300L)
+            val afterFirst = refreshPairedHosts().getOrDefault(_state.value.pairedHostDevices)
+            val stillConnected = afterFirst.any {
+                it.macBytes.contentEquals(macBytes) && it.status == MultipointHostStatus.CONNECTED
+            }
+            // 2. Fallback: forward MAC byte order + alternate disconnect opcode 0x00
+            if (stillConnected) {
+                val forwardPayload = ByteArray(7).apply {
+                    this[0] = 0x02
+                    for (i in 0 until 6) this[1 + i] = macBytes[i]
+                }
+                sendCommand(VendorAncProtocolFraming.CMD_DUAL_DEVICE_CONTROL, forwardPayload, timeoutMs = 1_000L)
+                delay(200L)
+                val altOpcodePayload = ByteArray(7).apply {
+                    this[0] = 0x00
+                    for (i in 0 until 6) this[1 + i] = macBytes[5 - i]
+                }
+                sendCommand(VendorAncProtocolFraming.CMD_DUAL_DEVICE_CONTROL, altOpcodePayload, timeoutMs = 1_000L)
+                delay(300L)
+                refreshPairedHosts()
+            }
+            // Optimistically update the host row if firmware delays pushing PUSH_DUAL_DEVICES
+            _state.update { state ->
+                val updatedHosts = state.pairedHostDevices.map { host ->
+                    if (host.macBytes.contentEquals(macBytes) && host.status == MultipointHostStatus.CONNECTED) {
+                        host.copy(status = MultipointHostStatus.NOT_CONNECTED)
+                    } else {
+                        host
+                    }
+                }
+                state.copy(
+                    pairedHostDevices = updatedHosts,
                     lastError = null,
-                    statusNotice = "Secondary device disconnected"
+                    statusNotice = "Device disconnected"
                 )
             }
+        } else {
+            _state.update { it.copy(lastError = "Headset control channel unavailable") }
         }
         Result.success(Unit)
     }
@@ -503,7 +555,7 @@ class VendorAncRfcommProtocolAdapter(
             it.status == MultipointHostStatus.THIS_DEVICE
         }
         if (thisDevice != null && thisDevice.macBytes.contentEquals(currentSecondaryMac)) {
-            return@withContext Result.failure(IllegalArgumentException("Cannot drop current control device"))
+            return@withContext Result.failure(IllegalArgumentException("Cannot swap current control device"))
         }
         disconnectSecondaryHost(currentSecondaryMac)
         delay(250L)
@@ -515,7 +567,7 @@ class VendorAncRfcommProtocolAdapter(
     override suspend fun setControlMapping(entries: List<ButtonConfigEntry>): Result<Unit> =
         withContext(Dispatchers.IO) {
             if (entries.isEmpty()) return@withContext Result.success(Unit)
-            if (isVendorRfcommVerified) {
+            if (ensureRfcommConnected()) {
                 val payload = ByteArray(entries.size * 3)
                 entries.forEachIndexed { i, entry ->
                     payload[i * 3] = entry.target.wireCode.toByte()
@@ -549,18 +601,22 @@ class VendorAncRfcommProtocolAdapter(
 
     override suspend fun setSpatialAudio(enabled: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
         initSystemAudioEffectsOnce()
-        if (isVendorRfcommVerified) {
+        val rfcommReady = ensureRfcommConnected()
+        if (rfcommReady) {
             sendCommand(
                 VendorAncProtocolFraming.CMD_FEATURE_SWITCH_SET,
-                byteArrayOf(VendorAncProtocolFraming.FEATURE_SPATIAL_AUDIO, if (enabled) 0x01 else 0x00)
+                byteArrayOf(VendorAncProtocolFraming.FEATURE_SPATIAL_AUDIO, if (enabled) 0x01 else 0x00),
+                timeoutMs = 1_000L
             )
             sendCommand(
                 VendorAncProtocolFraming.CMD_SPATIAL_MODE_SET,
-                byteArrayOf(if (enabled) 0x01 else 0x00)
+                byteArrayOf(if (enabled) 0x01 else 0x00),
+                timeoutMs = 1_000L
             )
             sendCommand(
                 VendorAncProtocolFraming.CMD_SPATIAL_RENDER_TARGET,
-                byteArrayOf(0x00)
+                byteArrayOf(0x00),
+                timeoutMs = 800L
             )
         }
         applySystemSpatialVirtualizer(enabled)
@@ -577,7 +633,7 @@ class VendorAncRfcommProtocolAdapter(
     override suspend fun setDynamicBass(enabled: Boolean, level: Int): Result<Unit> = withContext(Dispatchers.IO) {
         initSystemAudioEffectsOnce()
         val clamped = level.coerceIn(1, 5)
-        if (isVendorRfcommVerified) {
+        if (ensureRfcommConnected()) {
             sendCommand(
                 VendorAncProtocolFraming.CMD_FEATURE_SWITCH_SET,
                 byteArrayOf(VendorAncProtocolFraming.FEATURE_DYNAMIC_AUDIO, if (enabled) 0x01 else 0x00)
@@ -603,7 +659,7 @@ class VendorAncRfcommProtocolAdapter(
 
     override suspend fun setVolumeEnhancer(enabled: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
         initSystemAudioEffectsOnce()
-        if (isVendorRfcommVerified) {
+        if (ensureRfcommConnected()) {
             sendCommand(VendorAncProtocolFraming.CMD_VOLUME_ENHANCER_SET, byteArrayOf(if (enabled) 0x01 else 0x00))
         }
         applySystemVolumeEnhancer(enabled)
@@ -688,7 +744,6 @@ class VendorAncRfcommProtocolAdapter(
             return true
         }
         val dev = activeDevice ?: return false
-        if (!isAudioConnectedProvider(macAddress)) return false
         val opened = openRfcommSocket(dev, isLiveAudioConnected = true) ?: return false
         socket = opened
         inputStream = opened.inputStream
@@ -751,15 +806,25 @@ class VendorAncRfcommProtocolAdapter(
                 // Socket closed or dropped
             } finally {
                 isVendorRfcommVerified = false
-                _state.update {
-                    if (it.connectionState != AudioAccessoryConnectionState.DISCONNECTED) {
-                        it.copy(
-                            connectionState = AudioAccessoryConnectionState.DISCONNECTED,
-                            battery = BatteryTelemetry.Unknown,
-                            statusNotice = "Disconnected"
-                        )
-                    } else {
-                        it.copy(battery = BatteryTelemetry.Unknown)
+                runCatching { inputStream?.close() }
+                runCatching { outputStream?.close() }
+                runCatching { socket?.close() }
+                inputStream = null
+                outputStream = null
+                socket = null
+                // Keep CONNECTED state if Bluetooth A2DP/HFP audio is still active so controls
+                // transparently re-open RFCOMM via ensureRfcommConnected() on the next tap.
+                if (!isAudioConnectedProvider(macAddress)) {
+                    _state.update {
+                        if (it.connectionState != AudioAccessoryConnectionState.DISCONNECTED) {
+                            it.copy(
+                                connectionState = AudioAccessoryConnectionState.DISCONNECTED,
+                                battery = BatteryTelemetry.Unknown,
+                                statusNotice = "Disconnected"
+                            )
+                        } else {
+                            it.copy(battery = BatteryTelemetry.Unknown)
+                        }
                     }
                 }
             }
@@ -1025,11 +1090,43 @@ class VendorAncRfcommProtocolAdapter(
     }
 
     private fun applySystemSpatialVirtualizer(enabled: Boolean) {
+        var appliedVirtualizer = false
         runCatching {
-            val virt = systemVirtualizer ?: return
-            virt.enabled = enabled
-            if (enabled) {
-                virt.setStrength(850.toShort())
+            if (systemVirtualizer == null) {
+                @Suppress("DEPRECATION")
+                systemVirtualizer = runCatching {
+                    android.media.audiofx.Virtualizer(0, 0)
+                }.getOrNull()
+            }
+            val virt = systemVirtualizer
+            if (virt != null) {
+                virt.enabled = enabled
+                if (enabled && virt.strengthSupported) {
+                    virt.setStrength(1000.toShort())
+                }
+                appliedVirtualizer = true
+            }
+        }
+        // Fallback soundstage lift on devices where global session-0 Virtualizer is unsupported
+        if (!appliedVirtualizer) {
+            runCatching {
+                val eq = systemEqualizer ?: return
+                eq.enabled = true
+                val numBands = eq.numberOfBands.toInt().coerceAtLeast(1)
+                val range = eq.bandLevelRange
+                val minMb = range.getOrNull(0)?.toInt() ?: -1500
+                val maxMb = range.getOrNull(1)?.toInt() ?: 1500
+                for (b in 0 until numBands) {
+                    val deltaMb = if (enabled) {
+                        when {
+                            b == 0 -> 150
+                            b == numBands - 1 -> 260
+                            b == numBands - 2 -> 180
+                            else -> 0
+                        }
+                    } else 0
+                    eq.setBandLevel(b.toShort(), deltaMb.coerceIn(minMb, maxMb).toShort())
+                }
             }
         }
     }

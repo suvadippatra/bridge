@@ -53,28 +53,47 @@ class AudioCaptureForegroundService : Service() {
         val captureMode = intent?.getStringExtra(EXTRA_CAPTURE_MODE) ?: MODE_MEDIA_PROJECTION
         val isMicMode = captureMode == MODE_MICROPHONE
         val notification = buildNotification(isMicMode)
-        if (isMicMode) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        val startedOk = runCatching {
+            if (isMicMode) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    startForeground(
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                    )
+                } else {
+                    startForeground(NOTIFICATION_ID, notification)
+                }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
                     NOTIFICATION_ID,
                     notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
                 )
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+            true
+        }.getOrElse {
+            runCatching {
+                startForeground(NOTIFICATION_ID, notification)
+                true
+            }.getOrDefault(false)
+        }
+        if (!startedOk) {
+            _isCapturing.value = false
+            _isForegroundReady.value = false
+            if (!foregroundReady.isCompleted) {
+                foregroundReady.complete(false)
+            }
+            stopSelf()
+            return START_NOT_STICKY
         }
         _isCapturing.value = true
         _isForegroundReady.value = true
-        foregroundReady.complete(true)
+        if (!foregroundReady.isCompleted) {
+            foregroundReady.complete(true)
+        }
         return START_NOT_STICKY
     }
 

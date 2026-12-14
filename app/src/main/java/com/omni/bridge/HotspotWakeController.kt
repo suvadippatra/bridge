@@ -170,6 +170,11 @@ class HotspotWakeController(
     @SuppressLint("MissingPermission")
     fun startSystemTetheredHotspot(preferredBand: HotspotBand = HotspotBand.BAND_5GHZ) {
         val wm = wifiManager ?: return
+        _state.value = _state.value.copy(
+            isTransitioning = true,
+            activeBand = preferredBand,
+            statusNote = "Starting ${preferredBand.label} Hotspot..."
+        )
         val triggeredQuickSettingsTile = AutoBypassAccessibilityService.requestQuickSettingsHotspotToggle()
         val startedTetheringReflection = if (!triggeredQuickSettingsTile) {
             tryStartSystemTetheringReflection()
@@ -187,6 +192,7 @@ class HotspotWakeController(
             val sysPass = systemApCreds.second
             _state.value = _state.value.copy(
                 isActive = true,
+                isTransitioning = false,
                 isSystemTetheredHotspot = true,
                 activeBand = preferredBand,
                 ssid = sysSsid,
@@ -279,6 +285,7 @@ class HotspotWakeController(
         if (!hasLocationOrNearby) {
             _state.value = _state.value.copy(
                 isActive = false,
+                isTransitioning = false,
                 activeBand = preferredBand,
                 statusNote = "Grant Nearby Wi-Fi / Location permission in Setup to start ${preferredBand.label} Hotspot"
             )
@@ -297,6 +304,7 @@ class HotspotWakeController(
 
                 _state.value = _state.value.copy(
                     isActive = true,
+                    isTransitioning = false,
                     isSystemTetheredHotspot = false,
                     activeBand = preferredBand,
                     ssid = ssid,
@@ -310,6 +318,7 @@ class HotspotWakeController(
                 reservation = null
                 _state.value = _state.value.copy(
                     isActive = false,
+                    isTransitioning = false,
                     isSystemTetheredHotspot = false,
                     ssid = null,
                     passphrase = null,
@@ -322,6 +331,7 @@ class HotspotWakeController(
                 Log.w(TAG, "startLocalOnlyHotspot failed with reason=$reason")
                 _state.value = _state.value.copy(
                     isActive = false,
+                    isTransitioning = false,
                     isSystemTetheredHotspot = false,
                     statusNote = "Hotspot unavailable (code $reason) — using Bluetooth RFCOMM / Wi-Fi Direct"
                 )
@@ -337,6 +347,7 @@ class HotspotWakeController(
             Log.w(TAG, "Hotspot start exception: ${e.message}")
             _state.value = _state.value.copy(
                 isActive = false,
+                isTransitioning = false,
                 statusNote = "Hotspot start error: ${e.message}"
             )
         }
@@ -407,6 +418,7 @@ class HotspotWakeController(
         disconnectRemoteHotspot()
 
         _state.value = _state.value.copy(
+            isTransitioning = true,
             activeBand = preferredBand,
             boundRemoteHotspotSsid = cleanSsid,
             boundRemoteTargetIp = targetIp,
@@ -477,6 +489,7 @@ class HotspotWakeController(
                             ?: "192.168.43.1"
 
                         _state.value = _state.value.copy(
+                            isTransitioning = false,
                             isClientBoundToRemoteHotspot = true,
                             activeBand = preferredBand,
                             boundRemoteHotspotSsid = cleanSsid,
@@ -495,6 +508,7 @@ class HotspotWakeController(
                         val gatewayIp = resolveGatewayIp(linkProperties) ?: return
                         if (gatewayIp != _state.value.boundRemoteTargetIp) {
                             _state.value = _state.value.copy(
+                                isTransitioning = false,
                                 boundRemoteTargetIp = gatewayIp,
                                 statusNote = "Connected & bound to ${preferredBand.label} hotspot $cleanSsid ($gatewayIp)"
                             )
@@ -510,6 +524,7 @@ class HotspotWakeController(
                         }
                         _activeHotspotNetwork.value = null
                         _state.value = _state.value.copy(
+                            isTransitioning = false,
                             isClientBoundToRemoteHotspot = false,
                             statusNote = "Hotspot $cleanSsid unavailable or declined"
                         )
@@ -527,6 +542,7 @@ class HotspotWakeController(
                             _activeHotspotNetwork.value = null
                         }
                         _state.value = _state.value.copy(
+                            isTransitioning = false,
                             isClientBoundToRemoteHotspot = false,
                             statusNote = "Disconnected from hotspot $cleanSsid"
                         )
@@ -539,6 +555,7 @@ class HotspotWakeController(
                         activeClientNetworkCallback = null
                         _activeHotspotNetwork.value = null
                         _state.value = _state.value.copy(
+                            isTransitioning = false,
                             isClientBoundToRemoteHotspot = false,
                             statusNote = "Timed out joining hotspot $cleanSsid after ${JOIN_TIMEOUT_MS / 1000}s"
                         )
@@ -557,6 +574,7 @@ class HotspotWakeController(
                 pendingJoinTimeoutRunnable = null
                 Log.w(TAG, "joinRemoteHotspot failed for $cleanSsid: ${e.message}")
                 _state.value = _state.value.copy(
+                    isTransitioning = false,
                     isClientBoundToRemoteHotspot = false,
                     statusNote = "Failed to join $cleanSsid: ${e.message}"
                 )
@@ -631,8 +649,9 @@ class HotspotWakeController(
         }
         activeClientNetworkCallback = null
         _activeHotspotNetwork.value = null
-        if (_state.value.isClientBoundToRemoteHotspot || _state.value.needsHotspotPasswordFromHost) {
+        if (_state.value.isClientBoundToRemoteHotspot || _state.value.needsHotspotPasswordFromHost || _state.value.isTransitioning) {
             _state.value = _state.value.copy(
+                isTransitioning = false,
                 isClientBoundToRemoteHotspot = false,
                 boundRemoteHotspotSsid = null,
                 boundRemoteTargetIp = null,
@@ -650,6 +669,7 @@ class HotspotWakeController(
         reservation = null
         _state.value = _state.value.copy(
             isActive = false,
+            isTransitioning = false,
             isSystemTetheredHotspot = false,
             ssid = null,
             passphrase = null,

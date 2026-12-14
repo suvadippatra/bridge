@@ -105,6 +105,7 @@ fun QrPairingModal(
     previewFrameBitmap: Bitmap? = null,
     initialTransportMode: QrTransportMode = localPayload.qrTransportMode,
     selectedRole: TopologyMode = localPayload.topologyMode,
+    isConnecting: Boolean = false,
     onConnectByIp: ((String) -> Unit)? = null
 ) {
     val context = LocalContext.current
@@ -118,8 +119,6 @@ fun QrPairingModal(
     }
     var promptedDiscoverableInModal by remember { mutableStateOf(false) }
     var wifiQrWaitTimedOut by remember(initialTransportMode, isScannerMode) { mutableStateOf(false) }
-    var showProTools by remember { mutableStateOf(false) }
-    var manualIpInput by remember { mutableStateOf("") }
 
     val btDiscoverableLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -339,6 +338,36 @@ fun QrPairingModal(
                     }
                 }
 
+                if (isConnecting) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("qr_connecting_status_pill")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                            Text(
+                                text = scanStatus.ifBlank { "Connecting to Host..." },
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
                 if (!isScannerMode) {
                     ShowMinimalQrTabContent(
                         localPayload = effectivePayload,
@@ -372,86 +401,6 @@ fun QrPairingModal(
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.error
                     )
-                }
-
-                // Expandable Pro Tools -> Connect by IP
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { showProTools = !showProTools }
-                                .padding(horizontal = 14.dp, vertical = 10.dp)
-                                .testTag("qr_pro_tools_toggle"),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Pro Tools -> Connect by IP",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Icon(
-                                painter = if (showProTools) painterResource(R.drawable.ic_expand_less) else painterResource(R.drawable.ic_expand_more),
-                                contentDescription = if (showProTools) "Collapse Pro Tools" else "Expand Pro Tools",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                        AnimatedVisibility(
-                            visible = showProTools,
-                            enter = expandVertically() + fadeIn(),
-                            exit = shrinkVertically() + fadeOut()
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = 14.dp, end = 14.dp, bottom = 12.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                OutlinedTextField(
-                                    value = manualIpInput,
-                                    onValueChange = { manualIpInput = it },
-                                    placeholder = { Text("192.168.1.42") },
-                                    singleLine = true,
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .testTag("qr_manual_ip_input")
-                                )
-                                Button(
-                                    onClick = {
-                                        val ip = manualIpInput.trim()
-                                        if (ip.isNotEmpty()) {
-                                            if (onConnectByIp != null) {
-                                                onConnectByIp(ip)
-                                            } else {
-                                                onConnectFromQrPayload(
-                                                    localPayload.copy(
-                                                        lanIpv4 = ip,
-                                                        qrTransportMode = QrTransportMode.WIFI
-                                                    )
-                                                )
-                                            }
-                                        }
-                                    },
-                                    enabled = manualIpInput.isNotBlank(),
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier
-                                        .height(48.dp)
-                                        .testTag("qr_manual_ip_connect_button")
-                                ) {
-                                    Text("Connect", maxLines = 1, softWrap = false)
-                                }
-                            }
-                        }
-                    }
                 }
             }
         }

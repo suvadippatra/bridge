@@ -70,6 +70,7 @@ import com.omni.bridge.ui.theme.LocalBridgeSemanticColors
 @Composable
 fun CastReceiverFullScreen(
     castState: UniversalCastUiState,
+    isAudioReceiverActive: Boolean = false,
     isMuted: Boolean = false,
     onToggleMute: () -> Unit = {},
     onAttachReceiverSurface: (Surface?) -> Unit,
@@ -92,8 +93,10 @@ fun CastReceiverFullScreen(
     }
 
     val semantic = LocalBridgeSemanticColors.current
+    val isAudioOnlyMode = castState.selectedContentMode == com.omni.bridge.cast.CastContentMode.AUDIO_CAST
     val isStreaming = castState.mode == CastOperatingMode.RECEIVER_STREAMING ||
-        castState.telemetry.framesReceived > 0L
+        castState.telemetry.framesReceived > 0L ||
+        (isAudioOnlyMode && isAudioReceiverActive)
 
     Box(
         modifier = Modifier
@@ -101,43 +104,44 @@ fun CastReceiverFullScreen(
             .background(semantic.overlayScrim)
             .testTag("cast_receiver_full_screen")
     ) {
-        AndroidView(
-            modifier = Modifier
-                .fillMaxSize()
-                .testTag("cast_receiver_surface_view"),
-            factory = { ctx ->
-                SurfaceView(ctx).apply {
-                    holder.addCallback(object : SurfaceHolder.Callback {
-                        override fun surfaceCreated(holder: SurfaceHolder) {
-                            onAttachReceiverSurface(holder.surface)
-                        }
+        if (!isAudioOnlyMode) {
+            AndroidView(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .testTag("cast_receiver_surface_view"),
+                factory = { ctx ->
+                    SurfaceView(ctx).apply {
+                        holder.addCallback(object : SurfaceHolder.Callback {
+                            override fun surfaceCreated(holder: SurfaceHolder) {
+                                onAttachReceiverSurface(holder.surface)
+                            }
 
-                        override fun surfaceChanged(
-                            holder: SurfaceHolder,
-                            format: Int,
-                            width: Int,
-                            height: Int
-                        ) {
-                            // Avoid redundant codec teardown on layout/rotation passes; surfaceCreated already attached.
-                        }
+                            override fun surfaceChanged(
+                                holder: SurfaceHolder,
+                                format: Int,
+                                width: Int,
+                                height: Int
+                            ) {
+                            }
 
-                        override fun surfaceDestroyed(holder: SurfaceHolder) {
-                            onAttachReceiverSurface(null)
-                        }
-                    })
+                            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                                onAttachReceiverSurface(null)
+                            }
+                        })
+                    }
                 }
-            }
-        )
+            )
+        }
 
         AnimatedVisibility(
-            visible = !isStreaming,
+            visible = isAudioOnlyMode || !isStreaming,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.align(Alignment.Center)
         ) {
             Column(
                 modifier = Modifier
-                    .widthIn(max = 360.dp)
+                    .widthIn(max = 320.dp)
                     .padding(horizontal = 24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -149,15 +153,21 @@ fun CastReceiverFullScreen(
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
-                            painter = painterResource(R.drawable.ic_cast_connected),
-                            contentDescription = "Cast Receiver Ready",
+                            painter = painterResource(
+                                when (castState.selectedContentMode) {
+                                    com.omni.bridge.cast.CastContentMode.AUDIO_CAST -> R.drawable.ic_graphic_eq
+                                    com.omni.bridge.cast.CastContentMode.CAMERA_MIC_CAST -> R.drawable.ic_videocam
+                                    com.omni.bridge.cast.CastContentMode.SCREEN_CAST -> R.drawable.ic_cast_connected
+                                }
+                            ),
+                            contentDescription = "Receiver Ready",
                             tint = semantic.overlayAccent,
                             modifier = Modifier.size(34.dp)
                         )
                     }
                 }
                 Text(
-                    text = castState.receiverDeviceName.ifBlank { "Bridge Cast Display" },
+                    text = castState.receiverDeviceName.ifBlank { "Cast Receiver" },
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                     color = semantic.overlayOnSurface,
@@ -174,7 +184,12 @@ fun CastReceiverFullScreen(
                         color = semantic.overlayAccent
                     )
                     Text(
-                        text = castState.selectedProtocol.label,
+                        text = when (castState.selectedContentMode) {
+                            com.omni.bridge.cast.CastContentMode.AUDIO_CAST ->
+                                if (isAudioReceiverActive) "Listening for Audio" else "Waiting for Audio"
+                            com.omni.bridge.cast.CastContentMode.CAMERA_MIC_CAST -> "Waiting for Cam & Mic"
+                            com.omni.bridge.cast.CastContentMode.SCREEN_CAST -> "Waiting for Screen"
+                        },
                         style = MaterialTheme.typography.labelLarge,
                         color = semantic.overlayOnSurface.copy(alpha = 0.78f),
                         maxLines = 1,
@@ -212,12 +227,13 @@ fun CastReceiverFullScreen(
                         tint = if (isStreaming) semantic.statusOnline else semantic.overlayAccent,
                         modifier = Modifier.size(16.dp)
                     )
+                    val modeText = when (castState.selectedContentMode) {
+                        com.omni.bridge.cast.CastContentMode.AUDIO_CAST -> "Audio"
+                        com.omni.bridge.cast.CastContentMode.CAMERA_MIC_CAST -> "Cam & Mic"
+                        com.omni.bridge.cast.CastContentMode.SCREEN_CAST -> "Screen"
+                    }
                     Text(
-                        text = if (isStreaming) {
-                            "${castState.telemetry.activeProtocol.label} · ${castState.telemetry.resolutionLabel}"
-                        } else {
-                            "${castState.selectedProtocol.label} · Ready"
-                        },
+                        text = if (isStreaming) "$modeText · Live" else "$modeText · Ready",
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = semantic.overlayOnSurface,

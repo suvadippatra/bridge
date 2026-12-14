@@ -29,8 +29,10 @@ import java.io.InputStreamReader
 import java.io.PrintWriter
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.ByteBuffer
@@ -39,6 +41,8 @@ import java.security.MessageDigest
 import java.security.cert.X509Certificate
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLServerSocket
@@ -95,6 +99,10 @@ class UniversalCastEngine(
     @Volatile
     private var receiverStreamCipher: CastStreamCipher = CastStreamCipher(sessionAesKey, sessionAesIvMask)
     private val discoveredSinkMap = ConcurrentHashMap<String, DiscoveredCastSink>()
+    private val pendingResolveQueue = ConcurrentLinkedQueue<NsdServiceInfo>()
+    private val isResolvingService = AtomicBoolean(false)
+    @Volatile
+    private var registeredMdnsServiceName: String? = null
     private val pendingConsentDecisions = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
     private val framesTransmittedCounter = AtomicLong(0L)
     private val framesReceivedCounter = AtomicLong(0L)
@@ -125,34 +133,141 @@ class UniversalCastEngine(
 
     fun attachReceiverSurface(surface: Surface?) {
         receiverOutputSurface = surface
-        if (surface != null && _uiState.value.receiverEnabled) {
-            videoDecoder.start(surface)
-        } else if (surface == null) {
-            videoDecoder.stop()
+        runCatching {
+            if (surface != null && surface.isValid && _uiState.value.receiverEnabled) {
+                videoDecoder.start(surface)
+            } else if (surface == null) {
+                videoDecoder.stop()
+            }
+        }.onFailure { t ->
+            Log.w(TAG, "attachReceiverSurface failed safely: ${t.message}")
         }
+    }
+
+    private fun collectLocalIpv4Addresses(): Set<String> {
+        val result = HashSet<String>()
+        runCatching {
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching
+            while (interfaces.hasMoreElements()) {
+                val iface = interfaces.nextElement()
+                val addrs = iface.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is Inet4Address) {
+                        addr.hostAddress?.let { result.add(it) }
+                    }
+                }
+            }
+        }
+        result.add("127.0.0.1")
+        result.add("0.0.0.0")
+        return result
+    }
+
+    private fun isLocalOrInvalidIp(host: String): Boolean {
+        val clean = host.trim()
+        if (clean.isBlank() || clean.startsWith("127.") || clean == "0.0.0.0" || clean == "::1") {
+            return true
+        }
+        return collectLocalIpv4Addresses().contains(clean)
     }
 
     /**
      * Syncs connected Bridge LAN peers as direct cast sinks so the user can cast immediately
-     * without waiting for mDNS if a peer is already linked.
+     * without waiting for mDNS if a peer is already linked, pruning any disconnected peers.
      */
     fun syncKnownBridgePeers(peerIps: Map<String, String>) {
-        peerIps.forEach { (peerName, ip) ->
-            if (ip.isNotBlank()) {
+        val localIps = collectLocalIpv4Addresses()
+        val activeIds = HashSet<String>()
+        peerIps.forEach { (peerName, rawIp) ->
+            val ip = rawIp.trim()
+            if (ip.isNotBlank() && !ip.startsWith("127.") && !localIps.contains(ip)) {
                 val id = "bridge-$ip"
+                activeIds.add(id)
                 val sink = DiscoveredCastSink(
                     id = id,
-                    friendlyName = "$peerName (Bridge)",
+                    friendlyName = peerName.ifBlank { ip },
                     ipAddress = ip,
                     controlPort = CAST_CONTROL_PORT,
                     rtpPort = CAST_RTP_PORT,
-                    protocol = _uiState.value.selectedProtocol,
+                    protocol = CastProtocolType.BRIDGE_DIRECT,
                     supportsDesktopMode = true
                 )
                 discoveredSinkMap[id] = sink
             }
         }
+        // Remove stale disconnected Bridge peer entries
+        val iter = discoveredSinkMap.keys.iterator()
+        while (iter.hasNext()) {
+            val key = iter.next()
+            if (key.startsWith("bridge-") && !activeIds.contains(key)) {
+                iter.remove()
+            }
+        }
         publishDiscoveredSinks()
+    }
+
+    private fun drainNextPendingNsdResolve() {
+        val mgr = nsdManager ?: return
+        if (!isResolvingService.compareAndSet(false, true)) return
+        val next = pendingResolveQueue.poll()
+        if (next == null) {
+            isResolvingService.set(false)
+            return
+        }
+        try {
+            @Suppress("DEPRECATION")
+            mgr.resolveService(next, object : NsdManager.ResolveListener {
+                override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                    isResolvingService.set(false)
+                    drainNextPendingNsdResolve()
+                }
+
+                override fun onServiceResolved(resolved: NsdServiceInfo) {
+                    try {
+                        @Suppress("DEPRECATION")
+                        val host = resolved.host?.hostAddress?.trim().orEmpty()
+                        if (!isSelfMdnsServiceName(resolved.serviceName) && !isLocalOrInvalidIp(host)) {
+                            val friendly = resolved.serviceName
+                                .removePrefix("Bridge-")
+                                .trim()
+                                .ifBlank { host }
+                            val id = "mdns-$host"
+                            // Avoid duplicate entry if this IP is already listed as a connected Bridge peer
+                            if (!discoveredSinkMap.containsKey("bridge-$host")) {
+                                discoveredSinkMap[id] = DiscoveredCastSink(
+                                    id = id,
+                                    friendlyName = friendly,
+                                    ipAddress = host,
+                                    controlPort = resolved.port.takeIf { it > 0 } ?: CAST_CONTROL_PORT,
+                                    rtpPort = CAST_RTP_PORT,
+                                    protocol = CastProtocolType.GOOGLE_CAST
+                                )
+                                publishDiscoveredSinks()
+                            }
+                        }
+                    } finally {
+                        isResolvingService.set(false)
+                        drainNextPendingNsdResolve()
+                    }
+                }
+            })
+        } catch (_: Throwable) {
+            isResolvingService.set(false)
+            drainNextPendingNsdResolve()
+        }
+    }
+
+    private fun isSelfMdnsServiceName(candidateName: String?): Boolean {
+        val candidate = candidateName?.trim().orEmpty()
+        if (candidate.isBlank()) return true
+        val selfName = registeredMdnsServiceName?.trim().orEmpty()
+        if (selfName.isBlank()) return false
+        if (candidate.equals(selfName, ignoreCase = true)) return true
+        // Android NSD appends " (2)" or " #2" on local conflict
+        val normalizedCandidate = candidate.replace(Regex("\\s*[\\(#]\\d+[\\)]?$"), "").trim()
+        val normalizedSelf = selfName.replace(Regex("\\s*[\\(#]\\d+[\\)]?$"), "").trim()
+        return normalizedCandidate.equals(normalizedSelf, ignoreCase = true)
     }
 
     fun startDiscovery() {
@@ -165,33 +280,34 @@ class UniversalCastEngine(
         acquireMulticastLock()
         val mgr = nsdManager ?: return
         stopDiscovery()
+        // Clear stale mDNS entries before a fresh scan; preserve live connected Bridge peers
+        discoveredSinkMap.keys.removeAll { it.startsWith("mdns-") }
+        publishDiscoveredSinks()
 
         val listener = object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(regType: String) {}
             override fun onServiceFound(service: NsdServiceInfo) {
-                try {
-                    mgr.resolveService(service, object : NsdManager.ResolveListener {
-                        override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
-                        override fun onServiceResolved(resolved: NsdServiceInfo) {
-                            val host = resolved.host?.hostAddress ?: return
-                            val id = "${resolved.serviceName}@$host"
-                            val friendly = resolved.serviceName.removePrefix("Bridge-")
-                            discoveredSinkMap[id] = DiscoveredCastSink(
-                                id = id,
-                                friendlyName = friendly,
-                                ipAddress = host,
-                                controlPort = resolved.port.takeIf { it > 0 } ?: CAST_CONTROL_PORT,
-                                rtpPort = CAST_RTP_PORT,
-                                protocol = CastProtocolType.GOOGLE_CAST
-                            )
-                            publishDiscoveredSinks()
-                        }
-                    })
-                } catch (_: Throwable) {
+                if (isSelfMdnsServiceName(service.serviceName)) {
+                    return
+                }
+                if (pendingResolveQueue.size < 16) {
+                    pendingResolveQueue.offer(service)
+                    drainNextPendingNsdResolve()
                 }
             }
 
-            override fun onServiceLost(service: NsdServiceInfo) {}
+            override fun onServiceLost(service: NsdServiceInfo) {
+                val cleanLost = service.serviceName.removePrefix("Bridge-").trim()
+                val removed = discoveredSinkMap.entries.removeIf { (key, sink) ->
+                    key.startsWith("mdns-") &&
+                        (sink.friendlyName.equals(cleanLost, ignoreCase = true) ||
+                            sink.friendlyName.equals(service.serviceName, ignoreCase = true))
+                }
+                if (removed) {
+                    publishDiscoveredSinks()
+                }
+            }
+
             override fun onDiscoveryStopped(serviceType: String) {}
             override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {}
             override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
@@ -205,6 +321,8 @@ class UniversalCastEngine(
     }
 
     fun stopDiscovery() {
+        pendingResolveQueue.clear()
+        isResolvingService.set(false)
         val mgr = nsdManager ?: return
         nsdDiscoveryListener?.let {
             try {
@@ -988,13 +1106,17 @@ class UniversalCastEngine(
     private fun registerGoogleCastMdnsService() {
         val mgr = nsdManager ?: return
         unregisterGoogleCastMdnsService()
+        val desiredName = "Bridge-${Build.MODEL.replace(" ", "-")}-${UUID.randomUUID().toString().take(4)}"
+        registeredMdnsServiceName = desiredName
         val info = NsdServiceInfo().apply {
-            serviceName = "Bridge-${Build.MODEL.replace(" ", "-")}-${UUID.randomUUID().toString().take(4)}"
+            serviceName = desiredName
             serviceType = GOOGLE_CAST_SERVICE_TYPE
             port = CAST_CONTROL_PORT
         }
         val listener = object : NsdManager.RegistrationListener {
-            override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {}
+            override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {
+                registeredMdnsServiceName = serviceInfo.serviceName
+            }
             override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
             override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) {}
             override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
@@ -1015,6 +1137,7 @@ class UniversalCastEngine(
             }
         }
         nsdRegistrationListener = null
+        registeredMdnsServiceName = null
     }
 
     private fun stopReceiverServers() {

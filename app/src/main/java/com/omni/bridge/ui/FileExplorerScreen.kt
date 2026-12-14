@@ -364,8 +364,13 @@ fun FileExplorerScreen(
                 )
             }
 
-            // 1A-3. Non-blocking Inline Host Storage Permission Banner (dismissible, clean wrapping)
-            if (!hasStorageAccess && !dismissedFilesStorageNotice && !localDismissedStorageNotice) {
+            // 1A-3. Non-blocking Inline File Permission Banner (safe fallback when storage permission is missing)
+            val isPermissionDeniedError = fileState.lastError?.let {
+                it.contains("allow file access", ignoreCase = true) ||
+                    it.contains("permission", ignoreCase = true) ||
+                    it.contains("403", ignoreCase = true)
+            } == true
+            if ((!hasStorageAccess || isPermissionDeniedError) && !dismissedFilesStorageNotice && !localDismissedStorageNotice) {
                 item {
                     Surface(
                         color = MaterialTheme.colorScheme.tertiaryContainer,
@@ -393,7 +398,7 @@ fun FileExplorerScreen(
                                     modifier = Modifier.size(20.dp)
                                 )
                                 Text(
-                                    text = "Grant host storage permission for non-media files",
+                                    text = "Ask host or receiver to allow file access",
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.SemiBold,
                                     color = MaterialTheme.colorScheme.onTertiaryContainer,
@@ -407,7 +412,7 @@ fun FileExplorerScreen(
                                 modifier = Modifier.testTag("request_host_storage_access_button"),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
                             ) {
-                                Text("Grant on Host", maxLines = 1, softWrap = false)
+                                Text("Ask Access", maxLines = 1, softWrap = false)
                             }
                             IconButton(
                                 onClick = {

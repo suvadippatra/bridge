@@ -2,6 +2,7 @@ package com.omni.bridge.ui.onboarding
 
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
@@ -139,15 +140,18 @@ fun PermissionOnboardingScreen(
         onPermissionsUpdated()
     }
 
+    val isLegacyAndroid8 = android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.P
+
     Surface(
         modifier = Modifier
             .fillMaxSize()
-            .windowInsetsPadding(WindowInsets.safeDrawing)
             .testTag("permission_onboarding_screen"),
         color = MaterialTheme.colorScheme.surface
     ) {
         BoxWithConstraints(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .then(if (isLegacyAndroid8) Modifier else Modifier.windowInsetsPadding(WindowInsets.safeDrawing)),
             contentAlignment = Alignment.Center
         ) {
             val isWideTablet = maxWidth >= 680.dp
@@ -185,24 +189,32 @@ fun PermissionOnboardingScreen(
                         if (steps.size > 1) {
                             Surface(
                                 shape = RoundedCornerShape(999.dp),
-                                color = MaterialTheme.colorScheme.secondaryContainer,
-                                modifier = Modifier.clipToBounds()
+                                color = MaterialTheme.colorScheme.secondaryContainer
                             ) {
-                                AnimatedContent(
-                                    targetState = pagerState.currentPage + 1,
-                                    transitionSpec = {
-                                        val dir = if (targetState > initialState) 1 else -1
-                                        slideInVertically(animationSpec = tween(220)) { dir * it } togetherWith
-                                            slideOutVertically(animationSpec = tween(220)) { -dir * it }
-                                    },
-                                    label = "step_counter_slide"
-                                ) { stepNum ->
+                                if (isLegacyAndroid8) {
                                     Text(
-                                        text = "Step $stepNum of ${steps.size}",
+                                        text = "Step ${pagerState.currentPage + 1} of ${steps.size}",
                                         style = MaterialTheme.typography.labelMedium,
                                         fontWeight = FontWeight.SemiBold,
                                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
                                     )
+                                } else {
+                                    AnimatedContent(
+                                        targetState = pagerState.currentPage + 1,
+                                        transitionSpec = {
+                                            val dir = if (targetState > initialState) 1 else -1
+                                            slideInVertically(animationSpec = tween(220)) { dir * it } togetherWith
+                                                slideOutVertically(animationSpec = tween(220)) { -dir * it }
+                                        },
+                                        label = "step_counter_slide"
+                                    ) { stepNum ->
+                                        Text(
+                                            text = "Step $stepNum of ${steps.size}",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                                        )
+                                    }
                                 }
                             }
                         } else {
@@ -397,15 +409,19 @@ fun PermissionOnboardingScreen(
                                 isStepReady -> "Continue"
                                 else -> "Grant Now"
                             }
-                            AnimatedContent(
-                                targetState = buttonLabel,
-                                transitionSpec = {
-                                    slideInVertically(animationSpec = tween(220)) { it } togetherWith
-                                        slideOutVertically(animationSpec = tween(220)) { -it }
-                                },
-                                label = "grant_label_slide"
-                            ) { label ->
-                                Text(label, fontWeight = FontWeight.SemiBold)
+                            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+                                Text(buttonLabel, fontWeight = FontWeight.SemiBold)
+                            } else {
+                                AnimatedContent(
+                                    targetState = buttonLabel,
+                                    transitionSpec = {
+                                        slideInVertically(animationSpec = tween(220)) { it } togetherWith
+                                            slideOutVertically(animationSpec = tween(220)) { -it }
+                                    },
+                                    label = "grant_label_slide"
+                                ) { label ->
+                                    Text(label, fontWeight = FontWeight.SemiBold)
+                                }
                             }
                         }
 

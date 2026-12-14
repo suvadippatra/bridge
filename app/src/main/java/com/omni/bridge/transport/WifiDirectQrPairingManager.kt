@@ -124,6 +124,13 @@ class WifiDirectQrPairingManager(
         return fresh
     }
 
+    fun rotateSessionAuthToken(): String {
+        val fresh = generateSessionAuthToken()
+        localSessionAuthToken = fresh
+        runCatching { qrPrefs.edit().putString(KEY_SESSION_TOKEN, fresh).apply() }
+        return fresh
+    }
+
     @SuppressLint("MissingPermission")
     fun prepareWifiDirectGroupForQr(
         basePayload: ControlPacket.QrPairingPayload,
@@ -812,8 +819,8 @@ class WifiDirectQrPairingManager(
         private const val KEY_SESSION_TOKEN = "session_auth_token"
         const val DEFAULT_GROUP_OWNER_IP = "192.168.49.1"
         private const val SB2_QR_PREFIX = "SB2|"
-        const val SB2_TTL_MS = 120_000L
-        private const val MAX_CLOCK_SKEW_MS = 5_000L
+        const val SB2_TTL_MS = 10 * 60_000L
+        private const val MAX_CLOCK_SKEW_MS = 5 * 60_000L
 
         @Deprecated("SB1| QR format is deprecated; use SB2|")
         private const val COMPACT_QR_PREFIX = "SB1|"
@@ -911,12 +918,14 @@ class WifiDirectQrPairingManager(
             }
 
             pruneExpiredSb2Nonces(nowEpochMs)
-            if (consumeNonce) {
-                if (consumedSb2Nonces.putIfAbsent(pakeNonce, nowEpochMs) != null) {
-                    return null
-                }
-            } else if (consumedSb2Nonces.containsKey(pakeNonce)) {
+            // Short 3s deduplication window prevents double-firing on consecutive camera frames
+            // while still allowing the user to retry scanning the same Host QR if connection failed.
+            val prevSeenAt = consumedSb2Nonces[pakeNonce]
+            if (prevSeenAt != null && (nowEpochMs - prevSeenAt) < 3_000L) {
                 return null
+            }
+            if (consumeNonce) {
+                consumedSb2Nonces[pakeNonce] = nowEpochMs
             }
 
             return Sb2QrPayload(

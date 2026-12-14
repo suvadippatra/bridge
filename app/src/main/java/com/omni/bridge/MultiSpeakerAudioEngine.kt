@@ -496,9 +496,52 @@ class MultiSpeakerAudioEngine(
         }
     }
 
-    fun startSystemAudioCapture(mediaProjection: MediaProjection): Boolean = captureEngine.startSystemAudioCapture(mediaProjection, engineEnabled)
+    fun startSystemAudioCapture(mediaProjection: MediaProjection): Boolean {
+        playerController.closeMediaPlayer()
+        captureEngine.stopLiveMicCapture()
+        val started = captureEngine.startSystemAudioCapture(mediaProjection, engineEnabled)
+        if (started && _state.value.activeGroupId.isNullOrBlank()) {
+            val connectedPeers = routerProvider()?.peers?.value
+                ?.filter { it.connectionLifecycleState == ConnectionLifecycleState.CONNECTED }
+                ?.map { it.deviceId }
+                ?.toSet()
+                .orEmpty()
+            if (connectedPeers.isNotEmpty()) {
+                createStudioBroadcastGroup(
+                    streamType = StudioStreamType.SYSTEM_AUDIO,
+                    mediaTitle = "Cast Audio",
+                    targetPeerIds = connectedPeers,
+                    customGroupName = "Cast Audio"
+                )
+            }
+        }
+        return started
+    }
+
     fun stopSystemAudioCapture() = captureEngine.stopSystemAudioCapture()
-    fun startLiveMicCapture(enableLocalMonitor: Boolean = _state.value.localSpeakerMonitorEnabled): Boolean = captureEngine.startLiveMicCapture(enableLocalMonitor, engineEnabled)
+
+    fun startLiveMicCapture(enableLocalMonitor: Boolean = _state.value.localSpeakerMonitorEnabled): Boolean {
+        playerController.closeMediaPlayer()
+        captureEngine.stopSystemAudioCapture()
+        val started = captureEngine.startLiveMicCapture(enableLocalMonitor, engineEnabled)
+        if (started && _state.value.activeGroupId.isNullOrBlank()) {
+            val connectedPeers = routerProvider()?.peers?.value
+                ?.filter { it.connectionLifecycleState == ConnectionLifecycleState.CONNECTED }
+                ?.map { it.deviceId }
+                ?.toSet()
+                .orEmpty()
+            if (connectedPeers.isNotEmpty()) {
+                createStudioBroadcastGroup(
+                    streamType = StudioStreamType.LIVE_MIC,
+                    mediaTitle = "Live Mic",
+                    targetPeerIds = connectedPeers,
+                    customGroupName = "Live Mic"
+                )
+            }
+        }
+        return started
+    }
+
     fun stopLiveMicCapture() = captureEngine.stopLiveMicCapture()
     fun setLocalMonitorMuted(muted: Boolean) = captureEngine.setLocalMonitorMuted(muted)
 
@@ -521,13 +564,28 @@ class MultiSpeakerAudioEngine(
     fun closeMediaPlayer() = playerController.closeMediaPlayer()
     fun toggleSubtitles() = playerController.toggleSubtitles()
     fun cycleAudioTrack() = playerController.cycleAudioTrack()
-    suspend fun castFileToStudio(uri: Uri, title: String? = null, isVideo: Boolean = false) = playerController.castFileToStudio(uri, title, isVideo)
-    suspend fun prepareLocalMedia(uri: Uri, title: String? = null, isVideo: Boolean? = null) = playerController.prepareLocalMedia(uri, title, isVideo)
+    suspend fun castFileToStudio(uri: Uri, title: String? = null, isVideo: Boolean = false) {
+        captureEngine.stopLiveMicCapture()
+        captureEngine.stopSystemAudioCapture()
+        playerController.castFileToStudio(uri, title, isVideo)
+    }
+
+    suspend fun prepareLocalMedia(uri: Uri, title: String? = null, isVideo: Boolean? = null) {
+        captureEngine.stopLiveMicCapture()
+        captureEngine.stopSystemAudioCapture()
+        playerController.prepareLocalMedia(uri, title, isVideo)
+    }
+
     fun seekToExactPositionMs(positionMs: Long): ControlPacket.MediaSyncCommand = playerController.seekToExactPositionMs(positionMs)
     fun skipForward10s(): ControlPacket.MediaSyncCommand = playerController.skipForward10s()
     fun skipBackward10s(): ControlPacket.MediaSyncCommand = playerController.skipBackward10s()
-    fun dispatchMediaSyncCommand(action: MediaSyncAction, mediaPositionMs: Long = -1L, mediaUrl: String? = null, mediaTitle: String? = null): ControlPacket.MediaSyncCommand =
-        playerController.dispatchMediaSyncCommand(action, mediaPositionMs, mediaUrl, mediaTitle)
+    fun dispatchMediaSyncCommand(action: MediaSyncAction, mediaPositionMs: Long = -1L, mediaUrl: String? = null, mediaTitle: String? = null): ControlPacket.MediaSyncCommand {
+        if (action == MediaSyncAction.PLAY) {
+            captureEngine.stopLiveMicCapture()
+            captureEngine.stopSystemAudioCapture()
+        }
+        return playerController.dispatchMediaSyncCommand(action, mediaPositionMs, mediaUrl, mediaTitle)
+    }
     fun handleIncomingMediaSyncCommand(command: ControlPacket.MediaSyncCommand) = playerController.handleIncomingMediaSyncCommand(command, engineEnabled)
     fun checkAndCorrectPlayerDrift(player: ExoPlayer, expectedSyncedPos: Long): Boolean = playerController.checkAndCorrectPlayerDrift(player, expectedSyncedPos)
 
@@ -577,7 +635,7 @@ class MultiSpeakerAudioEngine(
             StudioStreamType.LOCAL_AUDIO -> "Live Play (Audio)"
             StudioStreamType.LOCAL_VIDEO -> "Live Play (Video)"
             StudioStreamType.LIVE_MIC -> "Live Mic"
-            StudioStreamType.SYSTEM_AUDIO -> "System Audio"
+            StudioStreamType.SYSTEM_AUDIO -> "Cast Audio"
         }
 
         fun encodeWireAudioFrame(playAtSyncedTimestampMs: Long, sequence: Int, pcmBytes: ByteArray): ByteArray {

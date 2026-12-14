@@ -27,6 +27,7 @@ data class HotspotWakeState(
     val hotspotPasswordDenialReason: String? = null,
     val isInternetProxyRunning: Boolean = true,
     val proxyPort: Int = 45458,
+    val isTransitioning: Boolean = false,
     val statusNote: String = "Standby"
 )
 

@@ -64,7 +64,7 @@ fun NotificationMirroringDedicatedPage(
             .testTag("notification_mirroring_dedicated_page")
     ) {
         com.omni.bridge.ui.components.SafeSubpageHeader(
-            title = if (isHubRole) "App Notification Filter" else "Receiver Notification Filter",
+            title = "Apps Sent to Other Devices",
             onBack = onBack,
             subtitleBadge = {
                 Surface(
@@ -100,7 +100,7 @@ fun NotificationMirroringDedicatedPage(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
 
-        if (isHubRole && !isListenerConnected) {
+        if (!isListenerConnected) {
             Surface(
                 shape = RoundedCornerShape(20.dp),
                 color = MaterialTheme.colorScheme.tertiaryContainer,

@@ -56,6 +56,7 @@ fun RecentsListView(
     callLogs: List<CallLogRecord>,
     hasMore: Boolean,
     expandedCallLogId: Long?,
+    isReadOnlyOffline: Boolean = false,
     onToggleExpand: (Long) -> Unit,
     onCallNumber: (String) -> Unit,
     onMessageNumber: (String, String?) -> Unit,
@@ -104,7 +105,7 @@ fun RecentsListView(
             EmptyCommsPlaceholder(
                 title = "No Recent Calls",
                 subtitle = "",
-                actionLabel = "Sync Call Log",
+                actionLabel = if (isReadOnlyOffline) "" else "Sync Call Log",
                 actionTag = "sync_call_log_button",
                 onAction = onSyncCallHistory
             )
@@ -247,17 +248,19 @@ fun RecentsListView(
                                         tint = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
-                                IconButton(
-                                    onClick = { onCallNumber(log.number) },
-                                    modifier = Modifier
-                                        .size(48.dp)
-                                        .testTag("call_recent_${log.id}")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Call,
-                                        contentDescription = "Call $displayName",
-                                        tint = MaterialTheme.colorScheme.primary
-                                    )
+                                if (!isReadOnlyOffline) {
+                                    IconButton(
+                                        onClick = { onCallNumber(log.number) },
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .testTag("call_recent_${log.id}")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Call,
+                                            contentDescription = "Call $displayName",
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -267,23 +270,25 @@ fun RecentsListView(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                FilledTonalButton(
-                                    onClick = { onCallNumber(log.number) },
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Icon(Icons.Default.Call, contentDescription = null, modifier = Modifier.size(15.dp))
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text("Call", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
-                                }
-                                FilledTonalButton(
-                                    onClick = { onMessageNumber(log.number, log.cachedName) },
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Icon(painterResource(R.drawable.ic_message), contentDescription = null, modifier = Modifier.size(15.dp))
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text("SMS", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                                if (!isReadOnlyOffline) {
+                                    FilledTonalButton(
+                                        onClick = { onCallNumber(log.number) },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(Icons.Default.Call, contentDescription = null, modifier = Modifier.size(15.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("Call", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                                    }
+                                    FilledTonalButton(
+                                        onClick = { onMessageNumber(log.number, log.cachedName) },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(painterResource(R.drawable.ic_message), contentDescription = null, modifier = Modifier.size(15.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("SMS", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                                    }
                                 }
                                 FilledTonalButton(
                                     onClick = { onCopyNumber(log.number) },
@@ -294,20 +299,22 @@ fun RecentsListView(
                                     Spacer(modifier = Modifier.width(4.dp))
                                     Text("Copy", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                                 }
-                                FilledTonalButton(
-                                    onClick = { onDeleteCallLog(log.id) },
-                                    colors = ButtonDefaults.filledTonalButtonColors(
-                                        containerColor = MaterialTheme.colorScheme.errorContainer,
-                                        contentColor = MaterialTheme.colorScheme.onErrorContainer
-                                    ),
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .testTag("delete_call_log_${log.id}")
-                                ) {
-                                    Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(15.dp))
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text("Delete", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                                if (!isReadOnlyOffline) {
+                                    FilledTonalButton(
+                                        onClick = { onDeleteCallLog(log.id) },
+                                        colors = ButtonDefaults.filledTonalButtonColors(
+                                            containerColor = MaterialTheme.colorScheme.errorContainer,
+                                            contentColor = MaterialTheme.colorScheme.onErrorContainer
+                                        ),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("delete_call_log_${log.id}")
+                                    ) {
+                                        Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(15.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("Delete", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                                    }
                                 }
                             }
                         }
@@ -335,6 +342,7 @@ fun RecentsListView(
     if (activeInfoLog != null) {
         CallInfoBottomSheet(
             log = activeInfoLog,
+            isReadOnlyOffline = isReadOnlyOffline,
             onDismiss = { infoSheetCallLog = null },
             onCall = {
                 val num = activeInfoLog.number
@@ -364,6 +372,7 @@ fun RecentsListView(
 @Composable
 private fun CallInfoBottomSheet(
     log: CallLogRecord,
+    isReadOnlyOffline: Boolean = false,
     onDismiss: () -> Unit,
     onCall: () -> Unit,
     onSendSms: () -> Unit,
@@ -459,33 +468,35 @@ private fun CallInfoBottomSheet(
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Button(
-                    onClick = onCall,
-                    shape = RoundedCornerShape(999.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .testTag("call_info_action_call")
+            if (!isReadOnlyOffline) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(Icons.Default.Call, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Call", maxLines = 1, softWrap = false)
-                }
-                FilledTonalButton(
-                    onClick = onSendSms,
-                    shape = RoundedCornerShape(999.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .testTag("call_info_action_sms")
-                ) {
-                    Icon(painterResource(R.drawable.ic_message), contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Send SMS", maxLines = 1, softWrap = false)
+                    Button(
+                        onClick = onCall,
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("call_info_action_call")
+                    ) {
+                        Icon(Icons.Default.Call, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Call", maxLines = 1, softWrap = false)
+                    }
+                    FilledTonalButton(
+                        onClick = onSendSms,
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("call_info_action_sms")
+                    ) {
+                        Icon(painterResource(R.drawable.ic_message), contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Send SMS", maxLines = 1, softWrap = false)
+                    }
                 }
             }
 
@@ -505,21 +516,23 @@ private fun CallInfoBottomSheet(
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("Copy Number", maxLines = 1, softWrap = false)
                 }
-                FilledTonalButton(
-                    onClick = onDeleteLog,
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = MaterialTheme.colorScheme.errorContainer,
-                        contentColor = MaterialTheme.colorScheme.onErrorContainer
-                    ),
-                    shape = RoundedCornerShape(999.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .testTag("call_info_action_delete")
-                ) {
-                    Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Delete Log", maxLines = 1, softWrap = false)
+                if (!isReadOnlyOffline) {
+                    FilledTonalButton(
+                        onClick = onDeleteLog,
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer,
+                            contentColor = MaterialTheme.colorScheme.onErrorContainer
+                        ),
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("call_info_action_delete")
+                    ) {
+                        Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Delete Log", maxLines = 1, softWrap = false)
+                    }
                 }
             }
             Spacer(modifier = Modifier.height(10.dp))
@@ -533,6 +546,7 @@ fun ContactsListView(
     hasMore: Boolean,
     peerName: String,
     searchQuery: String,
+    isReadOnlyOffline: Boolean = false,
     onSearchQueryChange: (String) -> Unit,
     onCallNumber: (String) -> Unit,
     onMessageNumber: (String, String?) -> Unit,
@@ -583,28 +597,30 @@ fun ContactsListView(
                 testTag = "contacts_search_input",
                 modifier = Modifier.weight(1f)
             )
-            FilledTonalButton(
-                onClick = {
-                    editingContact = null
-                    showContactEditor = true
-                },
-                shape = RoundedCornerShape(12.dp),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                modifier = Modifier
-                    .height(42.dp)
-                    .testTag("create_remote_contact_button")
-            ) {
-                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(modifier = Modifier.width(4.dp))
-                Text("New", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+            if (!isReadOnlyOffline) {
+                FilledTonalButton(
+                    onClick = {
+                        editingContact = null
+                        showContactEditor = true
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier
+                        .height(42.dp)
+                        .testTag("create_remote_contact_button")
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("New", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                }
             }
         }
 
         if (filteredContacts.isEmpty()) {
             EmptyCommsPlaceholder(
                 title = if (contacts.isEmpty()) "No Contacts Synced Yet" else "No Matching Contacts",
-                subtitle = "Pull contacts from $peerName over Wi-Fi or Bluetooth RFCOMM.",
-                actionLabel = "Sync Contacts",
+                subtitle = "",
+                actionLabel = if (isReadOnlyOffline) "" else "Sync Contacts",
                 actionTag = "sync_contacts_button",
                 onAction = onSyncContacts
             )
@@ -698,37 +714,39 @@ fun ContactsListView(
                                 }
                             }
 
-                            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                                IconButton(
-                                    onClick = {
-                                        editingContact = contact
-                                        showContactEditor = true
-                                    },
-                                    modifier = Modifier.testTag("edit_contact_${contact.contactId}")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Edit,
-                                        contentDescription = "Edit ${contact.displayName}",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                                IconButton(onClick = { onMessageNumber(contact.phoneNumber, contact.displayName) }) {
-                                    Icon(
-                                        painter = painterResource(R.drawable.ic_message),
-                                        contentDescription = "SMS ${contact.displayName}",
-                                        tint = MaterialTheme.colorScheme.primary
-                                    )
-                                }
-                                IconButton(
-                                    onClick = { onCallNumber(contact.phoneNumber) },
-                                    modifier = Modifier.testTag("call_contact_${contact.contactId}")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Call,
-                                        contentDescription = "Call ${contact.displayName}",
-                                        tint = MaterialTheme.colorScheme.primary
-                                    )
+                            if (!isReadOnlyOffline) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    IconButton(
+                                        onClick = {
+                                            editingContact = contact
+                                            showContactEditor = true
+                                        },
+                                        modifier = Modifier.testTag("edit_contact_${contact.contactId}")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Edit,
+                                            contentDescription = "Edit ${contact.displayName}",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                    IconButton(onClick = { onMessageNumber(contact.phoneNumber, contact.displayName) }) {
+                                        Icon(
+                                            painter = painterResource(R.drawable.ic_message),
+                                            contentDescription = "SMS ${contact.displayName}",
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { onCallNumber(contact.phoneNumber) },
+                                        modifier = Modifier.testTag("call_contact_${contact.contactId}")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Call,
+                                            contentDescription = "Call ${contact.displayName}",
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -782,11 +800,13 @@ fun EmptyCommsPlaceholder(
             Spacer(modifier = Modifier.height(6.dp))
             Text(text = subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
         }
-        Spacer(modifier = Modifier.height(14.dp))
-        FilledTonalButton(onClick = onAction, modifier = Modifier.testTag(actionTag)) {
-            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(actionLabel)
+        if (actionLabel.isNotBlank()) {
+            Spacer(modifier = Modifier.height(14.dp))
+            FilledTonalButton(onClick = onAction, modifier = Modifier.testTag(actionTag)) {
+                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(actionLabel)
+            }
         }
     }
 }

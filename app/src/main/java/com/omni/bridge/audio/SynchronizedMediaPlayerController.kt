@@ -415,9 +415,9 @@ internal class SynchronizedMediaPlayerController(
                 expectedReadyPeerIds = groupCoordinator.expectedReadyPeers.toSet(),
                 readyPeerIds = emptySet(),
                 statusMessage = if (targetPeerIds.isEmpty()) {
-                    "Loaded: $resolvedTitle ($proxyStreamUrl)"
+                    "Loaded: $resolvedTitle"
                 } else {
-                    "Broadcast LOAD_URL to ${targetPeerIds.size} peer(s) — awaiting READY..."
+                    "Loaded: $resolvedTitle · Syncing ${targetPeerIds.size} device(s)"
                 }
             )
         }
@@ -554,15 +554,15 @@ internal class SynchronizedMediaPlayerController(
         val basePitch = currentState.playbackPitch.coerceIn(0.5f, 2.0f)
         val baseParams = PlaybackParameters(baseSpeed, basePitch)
 
-        return when {
-            absDrift < 20L -> {
+        return when (resolveDriftCorrectionMode(drift)) {
+            DriftCorrectionMode.IN_SYNC -> {
                 if (player.playbackParameters.speed != baseSpeed || player.playbackParameters.pitch != basePitch) {
                     player.playbackParameters = baseParams
                 }
                 false
             }
-            absDrift <= 150L -> {
-                val speed = (baseSpeed * if (drift < 0) 1.03f else 0.97f).coerceIn(0.5f, 2.0f)
+            DriftCorrectionMode.MICRO_RATE -> {
+                val speed = (baseSpeed * if (drift < 0) 1.02f else 0.98f).coerceIn(0.5f, 2.0f)
                 player.playbackParameters = PlaybackParameters(speed, basePitch)
                 speedResetJob?.cancel()
                 speedResetJob = scope.launch {
@@ -581,12 +581,12 @@ internal class SynchronizedMediaPlayerController(
                 stateUpdater {
                     copy(
                         lastDriftCorrectionMs = drift,
-                        statusMessage = "Micro-sync drift adjustment (${drift}ms @ ${String.format("%.2fx", speed)})"
+                        statusMessage = "Sync adjusted (${drift}ms)"
                     )
                 }
                 true
             }
-            else -> {
+            DriftCorrectionMode.HARD_SEEK -> {
                 val clampedTarget = expectedSyncedPos.coerceAtLeast(0L)
                 player.playbackParameters = baseParams
                 player.seekTo(clampedTarget)
@@ -594,10 +594,23 @@ internal class SynchronizedMediaPlayerController(
                     copy(
                         playbackPositionMs = clampedTarget,
                         lastDriftCorrectionMs = drift,
-                        statusMessage = "Hard drift seek (${drift}ms -> ${clampedTarget}ms)"
+                        statusMessage = "Re-synced (${drift}ms)"
                     )
                 }
                 true
+            }
+        }
+    }
+
+    enum class DriftCorrectionMode { IN_SYNC, MICRO_RATE, HARD_SEEK }
+
+    companion object {
+        fun resolveDriftCorrectionMode(driftMs: Long): DriftCorrectionMode {
+            val absDrift = abs(driftMs)
+            return when {
+                absDrift < 20L -> DriftCorrectionMode.IN_SYNC
+                absDrift <= 150L -> DriftCorrectionMode.MICRO_RATE
+                else -> DriftCorrectionMode.HARD_SEEK
             }
         }
     }

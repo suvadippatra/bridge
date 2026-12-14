@@ -152,6 +152,17 @@ class PerPeerWorkspaceController(
         _selectedWorkspacePeerId.value = null
     }
 
+    fun removePeerWorkspace(peerId: String) {
+        val cleanId = peerId.trim()
+        if (cleanId.isEmpty()) return
+        if (_selectedWorkspacePeerId.value?.equals(cleanId, ignoreCase = true) == true) {
+            _selectedWorkspacePeerId.value = null
+        }
+        _workspacesByPeerId.update { map ->
+            map.filterKeys { !it.equals(cleanId, ignoreCase = true) }
+        }
+    }
+
     /**
      * Fixes Bug N1: When `notif.isRemoved == true` (notification dismissed on the Host phone),
      * removes `notifKey` from `ws.mirroredNotifications` instead of prepending a blank ghost card!

@@ -827,17 +827,14 @@ private fun MultipointDualDeviceCard(
                         Spacer(modifier = Modifier.width(8.dp))
                         when (host.status) {
                             MultipointHostStatus.THIS_DEVICE -> {
-                                Surface(
+                                OutlinedButton(
+                                    onClick = { onDisconnectHost(host.macBytes) },
                                     shape = RoundedCornerShape(999.dp),
-                                    color = MaterialTheme.colorScheme.primaryContainer
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("multipoint_disconnect_this_device")
                                 ) {
-                                    Text(
-                                        text = "Active",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                                    )
+                                    Text("Disconnect", maxLines = 1, softWrap = false)
                                 }
                             }
                             MultipointHostStatus.CONNECTED -> {
@@ -848,7 +845,7 @@ private fun MultipointDualDeviceCard(
                                         .height(48.dp)
                                         .testTag("multipoint_disconnect_${host.macFormatted}")
                                 ) {
-                                    Text("Drop", maxLines = 1)
+                                    Text("Disconnect", maxLines = 1, softWrap = false)
                                 }
                             }
                             MultipointHostStatus.NOT_CONNECTED -> {

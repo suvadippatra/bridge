@@ -1776,6 +1776,23 @@ class PersonalDataSyncManager(
         perPeerSnapshots.putAll(parsed)
     }
 
+    fun clearPeerCache(peerId: String) {
+        val cleanId = peerId.trim()
+        if (cleanId.isEmpty()) return
+        val keysToRemove = perPeerSnapshots.keys.filter { it.equals(cleanId, ignoreCase = true) }
+        keysToRemove.forEach { perPeerSnapshots.remove(it) }
+        val encoded = runCatching {
+            PacketCodec.json.encodeToString(perPeerSnapshots.toMap())
+        }.getOrDefault("{}")
+        cachePrefs.edit().putString(KEY_PER_PEER_SNAPSHOTS, encoded).apply()
+        if (_state.value.activePeerId.equals(cleanId, ignoreCase = true)) {
+            _state.value = PersonalDataUiState(
+                isSmsSyncEnabled = _state.value.isSmsSyncEnabled,
+                selectedSimSlotIndex = _state.value.selectedSimSlotIndex
+            )
+        }
+    }
+
     private fun persistSentSmsCacheToDiskLocked() {
         val encoded = runCatching {
             PacketCodec.json.encodeToString(sentViaBridgeCache.toList())

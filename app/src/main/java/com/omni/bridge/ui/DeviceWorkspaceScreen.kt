@@ -32,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.window.Dialog
@@ -202,7 +203,9 @@ fun DeviceWorkspaceScreen(
     }
 
     val isPeerConnected = peer != null && peer.connectionLifecycleState == ConnectionLifecycleState.CONNECTED
-    val hasSimCard = peer?.hasSimCard ?: savedPeer?.hasSimCard ?: true
+    val hasSimCard = peer?.hasSimCard ?: savedPeer?.hasSimCard ?: false
+    val peerRole = peer?.topologyMode ?: savedPeer?.topologyMode ?: if (hasSimCard) TopologyMode.HOST else TopologyMode.RECEIVER
+    val peerRoleLabel = if (peerRole == TopologyMode.RECEIVER) "Receiver" else "Host"
     val peerSdkVersion: Int? = peer?.takeIf { it.hasLiveTelemetry }?.capabilities?.androidSdkVersion?.takeIf { it > 0 }
     val simSlotLabels = peer?.capabilities?.simSlotLabels?.ifEmpty { savedPeer?.simSlotLabels.orEmpty() }.orEmpty()
     val displayName = peer?.customAliasName?.takeIf { it.isNotBlank() }
@@ -210,10 +213,13 @@ fun DeviceWorkspaceScreen(
         ?: peer?.deviceName
         ?: "Companion Device"
 
-    // Answer 2 (Smart Detect): When hasSimCard == false, completely hide Calls & SMS tabs!
-    LaunchedEffect(hasSimCard) {
+    // Hide Calls & Messages tabs completely when the other peer has no SIM card (Wi-Fi-only tablet).
+    // When disconnected, lock workspace to read-only Call Info (if peer has SIM).
+    LaunchedEffect(hasSimCard, isPeerConnected) {
         if (!hasSimCard && (selectedSubTab == 1 || selectedSubTab == 2)) {
             selectedSubTab = 0
+        } else if (!isPeerConnected && hasSimCard && selectedSubTab != 1) {
+            selectedSubTab = 1
         }
     }
 
@@ -241,6 +247,7 @@ fun DeviceWorkspaceScreen(
         topBar = {
             PersistentDeviceTopHeader(
                 displayName = displayName,
+                peerRoleLabel = peerRoleLabel,
                 peer = peer,
                 showBackButton = showBackButton || showDeviceSettings,
                 showDeviceSettings = showDeviceSettings,
@@ -321,15 +328,19 @@ fun DeviceWorkspaceScreen(
                             .testTag("workspace_subtab_bar")
                     ) {
                         visibleTabs.forEach { tab ->
-                            val badgeCount = when (tab) {
+                            val isTabEnabled = isPeerConnected || tab == WorkspaceSubTab.CALLS
+                            val badgeCount = if (!isPeerConnected) 0 else when (tab) {
                                 WorkspaceSubTab.ALERTS -> mirroredNotifications.size
                                 WorkspaceSubTab.CHAT -> peerChatMessages.size
                                 else -> 0
                             }
                             Tab(
                                 selected = tab.id == selectedSubTab,
-                                onClick = { selectedSubTab = tab.id },
-                                modifier = Modifier.testTag(tab.testTag),
+                                enabled = isTabEnabled,
+                                onClick = { if (isTabEnabled) selectedSubTab = tab.id },
+                                modifier = Modifier
+                                    .alpha(if (isTabEnabled) 1f else 0.38f)
+                                    .testTag(tab.testTag),
                                 text = {
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
@@ -356,144 +367,232 @@ fun DeviceWorkspaceScreen(
                         }
                     }
 
+                    if (!isPeerConnected) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("workspace_disconnected_banner")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerHighest
+                                ) {
+                                    Text(
+                                        text = "Saved Offline",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                                Text(
+                                    text = if (hasSimCard) {
+                                        "$peerRoleLabel · Call info read-only"
+                                    } else {
+                                        "$peerRoleLabel · Disconnected"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                FilledTonalButton(
+                                    onClick = onConnectBluetooth,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                    modifier = Modifier.height(34.dp)
+                                ) {
+                                    Text("Reconnect", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
+                                }
+                            }
+                        }
+                    }
+
                     Box(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
                     ) {
-                        when (selectedSubTab) {
-                            0 -> GatheredDeviceNotificationsView(
-                                notifications = mirroredNotifications,
-                                isPeerConnected = isPeerConnected,
-                                hostFilterMode = hostFilterMode,
-                                onDismiss = onDismissNotification,
-                                onReply = onReplyNotification,
-                                onClearAll = onClearAllNotifications,
-                                onOpenSettingsForNotifApps = onOpenSettingsForNotifApps,
-                                onSyncNotificationsNow = onSyncNotificationsNow,
-                                topOverviewHeader = {
-                                    DeviceConnectionOverviewCard(
-                                        peerId = peerId,
-                                        peer = peer,
-                                        savedPeer = savedPeer,
-                                        isPeerConnected = isPeerConnected,
-                                        hasSimCard = hasSimCard,
-                                        isHotspotActive = hotspotState.isActive ||
-                                            hotspotState.isClientBoundToRemoteHotspot ||
-                                            peer?.isHotspotOrProxySharingActive == true ||
-                                            peer?.activeTransport == TransportType.HOTSPOT_AP,
-                                        walkieTalkieState = walkieTalkieState,
-                                        onToggleWalkieTalkie = onToggleWalkieTalkie,
-                                        onQuickToggleHotspot = { onEscalateHotspot(hotspotState.activeBand) },
-                                        isPeerSecurityVerified = isPeerSecurityVerified,
-                                        onOpenSecurityVerification = onOpenSecurityVerification,
-                                        onOpenAppFilter = onOpenSettingsForNotifApps,
-                                        telemetry = peerScopedTelemetry,
-                                        showInlineLatencyChart = showInlineLatencyChart,
-                                        onToggleLatencyChart = { showInlineLatencyChart = !showInlineLatencyChart },
-                                        onPulseConnectionNow = onPulseConnectionNow
+                        if (!isPeerConnected && selectedSubTab != 1) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .alpha(0.55f)
+                                    .padding(24.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_link_off),
+                                        contentDescription = "Disconnected",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(36.dp)
+                                    )
+                                    Text(
+                                        text = "$displayName is disconnected",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Text(
+                                        text = if (hasSimCard) {
+                                            "Reconnect to use Alerts, Messages, Files, and Chat. Cached call info remains viewable in Calls."
+                                        } else {
+                                            "Reconnect to use Alerts, Files, and Chat."
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
-                            )
-                            1 -> CommsHubScreen(
-                                callState = callState,
-                                personalData = personalData,
-                                peerName = displayName,
-                                isExpanded = isExpanded,
-                                hasConnectedPeer = isPeerConnected,
-                                workspaceMode = CommsWorkspaceMode.CALLS_ONLY,
-                                dismissedCapabilityNotice = dismissedCommsCapabilityNotice,
-                                onDismissCapabilityNotice = onDismissCommsNotice,
-                                onDialNumber = onDialNumber,
-                                onSendSms = onSendSms,
-                                onSelectSmsThread = onSelectSmsThread,
-                                onSyncContacts = onSyncContacts,
-                                onSyncCallHistory = onSyncCallHistory,
-                                onSyncSmsThreads = onSyncSmsThreads,
-                                onLoadOlderPage = onLoadOlderCommsPage,
-                                onCopyOtp = onCopyOtp,
-                                onMutateContact = onMutateContact,
-                                onDeleteCallLog = onDeleteCallLog,
-                                simSlotLabels = simSlotLabels,
-                                selectedSimSlotIndex = selectedSimSlotIndex,
-                                onSelectSimSlotIndex = onSelectSimSlotIndex,
-                                onSendDtmf = onSendDtmf,
-                                activeSpeakingSmsMessageId = activeSpeakingSmsMessageId,
-                                onSpeakSmsMessage = onSpeakSmsMessage,
-                                onStopSpeakingSms = onStopSpeakingSms,
-                                onSwitchToSmsTab = {
-                                    if (hasSimCard) selectedSubTab = 2
-                                }
-                            )
-                            2 -> CommsHubScreen(
-                                callState = callState,
-                                personalData = personalData,
-                                peerName = displayName,
-                                isExpanded = isExpanded,
-                                hasConnectedPeer = isPeerConnected,
-                                workspaceMode = CommsWorkspaceMode.SMS_ONLY,
-                                dismissedCapabilityNotice = dismissedCommsCapabilityNotice,
-                                onDismissCapabilityNotice = onDismissCommsNotice,
-                                onDialNumber = onDialNumber,
-                                onSendSms = onSendSms,
-                                onSelectSmsThread = onSelectSmsThread,
-                                onSyncContacts = onSyncContacts,
-                                onSyncCallHistory = onSyncCallHistory,
-                                onSyncSmsThreads = onSyncSmsThreads,
-                                onLoadOlderPage = onLoadOlderCommsPage,
-                                onCopyOtp = onCopyOtp,
-                                onMutateContact = onMutateContact,
-                                onDeleteCallLog = onDeleteCallLog,
-                                simSlotLabels = simSlotLabels,
-                                selectedSimSlotIndex = selectedSimSlotIndex,
-                                onSelectSimSlotIndex = onSelectSimSlotIndex,
-                                onSendDtmf = onSendDtmf,
-                                activeSpeakingSmsMessageId = activeSpeakingSmsMessageId,
-                                onSpeakSmsMessage = onSpeakSmsMessage,
-                                onStopSpeakingSms = onStopSpeakingSms
-                            )
-                            3 -> FileExplorerScreen(
-                                fileState = if (isPeerConnected) fileState else fileState.copy(selectedPeerHost = null),
-                                peers = if (peer != null) listOf(peer) else emptyList(),
-                                isExpanded = isExpanded,
-                                exoPlayer = exoPlayer,
-                                playbackProgressFraction = playbackProgressFraction,
-                                onRefreshDirectory = onRefreshDirectory,
-                                onOpenDirectory = onOpenDirectory,
-                                onNavigateUp = onNavigateUp,
-                                onSelectBucketFilter = onSelectBucketFilter,
-                                onPlayStreamEntry = onPlayStreamEntry,
-                                onCloseStreamEntry = onCloseStreamEntry,
-                                onDownloadEntry = onDownloadEntry,
-                                onRequestUploadFile = onRequestUploadFile,
-                                onTriggerTransportElevation = onTriggerTransportElevation,
-                                onGoToDevicesTab = onBack,
-                                onCastEntryToStudio = onCastEntryToStudio,
-                                onToggleRequireFileAcceptConfirmation = onToggleRequireFileAcceptConfirmation,
-                                onApproveIncomingTransfer = onApproveIncomingTransfer,
-                                onCancelOrRemoveTransfer = onCancelOrRemoveTransfer,
-                                onClearCompletedTransfers = onClearCompletedTransfers,
-                                onRequestHostStorageAccess = onRequestHostStorageAccess,
-                                dismissedFilesStorageNotice = dismissedFilesStorageNotice,
-                                onDismissFilesStorageNotice = onDismissFilesStorageNotice
-                            )
-                            4 -> DeviceChatAndMediaHubView(
-                                peerId = peerId,
-                                peerDisplayName = displayName,
-                                chatHubState = chatHubState,
-                                onSelectFilter = onSelectChatFilter,
-                                onReadClipboard = onReadClipboardForChat,
-                                onCopyText = onCopyChatText,
-                                onSendText = onSendChatText,
-                                onAttachUris = onSendChatMediaUris,
-                                onStartVoiceRecording = onStartChatVoiceRecording,
-                                onStopVoiceRecording = onStopChatVoiceRecording,
-                                onTogglePlayVoiceOrAudio = onPlayOrPauseChatAudio,
-                                onSaveToDownloads = onSaveChatItemToDownloads,
-                                onRequestForwardItem = onOpenChatForwardSheet,
-                                onDeleteItem = onDeleteChatItem,
-                                onDismissStatusBanner = onDismissChatStatusBanner
-                            )
+                            }
+                        } else {
+                            when (selectedSubTab) {
+                                0 -> GatheredDeviceNotificationsView(
+                                    notifications = mirroredNotifications,
+                                    isPeerConnected = isPeerConnected,
+                                    hostFilterMode = hostFilterMode,
+                                    onDismiss = onDismissNotification,
+                                    onReply = onReplyNotification,
+                                    onClearAll = onClearAllNotifications,
+                                    onOpenSettingsForNotifApps = onOpenSettingsForNotifApps,
+                                    onSyncNotificationsNow = onSyncNotificationsNow,
+                                    topOverviewHeader = {
+                                        DeviceConnectionOverviewCard(
+                                            peerId = peerId,
+                                            peer = peer,
+                                            savedPeer = savedPeer,
+                                            isPeerConnected = isPeerConnected,
+                                            hasSimCard = hasSimCard,
+                                            isHotspotActive = hotspotState.isActive ||
+                                                hotspotState.isClientBoundToRemoteHotspot ||
+                                                peer?.isHotspotOrProxySharingActive == true ||
+                                                peer?.activeTransport == TransportType.HOTSPOT_AP,
+                                            walkieTalkieState = walkieTalkieState,
+                                            onToggleWalkieTalkie = onToggleWalkieTalkie,
+                                            onQuickToggleHotspot = { onEscalateHotspot(hotspotState.activeBand) },
+                                            isPeerSecurityVerified = isPeerSecurityVerified,
+                                            onOpenSecurityVerification = onOpenSecurityVerification,
+                                            onOpenAppFilter = onOpenSettingsForNotifApps,
+                                            telemetry = peerScopedTelemetry,
+                                            showInlineLatencyChart = showInlineLatencyChart,
+                                            onToggleLatencyChart = { showInlineLatencyChart = !showInlineLatencyChart },
+                                            onPulseConnectionNow = onPulseConnectionNow
+                                        )
+                                    }
+                                )
+                                1 -> CommsHubScreen(
+                                    callState = callState,
+                                    personalData = personalData,
+                                    peerName = displayName,
+                                    isExpanded = isExpanded,
+                                    hasConnectedPeer = isPeerConnected,
+                                    workspaceMode = CommsWorkspaceMode.CALLS_ONLY,
+                                    dismissedCapabilityNotice = dismissedCommsCapabilityNotice,
+                                    onDismissCapabilityNotice = onDismissCommsNotice,
+                                    onDialNumber = { num, slot -> if (isPeerConnected) onDialNumber(num, slot) },
+                                    onSendSms = { a, b, t, s -> if (isPeerConnected) onSendSms(a, b, t, s) },
+                                    onSelectSmsThread = { t, a -> if (isPeerConnected) onSelectSmsThread(t, a) },
+                                    onSyncContacts = { if (isPeerConnected) onSyncContacts() },
+                                    onSyncCallHistory = { if (isPeerConnected) onSyncCallHistory() },
+                                    onSyncSmsThreads = { if (isPeerConnected) onSyncSmsThreads() },
+                                    onLoadOlderPage = { sc -> if (isPeerConnected) onLoadOlderCommsPage(sc) },
+                                    onCopyOtp = onCopyOtp,
+                                    onMutateContact = { cmd -> if (isPeerConnected) onMutateContact(cmd) },
+                                    onDeleteCallLog = { id -> if (isPeerConnected) onDeleteCallLog(id) },
+                                    simSlotLabels = simSlotLabels,
+                                    selectedSimSlotIndex = selectedSimSlotIndex,
+                                    onSelectSimSlotIndex = onSelectSimSlotIndex,
+                                    onSendDtmf = onSendDtmf,
+                                    activeSpeakingSmsMessageId = activeSpeakingSmsMessageId,
+                                    onSpeakSmsMessage = onSpeakSmsMessage,
+                                    onStopSpeakingSms = onStopSpeakingSms,
+                                    onSwitchToSmsTab = {
+                                        if (hasSimCard && isPeerConnected) selectedSubTab = 2
+                                    }
+                                )
+                                2 -> CommsHubScreen(
+                                    callState = callState,
+                                    personalData = personalData,
+                                    peerName = displayName,
+                                    isExpanded = isExpanded,
+                                    hasConnectedPeer = isPeerConnected,
+                                    workspaceMode = CommsWorkspaceMode.SMS_ONLY,
+                                    dismissedCapabilityNotice = dismissedCommsCapabilityNotice,
+                                    onDismissCapabilityNotice = onDismissCommsNotice,
+                                    onDialNumber = onDialNumber,
+                                    onSendSms = onSendSms,
+                                    onSelectSmsThread = onSelectSmsThread,
+                                    onSyncContacts = onSyncContacts,
+                                    onSyncCallHistory = onSyncCallHistory,
+                                    onSyncSmsThreads = onSyncSmsThreads,
+                                    onLoadOlderPage = onLoadOlderCommsPage,
+                                    onCopyOtp = onCopyOtp,
+                                    onMutateContact = onMutateContact,
+                                    onDeleteCallLog = onDeleteCallLog,
+                                    simSlotLabels = simSlotLabels,
+                                    selectedSimSlotIndex = selectedSimSlotIndex,
+                                    onSelectSimSlotIndex = onSelectSimSlotIndex,
+                                    onSendDtmf = onSendDtmf,
+                                    activeSpeakingSmsMessageId = activeSpeakingSmsMessageId,
+                                    onSpeakSmsMessage = onSpeakSmsMessage,
+                                    onStopSpeakingSms = onStopSpeakingSms
+                                )
+                                3 -> FileExplorerScreen(
+                                    fileState = if (isPeerConnected) fileState else fileState.copy(selectedPeerHost = null),
+                                    peers = if (peer != null) listOf(peer) else emptyList(),
+                                    isExpanded = isExpanded,
+                                    exoPlayer = exoPlayer,
+                                    playbackProgressFraction = playbackProgressFraction,
+                                    onRefreshDirectory = onRefreshDirectory,
+                                    onOpenDirectory = onOpenDirectory,
+                                    onNavigateUp = onNavigateUp,
+                                    onSelectBucketFilter = onSelectBucketFilter,
+                                    onPlayStreamEntry = onPlayStreamEntry,
+                                    onCloseStreamEntry = onCloseStreamEntry,
+                                    onDownloadEntry = onDownloadEntry,
+                                    onRequestUploadFile = onRequestUploadFile,
+                                    onTriggerTransportElevation = onTriggerTransportElevation,
+                                    onGoToDevicesTab = onBack,
+                                    onCastEntryToStudio = onCastEntryToStudio,
+                                    onToggleRequireFileAcceptConfirmation = onToggleRequireFileAcceptConfirmation,
+                                    onApproveIncomingTransfer = onApproveIncomingTransfer,
+                                    onCancelOrRemoveTransfer = onCancelOrRemoveTransfer,
+                                    onClearCompletedTransfers = onClearCompletedTransfers,
+                                    onRequestHostStorageAccess = onRequestHostStorageAccess,
+                                    dismissedFilesStorageNotice = dismissedFilesStorageNotice,
+                                    onDismissFilesStorageNotice = onDismissFilesStorageNotice
+                                )
+                                4 -> DeviceChatAndMediaHubView(
+                                    peerId = peerId,
+                                    peerDisplayName = displayName,
+                                    chatHubState = chatHubState,
+                                    onSelectFilter = onSelectChatFilter,
+                                    onReadClipboard = onReadClipboardForChat,
+                                    onCopyText = onCopyChatText,
+                                    onSendText = onSendChatText,
+                                    onAttachUris = onSendChatMediaUris,
+                                    onStartVoiceRecording = onStartChatVoiceRecording,
+                                    onStopVoiceRecording = onStopChatVoiceRecording,
+                                    onTogglePlayVoiceOrAudio = onPlayOrPauseChatAudio,
+                                    onSaveToDownloads = onSaveChatItemToDownloads,
+                                    onRequestForwardItem = onOpenChatForwardSheet,
+                                    onDeleteItem = onDeleteChatItem,
+                                    onDismissStatusBanner = onDismissChatStatusBanner
+                                )
+                            }
                         }
                     }
                 }
@@ -514,6 +613,7 @@ fun DeviceWorkspaceScreen(
 @Composable
 private fun PersistentDeviceTopHeader(
     displayName: String,
+    peerRoleLabel: String = "Host",
     peer: PeerDeviceState?,
     showBackButton: Boolean,
     showDeviceSettings: Boolean,
@@ -543,7 +643,7 @@ private fun PersistentDeviceTopHeader(
             modifier = Modifier
                 .fillMaxWidth()
         ) {
-            // 1-Line Compact Top Header: [←] Name [📶][🔋] [Trackpad] [⚙]
+            // 1-Line Compact Top Header: [←] Name [Host/Receiver] [📶][🔋] [Trackpad] [⚙]
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -576,7 +676,7 @@ private fun PersistentDeviceTopHeader(
                             .size(9.dp)
                             .clip(CircleShape)
                             .background(
-                                if (peer != null) semanticColors.statusOnline
+                                if (isPeerConnected) semanticColors.statusOnline
                                 else MaterialTheme.colorScheme.outline
                             )
                     )
@@ -590,6 +690,32 @@ private fun PersistentDeviceTopHeader(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
+                    if (!showDeviceSettings) {
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (isPeerConnected) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerHigh
+                            },
+                            modifier = Modifier.testTag("workspace_header_role_badge")
+                        ) {
+                            Text(
+                                text = peerRoleLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = if (isPeerConnected) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
                 }
 
                 Row(

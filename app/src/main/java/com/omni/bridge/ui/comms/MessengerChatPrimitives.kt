@@ -113,71 +113,30 @@ class MessengerBubbleShape(
         density: Density
     ): Outline = with(density) {
         val r = cornerRadius.toPx().coerceAtMost(minOf(size.width, size.height) / 2f)
-        val tw = if (hasTail) tailWidth.toPx().coerceAtMost(size.width * 0.15f) else 0f
-        val th = if (hasTail) tailHeight.toPx().coerceAtMost(size.height * 0.45f) else 0f
-
-        val bodyLeft = if (!isOutgoing && hasTail) tw else 0f
-        val bodyRight = if (isOutgoing && hasTail) size.width - tw else size.width
-
-        val path = Path()
-        if (!hasTail) {
-            path.addRoundRect(
-                RoundRect(
-                    rect = Rect(0f, 0f, size.width, size.height),
-                    cornerRadius = CornerRadius(r, r)
-                )
+        val tailCorner = 4.dp.toPx().coerceAtMost(r)
+        val roundRect = when {
+            !hasTail -> RoundRect(
+                rect = Rect(0f, 0f, size.width, size.height),
+                cornerRadius = CornerRadius(r, r)
             )
-            return Outline.Generic(path)
+            isOutgoing -> RoundRect(
+                rect = Rect(0f, 0f, size.width, size.height),
+                topLeft = CornerRadius(r, r),
+                topRight = CornerRadius(tailCorner, tailCorner),
+                bottomRight = CornerRadius(r, r),
+                bottomLeft = CornerRadius(r, r)
+            )
+            else -> RoundRect(
+                rect = Rect(0f, 0f, size.width, size.height),
+                topLeft = CornerRadius(tailCorner, tailCorner),
+                topRight = CornerRadius(r, r),
+                bottomRight = CornerRadius(r, r),
+                bottomLeft = CornerRadius(r, r)
+            )
         }
-
-        if (isOutgoing) {
-            val topRightR = 4.dp.toPx()
-            path.addRoundRect(
-                RoundRect(
-                    rect = Rect(bodyLeft, 0f, bodyRight, size.height),
-                    topLeft = CornerRadius(r, r),
-                    topRight = CornerRadius(topRightR, topRightR),
-                    bottomRight = CornerRadius(r, r),
-                    bottomLeft = CornerRadius(r, r)
-                )
-            )
-            val tailPath = Path().apply {
-                moveTo(bodyRight - topRightR, 0f)
-                lineTo(size.width, 0f)
-                quadraticTo(
-                    bodyRight + tw * 0.25f,
-                    th * 0.55f,
-                    bodyRight,
-                    th
-                )
-                close()
-            }
-            path.op(path, tailPath, androidx.compose.ui.graphics.PathOperation.Union)
-        } else {
-            val topLeftR = 4.dp.toPx()
-            path.addRoundRect(
-                RoundRect(
-                    rect = Rect(bodyLeft, 0f, bodyRight, size.height),
-                    topLeft = CornerRadius(topLeftR, topLeftR),
-                    topRight = CornerRadius(r, r),
-                    bottomRight = CornerRadius(r, r),
-                    bottomLeft = CornerRadius(r, r)
-                )
-            )
-            val tailPath = Path().apply {
-                moveTo(bodyLeft + topLeftR, 0f)
-                lineTo(0f, 0f)
-                quadraticTo(
-                    bodyLeft - tw * 0.25f,
-                    th * 0.55f,
-                    bodyLeft,
-                    th
-                )
-                close()
-            }
-            path.op(path, tailPath, androidx.compose.ui.graphics.PathOperation.Union)
-        }
-        Outline.Generic(path)
+        // Pure convex Outline.Rounded avoids the Android 8 (API 26/27) HWUI clipping bug
+        // caused by concave PathOperation.Union Outline.Generic shapes.
+        Outline.Rounded(roundRect)
     }
 }
 
@@ -343,15 +302,14 @@ fun AnimatedMessengerBubbleContainer(
         label = "bubbleRowHighlight"
     )
 
+    val isLegacyAndroid8 = android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.P
     val bubbleShape = remember(isOutgoing, hasTail) {
         MessengerBubbleShape(isOutgoing = isOutgoing, hasTail = hasTail)
     }
-    val tailPaddingStart = if (!isOutgoing && hasTail) 7.dp else 0.dp
-    val tailPaddingEnd = if (isOutgoing && hasTail) 7.dp else 0.dp
 
-    val ep = entranceProgress.value.coerceIn(0f, 1f)
+    val ep = if (isLegacyAndroid8) 1f else entranceProgress.value.coerceIn(0f, 1f)
     val slideOffsetPx = (1f - ep) * (if (isOutgoing) 26f else -26f)
-    val combinedScale = (0.88f + 0.12f * ep) * pressScale
+    val combinedScale = if (isLegacyAndroid8) 1f else (0.88f + 0.12f * ep) * pressScale
 
     Box(
         contentAlignment = if (isOutgoing) Alignment.CenterEnd else Alignment.CenterStart,
@@ -361,24 +319,28 @@ fun AnimatedMessengerBubbleContainer(
             .background(rowBackground)
             .padding(horizontal = 4.dp, vertical = 1.dp)
     ) {
+        val animationModifier = if (isLegacyAndroid8) {
+            Modifier
+        } else {
+            Modifier.graphicsLayer {
+                scaleX = combinedScale
+                scaleY = combinedScale
+                alpha = ep.coerceIn(0f, 1f)
+                translationX = slideOffsetPx
+                transformOrigin = TransformOrigin(
+                    pivotFractionX = if (isOutgoing) 1f else 0f,
+                    pivotFractionY = 0f
+                )
+            }
+        }
         Surface(
             shape = bubbleShape,
             color = containerColor,
             tonalElevation = if (isOutgoing) 2.dp else 1.dp,
-            shadowElevation = 0.8.dp,
+            shadowElevation = if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q) 0.dp else 0.8.dp,
             modifier = Modifier
                 .widthIn(min = 84.dp, max = maxBubbleWidth)
-                .graphicsLayer {
-                    scaleX = combinedScale
-                    scaleY = combinedScale
-                    alpha = ep.coerceIn(0f, 1f)
-                    translationX = slideOffsetPx
-                    transformOrigin = TransformOrigin(
-                        pivotFractionX = if (isOutgoing) 1f else 0f,
-                        pivotFractionY = 0f
-                    )
-                }
-                .clip(bubbleShape)
+                .then(animationModifier)
                 .then(
                     if (isSelected) {
                         Modifier.border(
@@ -400,8 +362,8 @@ fun AnimatedMessengerBubbleContainer(
         ) {
             Box(
                 modifier = Modifier.padding(
-                    start = 12.dp + tailPaddingStart,
-                    end = 12.dp + tailPaddingEnd,
+                    start = 12.dp,
+                    end = 12.dp,
                     top = 8.dp,
                     bottom = 7.dp
                 )
