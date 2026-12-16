@@ -86,11 +86,13 @@ class OmniSyncAppUITest {
         composeRule.onNodeWithTag("studio_scanner_master_switch").assertIsDisplayed()
         composeRule.onNodeWithTag("studio_mode_tab_send").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("pick_local_media_button").assertIsDisplayed()
-        composeRule.onNodeWithTag("toggle_live_mic_button").assertIsDisplayed()
-        composeRule.onNodeWithTag("start_capture_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("studio_target_picker_row").assertIsDisplayed()
+        composeRule.onNodeWithTag("studio_send_tile_screen_cast").assertIsDisplayed()
+        composeRule.onNodeWithTag("studio_send_tile_camera_cast").assertIsDisplayed()
+        composeRule.onNodeWithTag("studio_send_tile_audio_sync").assertIsDisplayed()
+        composeRule.onNodeWithTag("studio_send_tile_live_mic").assertIsDisplayed()
+        composeRule.onNodeWithTag("studio_open_mixer_sheet_button").assertIsDisplayed()
         composeRule.onNodeWithTag("studio_speakers_sheet_button").assertDoesNotExist()
-        composeRule.onNodeWithTag("create_sharing_group_button").assertIsDisplayed()
 
         // Phone/Comms offline: peer switcher and remote sync hidden while local tabs remain
         composeRule.onNodeWithTag("nav_comms").performClick()

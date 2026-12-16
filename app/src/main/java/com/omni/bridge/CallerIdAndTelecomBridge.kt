@@ -64,10 +64,14 @@ data class CallBridgeState(
     val canHold: Boolean = activeCall?.canHold == true,
     val conferenceParticipants: List<ConferenceParticipant> = activeCall?.conferenceParticipants ?: emptyList(),
     val isRemoteMirroredCall: Boolean = activeCall?.isRemoteMirroredCall == true,
+    val activeRelayMode: CallAudioRelayMode = activeCall?.activeRelayMode ?: CallAudioRelayMode.OFF,
+    val relayTransportLabel: String = "",
+    val canInjectCarrierDtmf: Boolean = activeCall?.canInjectCarrierDtmf ?: isHostDefaultDialer,
     val lastHarvestSource: String? = null,
     val lastControlStatus: String = "Telecom bridge ready"
 ) {
     val activeAudioRoute: AudioRouteTarget get() = selectedAudioRoute
+    val isRelayActive: Boolean get() = activeRelayMode != CallAudioRelayMode.OFF || selectedAudioRoute == AudioRouteTarget.BRIDGE_AUDIO_RELAY
 }
 
 /**
@@ -102,8 +106,18 @@ class CallerIdAndTelecomBridge(
     private val audioManager: AudioManager? =
         context.getSystemService(AudioManager::class.java)
 
+    private val audioRouteManager = com.omni.bridge.telephony.TelecomAudioRouteManager(context)
+    private val callAudioRelayEngine = com.omni.bridge.audio.CallAudioRelayEngine(
+        context = context,
+        audioRouteManager = audioRouteManager,
+        onSendControlPacket = ::enqueueOutboundPacket
+    )
+
     private val _state = MutableStateFlow(CallBridgeState())
     val state: StateFlow<CallBridgeState> = _state.asStateFlow()
+
+    @Volatile
+    private var lastKnownPeerIp: String? = null
 
     private var harvestCollectorJob: Job? = null
     private val contactNameCache = LruCache<String, String>(64)
@@ -418,6 +432,11 @@ class CallerIdAndTelecomBridge(
             isOnHold = if (shouldClearLocalCall) false else nextHold,
             callDurationSec = if (shouldClearLocalCall) 0 else _state.value.callDurationSec,
             callConnectedAtElapsedMs = if (shouldClearLocalCall) 0L else _state.value.callConnectedAtElapsedMs,
+            activeRelayMode = if (shouldClearLocalCall || (cmd == CallActionType.SWITCH_AUDIO_ROUTE && audioRoute != AudioRouteTarget.BRIDGE_AUDIO_RELAY)) {
+                CallAudioRelayMode.OFF
+            } else {
+                _state.value.activeRelayMode
+            },
             lastControlStatus = if (sent) {
                 "Sent $cmd ${dialNumber ?: dtmfDigit.orEmpty()} to SIM Host".trim()
             } else {
@@ -426,16 +445,33 @@ class CallerIdAndTelecomBridge(
         )
 
         if (shouldClearLocalCall) {
+            callAudioRelayEngine.stop(notifyPeer = true)
             cancelRemoteCallDndBypassNotification()
-        } else if (updatedActiveCall?.state == CallSyncState.ACTIVE || updatedActiveCall?.state == CallSyncState.HOLDING) {
-            if (updatedActiveCall.isRemoteMirroredCall) {
-                postRemoteCallDndBypassNotification(
-                    updatedActiveCall.copy(
-                        isMuted = nextMute,
-                        isOnHold = if (updatedActiveCall.state == CallSyncState.HOLDING) true else nextHold,
-                        isSpeakerphoneOn = nextSpeaker
+        } else {
+            if (cmd == CallActionType.SWITCH_AUDIO_ROUTE) {
+                if (audioRoute == AudioRouteTarget.BRIDGE_AUDIO_RELAY) {
+                    enqueueOutboundPacket(
+                        ControlPacket.CallAudioRelayControlPacket(
+                            enable = true,
+                            role = "COMPANION_REQUEST",
+                            activeMode = CallAudioRelayMode.DUPLEX_ACOUSTIC_RELAY,
+                            udpPort = com.omni.bridge.audio.CallAudioRelayEngine.DEFAULT_UDP_PORT
+                        )
                     )
-                )
+                } else if (_state.value.activeRelayMode != CallAudioRelayMode.OFF) {
+                    callAudioRelayEngine.stop(notifyPeer = true)
+                }
+            }
+            if (updatedActiveCall?.state == CallSyncState.ACTIVE || updatedActiveCall?.state == CallSyncState.HOLDING) {
+                if (updatedActiveCall.isRemoteMirroredCall) {
+                    postRemoteCallDndBypassNotification(
+                        updatedActiveCall.copy(
+                            isMuted = nextMute,
+                            isOnHold = if (updatedActiveCall.state == CallSyncState.HOLDING) true else nextHold,
+                            isSpeakerphoneOn = nextSpeaker
+                        )
+                    )
+                }
             }
         }
         return sent
@@ -695,6 +731,7 @@ class CallerIdAndTelecomBridge(
                         lastControlStatus = if (ended) "Call terminated (${command.cmd})" else "End call dispatched"
                     )
                 }
+                callAudioRelayEngine.stop(notifyPeer = true)
                 ended
             }
 
@@ -1203,9 +1240,14 @@ class CallerIdAndTelecomBridge(
             isRemoteMirroredCall = false,
             conferenceParticipants = confParticipantsNow,
             canHold = canHoldNow,
-            callConnectedAtElapsedMs = connectedAtElapsedMs
+            callConnectedAtElapsedMs = connectedAtElapsedMs,
+            activeRelayMode = if (isEnded) CallAudioRelayMode.OFF else callAudioRelayEngine.status.value.mode,
+            canInjectCarrierDtmf = hostDefaultDialer
         )
 
+        if (isEnded) {
+            callAudioRelayEngine.stop(notifyPeer = true)
+        }
         enqueueOutboundPacket(packet)
         headphoneController.onCallStateUpdated(packet.callId, callState)
         if (callState == CallSyncState.RINGING) {
@@ -1360,6 +1402,7 @@ class CallerIdAndTelecomBridge(
         headphoneController.onCallStateUpdated(remotePacket.callId, remotePacket.state)
 
         if (isEnded) {
+            callAudioRelayEngine.stop(notifyPeer = false)
             cancelRemoteCallDndBypassNotification()
             onCallTerminatedHook(remotePacket.callId)
         } else if (remotePacket.state == CallSyncState.RINGING) {
@@ -1401,6 +1444,8 @@ class CallerIdAndTelecomBridge(
             canHold = if (isEnded) false else remotePacket.canHold,
             conferenceParticipants = if (isEnded) emptyList() else remotePacket.conferenceParticipants,
             isRemoteMirroredCall = !isEnded,
+            activeRelayMode = if (isEnded) CallAudioRelayMode.OFF else remotePacket.activeRelayMode,
+            canInjectCarrierDtmf = remotePacket.canInjectCarrierDtmf,
             lastHarvestSource = when {
                 !remotePacket.truecallerName.isNullOrBlank() -> "Truecaller: ${remotePacket.truecallerName}"
                 !remotePacket.cnapName.isNullOrBlank() -> "CNAP: ${remotePacket.cnapName}"
@@ -1565,7 +1610,55 @@ class CallerIdAndTelecomBridge(
     // 3. 4-Mode Call Audio Routing
     // =========================================================================
 
-    @Suppress("DEPRECATION")
+    fun handleCallAudioRelayControl(
+        packet: ControlPacket.CallAudioRelayControlPacket,
+        peerIp: String?
+    ) {
+        if (!peerIp.isNullOrBlank()) {
+            lastKnownPeerIp = peerIp
+        }
+        val effectiveIp = packet.peerHostIp?.takeIf { it.isNotBlank() } ?: peerIp ?: lastKnownPeerIp
+        if (!packet.enable) {
+            callAudioRelayEngine.stop(notifyPeer = false)
+            _state.value = _state.value.copy(
+                activeRelayMode = CallAudioRelayMode.OFF,
+                relayTransportLabel = "",
+                lastControlStatus = "Call audio relay stopped"
+            )
+            return
+        }
+        if (packet.role == "COMPANION_REQUEST") {
+            val activeMode = callAudioRelayEngine.startAsHost(
+                peerIp = effectiveIp,
+                udpPort = packet.udpPort
+            )
+            val status = callAudioRelayEngine.status.value
+            _state.value = _state.value.copy(
+                selectedAudioRoute = if (activeMode != CallAudioRelayMode.OFF) AudioRouteTarget.BRIDGE_AUDIO_RELAY else _state.value.selectedAudioRoute,
+                activeRelayMode = activeMode,
+                relayTransportLabel = status.transportLabel,
+                lastControlStatus = status.lastError ?: "Call relay active (${status.transportLabel})"
+            )
+        } else if (packet.role == "HOST_ACTIVE") {
+            val started = callAudioRelayEngine.startAsCompanion(
+                hostIp = effectiveIp,
+                mode = packet.activeMode,
+                udpPort = packet.udpPort
+            )
+            val status = callAudioRelayEngine.status.value
+            _state.value = _state.value.copy(
+                selectedAudioRoute = if (started) AudioRouteTarget.BRIDGE_AUDIO_RELAY else _state.value.selectedAudioRoute,
+                activeRelayMode = if (started) status.mode else CallAudioRelayMode.OFF,
+                relayTransportLabel = status.transportLabel,
+                lastControlStatus = status.lastError ?: "Receiving call audio (${status.transportLabel})"
+            )
+        }
+    }
+
+    fun handleCallAudioRelayFrame(packet: ControlPacket.CallAudioRelayFramePacket) {
+        callAudioRelayEngine.onInboundControlAudioFrame(packet)
+    }
+
     fun applyCallAudioRoute(target: AudioRouteTarget, broadcastAfter: Boolean = false) {
         val nextSpeaker = target == AudioRouteTarget.SPEAKER
         val nextBt = target == AudioRouteTarget.BLUETOOTH_HEADSET
@@ -1581,65 +1674,21 @@ class CallerIdAndTelecomBridge(
         }
 
         scope.launch(Dispatchers.IO) {
-            val inCallService = BridgeInCallService.activeInstance
-            if (inCallService != null) {
-                val routeMask = when (target) {
-                    AudioRouteTarget.BLUETOOTH_HEADSET -> CallAudioState.ROUTE_BLUETOOTH
-                    AudioRouteTarget.SPEAKER -> CallAudioState.ROUTE_SPEAKER
-                    AudioRouteTarget.EARPIECE -> CallAudioState.ROUTE_WIRED_OR_EARPIECE
-                    AudioRouteTarget.BRIDGE_AUDIO_RELAY,
-                    AudioRouteTarget.AUTO -> CallAudioState.ROUTE_BLUETOOTH or CallAudioState.ROUTE_WIRED_OR_EARPIECE
-                }
-                safeRunLogged("InCallServiceSetAudioRoute") { inCallService.setAudioRoute(routeMask) }
-            }
-
-            val am = audioManager
-            if (am != null) {
-                safeRunLogged("ApplyCallAudioRoute") {
-                    when (target) {
-                        AudioRouteTarget.SPEAKER -> {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                                val speaker = am.availableCommunicationDevices.firstOrNull {
-                                    it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-                                }
-                                if (speaker != null) am.setCommunicationDevice(speaker)
-                            } else {
-                                am.isSpeakerphoneOn = true
-                            }
-                        }
-
-                        AudioRouteTarget.EARPIECE -> {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                                val earpiece = am.availableCommunicationDevices.firstOrNull {
-                                    it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
-                                }
-                                if (earpiece != null) am.setCommunicationDevice(earpiece)
-                            } else {
-                                am.isSpeakerphoneOn = false
-                                am.stopBluetoothSco()
-                                am.isBluetoothScoOn = false
-                            }
-                        }
-
-                        AudioRouteTarget.BLUETOOTH_HEADSET,
-                        AudioRouteTarget.AUTO,
-                        AudioRouteTarget.BRIDGE_AUDIO_RELAY -> {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                                val btDevice = am.availableCommunicationDevices.firstOrNull {
-                                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                                        it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
-                                }
-                                if (btDevice != null) {
-                                    am.setCommunicationDevice(btDevice)
-                                }
-                            } else {
-                                am.isSpeakerphoneOn = false
-                                am.startBluetoothSco()
-                                am.isBluetoothScoOn = true
-                            }
-                        }
-                    }
-                }
+            if (target == AudioRouteTarget.BRIDGE_AUDIO_RELAY) {
+                val activeMode = callAudioRelayEngine.startAsHost(peerIp = lastKnownPeerIp)
+                val relayStatus = callAudioRelayEngine.status.value
+                _state.value = _state.value.copy(
+                    activeRelayMode = activeMode,
+                    relayTransportLabel = relayStatus.transportLabel,
+                    lastControlStatus = relayStatus.lastError ?: "Call relay: ${relayStatus.transportLabel}"
+                )
+            } else {
+                callAudioRelayEngine.stop(notifyPeer = true)
+                audioRouteManager.applyRoute(target, BridgeInCallService.activeInstance)
+                _state.value = _state.value.copy(
+                    activeRelayMode = CallAudioRelayMode.OFF,
+                    relayTransportLabel = ""
+                )
             }
             if (broadcastAfter) {
                 broadcastUpdatedHardwareFlagsSync()

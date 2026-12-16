@@ -451,6 +451,21 @@ private fun BroadcastSourceRow(
                 ) {
                     Text("Leave")
                 }
+            } else if (!item.isConnected) {
+                val actionLabel = if (item.castSink != null || item.category == StudioBroadcastCategory.CAST) {
+                    "Watch"
+                } else {
+                    "Join"
+                }
+                FilledTonalButton(
+                    onClick = onClick,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    modifier = Modifier
+                        .heightIn(min = 40.dp)
+                        .testTag("studio_scanner_connect_${item.id}")
+                ) {
+                    Text(actionLabel, maxLines = 1, softWrap = false)
+                }
             }
         }
     }

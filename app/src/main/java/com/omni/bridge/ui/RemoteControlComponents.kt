@@ -402,6 +402,17 @@ fun MultiTouchTrackpadSurface(
     val density = LocalDensity.current.density.coerceAtLeast(1f)
     val recognizer = remember { TouchpadGestureRecognizer() }
     val deltaCoalescer = remember { TouchpadDeltaCoalescer(intervalMs = 12L) }
+    val inertiaEngine = remember(density, onSendRemoteInputJson) {
+        com.omni.bridge.remote.TouchpadInertiaEngine { dxDp, dyDp, isScroll ->
+            val dxPx = dxDp * density
+            val dyPx = dyDp * density
+            if (isScroll) {
+                onSendRemoteInputJson("""{"type":"trackpad_scroll","action":"move","dx":$dxPx,"dy":$dyPx,"dxDp":$dxDp,"dyDp":$dyDp}""")
+            } else {
+                onSendRemoteInputJson("""{"type":"cursor_move","dx":$dxPx,"dy":$dyPx,"dxDp":$dxDp,"dyDp":$dyDp}""")
+            }
+        }
+    }
     val dotGridColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.09f)
     val rippleHaloColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
     val rippleCoreColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
@@ -411,6 +422,7 @@ fun MultiTouchTrackpadSurface(
             onSendRemoteInputJson("""{"type":"cursor_wake"}""")
         }
         onDispose {
+            inertiaEngine.cancel()
             if (!isDirectTouchMode) {
                 if (isPhysicalLeftHeld) {
                     onSendRemoteInputJson("""{"type":"cursor_drag","action":"end"}""")
@@ -734,6 +746,11 @@ fun MultiTouchTrackpadSurface(
                                 onSendRemoteInputJson("""{"type":"trackpad_scroll","action":"end","dx":0,"dy":0,"dxDp":0,"dyDp":0}""")
                                 recognizer.computeScrollFlingDelta(scrollVxDpPerSec, scrollVyDpPerSec)?.let { fling ->
                                     onSendRemoteInputJson("""{"type":"trackpad_fling","dxDp":${fling.x},"dyDp":${fling.y}}""")
+                                    inertiaEngine.fling(
+                                        initialVxPerFrame = (scrollVxDpPerSec / 60f),
+                                        initialVyPerFrame = (scrollVyDpPerSec / 60f),
+                                        isScroll = true
+                                    )
                                 }
                             }
 

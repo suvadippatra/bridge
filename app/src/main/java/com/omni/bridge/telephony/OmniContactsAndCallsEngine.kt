@@ -259,7 +259,7 @@ class OmniContactsAndCallsEngine(
     fun loadRichContacts(
         maxContacts: Int = 2000,
         includeThumbnails: Boolean = true,
-        sessionSecret: String = ResourceTokenSealer.runtimeFallbackSecretToken
+        sessionSecret: String = ""
     ): List<SyncedContactEntry> {
         if (!hasReadContactsPermission()) return emptyList()
 
@@ -395,9 +395,9 @@ class OmniContactsAndCallsEngine(
         var thumbCount = 0
         return contactMap.values.map { acc ->
             val primaryPhone = acc.phones.firstOrNull() ?: ""
-            val sealedPhoto = if (includeThumbnails) {
+            val sealedPhoto = if (includeThumbnails && sessionSecret.isNotBlank()) {
                 acc.photoUri?.takeIf { it.isNotBlank() }?.let { uri ->
-                    ResourceTokenSealer.sealResource(
+                    ResourceTokenSealer.sealResourceStrict(
                         sessionSecret = sessionSecret,
                         kind = ResourceKind.CONTACT_PHOTO,
                         targetPathOrUri = uri,

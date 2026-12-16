@@ -239,6 +239,51 @@ private val VISUAL_HELP_ITEMS = listOf(
         summary = "Nearby discovery lists only live active devices currently in range. Use Clear Saved Devices in Settings anytime to wipe all paired phones, tablets, and headsets until you pair anew.",
         howToUse = "Settings -> Clear Saved Devices -> confirm reset",
         sketchType = HelpSketchType.ROLES_BRIDGE
+    ),
+    VisualHelpItem(
+        id = "live_cached_file_viewer",
+        category = HelpCategory.ROLES,
+        title = "Live Cached Remote File Viewer",
+        badge = "Files",
+        summary = "Tap any remote photo, PDF, text/code file, or video/audio clip to view or stream it immediately into temporary private cache (200 MB LRU cap) without downloading first. Tap Download anytime to copy straight into Downloads/Bridge.",
+        howToUse = "Files -> tap any file to live-view -> Save to Downloads or Settings -> Clear Preview Cache",
+        sketchType = HelpSketchType.ROLES_BRIDGE
+    ),
+    VisualHelpItem(
+        id = "simplified_studio_hub",
+        category = HelpCategory.STUDIO,
+        title = "4-Mode Studio Hub & Mixer",
+        badge = "Studio",
+        summary = "Choose Audio Share (Opus/ADPCM compressed over BT), Sync Play (multi-device media playback), Screen & Desktop Cast (adaptive bitrate), or Camera & Mic Cast (native Camera2 + webcam). Open the Mixer sheet when adjusting gain or EQ.",
+        howToUse = "Studio -> Send -> pick 1 of 4 modes -> tap Mixer pill for volume and EQ",
+        sketchType = HelpSketchType.STUDIO_SYNC_GROUP
+    ),
+    VisualHelpItem(
+        id = "phone_link_desktop_shell",
+        category = HelpCategory.ROLES,
+        title = "Phone Link 2-Panel Desktop & Mouse Back",
+        badge = "Desktop",
+        summary = "On tablets and Android Desktop, a fixed left rail keeps phone status and live notifications pinned while the right pane shows Messages, Calls, Files, Studio, or Remote. Use the top-left Back button, mouse Side-Back button, Esc, or Alt+Left to navigate back.",
+        howToUse = "Open on tablet/desktop -> click left rail or Back button / mouse side button",
+        sketchType = HelpSketchType.ROLES_BRIDGE
+    ),
+    VisualHelpItem(
+        id = "duplex_call_audio_relay",
+        category = HelpCategory.COMMS,
+        title = "Duplex Remote Call Audio Relay",
+        badge = "Calls",
+        summary = "Hear and speak on a phone call directly from your linked tablet or desktop. Uses native Bluetooth HFP when paired or switches automatically to encrypted duplex voice relay with echo cancellation over Wi-Fi/BT.",
+        howToUse = "During an active call -> tap This Device on the call banner or dialer sheet",
+        sketchType = HelpSketchType.CALL_SMS_RELAY
+    ),
+    VisualHelpItem(
+        id = "radio_lease_pill",
+        category = HelpCategory.POWER,
+        title = "Radio Lease Status Pill",
+        badge = "Network",
+        summary = "Displays your live link transport (Bluetooth LE, Wi-Fi LAN, or Wi-Fi Direct) and active high-speed data leases. When file browsing or casting stops, Wi-Fi leases release automatically to save battery.",
+        howToUse = "Check the pill in the top header bar to see active link speed and lease count",
+        sketchType = HelpSketchType.KEEP_ALIVE_PULSE
     )
 )
 

@@ -55,6 +55,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -144,6 +145,24 @@ fun AdaptiveTabletWorkspaceShell(
     val hasConnectedPhone = connectedPeers.isNotEmpty()
     var isMuted by rememberSaveable { mutableStateOf(false) }
     var activeTopSection by rememberSaveable { mutableStateOf(TabletTopSection.CHAT) }
+    val backStack = remember {
+        com.omni.bridge.ui.shell.AppNavigationBackStack(
+            com.omni.bridge.ui.shell.AppNavEntry("CHAT", "Devices")
+        )
+    }
+    val backDispatcher = androidx.activity.compose.LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
+    val navEntries by backStack.entries.collectAsStateWithLifecycle()
+
+    androidx.compose.runtime.LaunchedEffect(currentTab, activeTopSection) {
+        val label = when (currentTab) {
+            PrimaryTab.SETTINGS -> "Settings"
+            PrimaryTab.COMMS -> if (activeTopSection == TabletTopSection.CALLS) "Calls" else "Messages"
+            PrimaryTab.FILES -> "Files"
+            PrimaryTab.STUDIO -> "Studio"
+            PrimaryTab.DEVICES -> "Devices"
+        }
+        backStack.switchSection(currentTab.name, label)
+    }
 
     val activeNotifications = remember(uiState.mirroredNotifications, activePeer?.deviceId) {
         uiState.mirroredNotifications
@@ -157,6 +176,7 @@ fun AdaptiveTabletWorkspaceShell(
     }
 
     var isLeftSidebarCollapsed by rememberSaveable { mutableStateOf(false) }
+    val hasAnySimAvailable = uiState.localNode.hasSimCard || (activePeer?.hasSimCard == true)
 
     val leftPanelComposable: @Composable () -> Unit = {
         Surface(
@@ -169,9 +189,9 @@ fun AdaptiveTabletWorkspaceShell(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(horizontal = 12.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                // 1. Permanently visible Device Status Card (one-line icon telemetry + Trackpad / Hotspot / Walkie / Mute)
+                // 1. Permanently visible Device Status Card
                 LinkToWindowsDeviceHeaderCard(
                     activePeer = activePeer,
                     savedDefaultPeer = savedDefaultPeer,
@@ -180,13 +200,9 @@ fun AdaptiveTabletWorkspaceShell(
                     isWalkieActive = uiState.walkieTalkie.isActive,
                     isMuted = isMuted,
                     onReconnectDefault = {
-                        val targetId = activePeer?.deviceId
-                            ?: savedDefaultPeer?.deviceId
-                        if (!targetId.isNullOrBlank()) {
-                            onReconnectSavedPeer(targetId)
-                        } else {
-                            onStartBluetoothScan()
-                        }
+                        val targetId = activePeer?.deviceId ?: savedDefaultPeer?.deviceId
+                        if (!targetId.isNullOrBlank()) onReconnectSavedPeer(targetId)
+                        else onStartBluetoothScan()
                     },
                     onRefreshDataSync = onRefreshDataSync,
                     onOpenTrackpad = onOpenTrackpad,
@@ -198,7 +214,59 @@ fun AdaptiveTabletWorkspaceShell(
                     }
                 )
 
-                // 2. Mirrored Notifications Feed directly underneath
+                // 2. Unified Phone Link Section Switcher (Messages, Calls, Files, Studio, Devices)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .testTag("link_to_windows_left_section_switcher"),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TabletTopSection.entries.forEach { section ->
+                        if ((section == TabletTopSection.CALLS || section == TabletTopSection.MESSAGES) && !hasAnySimAvailable) {
+                            return@forEach
+                        }
+                        val isAvailable = visibleTabs.contains(section.targetTab)
+                        val selected = when {
+                            currentTab == PrimaryTab.SETTINGS -> false
+                            currentTab == PrimaryTab.COMMS &&
+                                (section == TabletTopSection.CALLS || section == TabletTopSection.MESSAGES) ->
+                                activeTopSection == section
+                            else -> currentTab == section.targetTab
+                        }
+                        FilterChip(
+                            selected = selected,
+                            enabled = isAvailable,
+                            onClick = {
+                                activeTopSection = section
+                                if (section == TabletTopSection.CHAT && activePeer != null) {
+                                    onSelectPeerWorkspace(activePeer.deviceId)
+                                }
+                                onSelectTab(section.targetTab)
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    painter = section.iconPainter(),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = section.label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            },
+                            modifier = Modifier.testTag(section.testTag)
+                        )
+                    }
+                }
+
+                // 3. Mirrored Notifications Feed directly underneath (eliminates duplicate Alerts tab)
                 MirroredNotificationsFeed(
                     notifications = activeNotifications,
                     isConnected = hasConnectedPhone,
@@ -214,153 +282,46 @@ fun AdaptiveTabletWorkspaceShell(
 
     val rightWorkspaceComposable: @Composable () -> Unit = {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Top Horizontal Workspace Bar: Calls, Messages, Files, Chat, Studio
-            Surface(
-                color = MaterialTheme.colorScheme.surface,
-                tonalElevation = 2.dp,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("link_to_windows_top_tab_bar")
-            ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .weight(1f)
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            FilterChip(
-                                selected = !isLeftSidebarCollapsed,
-                                onClick = { isLeftSidebarCollapsed = !isLeftSidebarCollapsed },
-                                leadingIcon = {
-                                    Icon(
-                                        painter = painterResource(R.drawable.ic_phone_android),
-                                        contentDescription = "Toggle Device Panel",
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                },
-                                label = {
-                                    Text(
-                                        text = if (isLeftSidebarCollapsed) "Show Phone" else "Phone",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        maxLines = 1,
-                                        softWrap = false
-                                    )
-                                },
-                                modifier = Modifier.testTag("ltw_toggle_sidebar_chip")
-                            )
-
-                            val hasAnySimAvailable = uiState.localNode.hasSimCard || (activePeer?.hasSimCard == true)
-                            TabletTopSection.entries.forEach { section ->
-                                if ((section == TabletTopSection.CALLS || section == TabletTopSection.MESSAGES) && !hasAnySimAvailable) {
-                                    return@forEach
-                                }
-                                val isAvailable = visibleTabs.contains(section.targetTab)
-                                val selected = when {
-                                    currentTab == PrimaryTab.SETTINGS -> false
-                                    currentTab == PrimaryTab.COMMS &&
-                                        (section == TabletTopSection.CALLS || section == TabletTopSection.MESSAGES) ->
-                                        activeTopSection == section
-                                    else -> currentTab == section.targetTab
-                                }
-                                FilterChip(
-                                    selected = selected,
-                                    enabled = isAvailable,
-                                    onClick = {
-                                        activeTopSection = section
-                                        if (section == TabletTopSection.CHAT && activePeer != null) {
-                                            onSelectPeerWorkspace(activePeer.deviceId)
-                                        }
-                                        onSelectTab(section.targetTab)
-                                    },
-                                    leadingIcon = {
-                                        Icon(
-                                            painter = section.iconPainter(),
-                                            contentDescription = null,
-                                            modifier = Modifier.size(17.dp)
-                                        )
-                                    },
-                                    label = {
-                                        Text(
-                                            text = section.label,
-                                            style = MaterialTheme.typography.labelLarge,
-                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                            maxLines = 1,
-                                            softWrap = false
-                                        )
-                                    },
-                                    modifier = Modifier.testTag(section.testTag)
-                                )
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            AnimatedVisibility(
-                                visible = hasConnectedPhone,
-                                enter = fadeIn() + expandHorizontally(),
-                                exit = fadeOut() + shrinkHorizontally()
-                            ) {
-                                FilledTonalButton(
-                                    onClick = onRefreshDataSync,
-                                    shape = RoundedCornerShape(999.dp),
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                    modifier = Modifier.testTag("ltw_top_sync_all_button")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Refresh,
-                                        contentDescription = "Sync All",
-                                        modifier = Modifier.size(15.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(5.dp))
-                                    Text(
-                                        text = "Sync",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        softWrap = false
-                                    )
-                                }
-                            }
-                            if (visibleTabs.contains(PrimaryTab.SETTINGS)) {
-                                IconButton(
-                                    onClick = { onSelectTab(PrimaryTab.SETTINGS) },
-                                    modifier = Modifier
-                                        .size(36.dp)
-                                        .testTag(PrimaryTab.SETTINGS.tag)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Settings,
-                                        contentDescription = "Settings",
-                                        tint = if (currentTab == PrimaryTab.SETTINGS) {
-                                            MaterialTheme.colorScheme.primary
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurfaceVariant
-                                        }
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            // Persistent Phone Link Desktop Header with 48dp clickable [<- Back] mouse button,
+            // breadcrumb trail, RadioLeaseStatusPill, left-rail toggle & Settings shortcut
+            val breadcrumb = remember(navEntries, currentTab, uiState.fileExplorer.currentPath) {
+                if (currentTab == PrimaryTab.FILES && uiState.fileExplorer.currentPath.isNotBlank()) {
+                    val clean = uiState.fileExplorer.currentPath.trim('/').replace("/", " › ")
+                    "Files › $clean"
+                } else {
+                    backStack.breadcrumbText()
                 }
             }
+            val canNavigateBack = navEntries.size > 1 ||
+                (currentTab == PrimaryTab.FILES && uiState.fileExplorer.currentPath.isNotBlank()) ||
+                currentTab == PrimaryTab.SETTINGS
+
+            com.omni.bridge.ui.components.DesktopNavigationHeaderBar(
+                breadcrumb = breadcrumb,
+                canGoBack = canNavigateBack,
+                isLeftRailVisible = !isLeftSidebarCollapsed,
+                activeTransport = activeTransport,
+                activePeerCount = connectedPeers.size,
+                activeLeaseSummary = uiState.localNode.activeTransport.name.replace('_', ' '),
+                onBackClick = {
+                    val popped = backStack.pop()
+                    if (popped != null) {
+                        val dest = backStack.current.sectionId
+                        PrimaryTab.entries.firstOrNull { it.name == dest }?.let { onSelectTab(it) }
+                    } else {
+                        backDispatcher?.onBackPressed()
+                    }
+                },
+                onToggleLeftRail = { isLeftSidebarCollapsed = !isLeftSidebarCollapsed },
+                onOpenSettings = { onSelectTab(PrimaryTab.SETTINGS) }
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
+                    .testTag("phone_link_right_single_workspace")
             ) {
                 workspaceContent()
             }
@@ -378,8 +339,8 @@ fun AdaptiveTabletWorkspaceShell(
     } else {
         ResizableSplitPane(
             initialSplitFraction = 0.30f,
-            minSplitFraction = 0.28f,
-            maxSplitFraction = 0.34f,
+            minSplitFraction = 0.26f,
+            maxSplitFraction = 0.36f,
             splitKey = "link_to_windows_tablet_shell",
             modifier = modifier
                 .fillMaxSize()

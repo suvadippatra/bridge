@@ -369,20 +369,30 @@ internal class SynchronizedMediaPlayerController(
             ?: preferredHostIp?.let { ip ->
                 val port = fileServer?.getListeningPort() ?: RemoteFileAndStreamServer.HTTP_PORT
                 val scheme = if (fileServer?.isTlsActive() == true) "https" else "http"
-                val secret = fileServer?.sessionTokenProvider?.invoke()?.takeIf { it.isNotBlank() }
-                    ?: ResourceTokenSealer.runtimeFallbackSecretToken
+                val secret = fileServer?.sessionTokenProvider?.invoke()?.trim()?.takeIf { it.isNotBlank() }
+                    ?: router?.qrPairingManager?.getOrCreateSessionAuthToken()?.trim()?.takeIf { it.isNotBlank() }
                 val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
                     ?: RemoteFileAndStreamServer.guessMimeType(uri.lastPathSegment ?: "stream.mp4")
-                val sealedToken = ResourceTokenSealer.sealResource(
-                    sessionSecret = secret,
-                    kind = ResourceKind.MEDIA_URI,
-                    targetPathOrUri = uri.toString(),
-                    mimeType = mime
+                com.omni.bridge.files.SealedEndpointSigner.buildSealedProxyUriUrl(
+                    scheme = scheme,
+                    host = ip,
+                    port = port,
+                    contentUri = uri,
+                    mimeType = mime,
+                    sessionSecret = secret
                 )
-                val encodedId = URLEncoder.encode(sealedToken, "UTF-8")
-                "$scheme://$ip:$port/api/proxy-uri?id=$encodedId"
             }
             ?: uri.toString()
+
+        // Keep any active Temp Nearby Sync Play beacon synchronized with the actual chosen track title
+        runCatching {
+            val tempEngine = router?.tempNearbyEngine
+            if (tempEngine?.state?.value?.isBroadcasting == true) {
+                tempEngine.updateBroadcastMetadata(
+                    title = resolvedTitle
+                )
+            }
+        }
 
         val targetPeerIds = groupCoordinator.resolveMediaSyncTargetIds()
         groupCoordinator.resetReadyPeers(targetPeerIds)

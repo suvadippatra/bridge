@@ -45,6 +45,7 @@ class OtpActionReceiver : BroadcastReceiver() {
 
             ACTION_REPLY_SMS -> {
                 val sender = intent.getStringExtra(EXTRA_SMS_SENDER)?.takeIf { it.isNotBlank() } ?: return
+                val simSlotIndex = intent.getIntExtra(EXTRA_SMS_SIM_SLOT, -1)
                 val replyText = androidx.core.app.RemoteInput.getResultsFromIntent(intent)
                     ?.getCharSequence(KEY_SMS_REPLY_TEXT)
                     ?.toString()
@@ -53,7 +54,8 @@ class OtpActionReceiver : BroadcastReceiver() {
                 if (replyText.isNotEmpty()) {
                     HybridTransportService.activeRouter?.personalDataSyncManager?.sendReplyFromSecondary(
                         recipient = sender,
-                        body = replyText
+                        body = replyText,
+                        simSlotIndex = simSlotIndex
                     )
                     if (notificationId != -1) {
                         context.getSystemService(NotificationManager::class.java)?.cancel(notificationId)
@@ -198,6 +200,7 @@ class OtpActionReceiver : BroadcastReceiver() {
         const val EXTRA_OTP_CODE = "extra_otp_code"
         const val EXTRA_COPY_TEXT = "extra_copy_text"
         const val EXTRA_SMS_SENDER = "extra_sms_sender"
+        const val EXTRA_SMS_SIM_SLOT = "extra_sms_sim_slot"
         const val EXTRA_CHAT_PEER_ID = "extra_chat_peer_id"
         const val EXTRA_FILE_PATH = "extra_chat_file_path"
         const val EXTRA_FILE_NAME = "extra_chat_file_name"

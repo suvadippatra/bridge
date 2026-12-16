@@ -238,6 +238,35 @@ class HardwareVideoEncoder(
         }
     }
 
+    /**
+     * Initializes the hardware H.264 encoder without a VirtualDisplay and returns its
+     * input [Surface] so [CameraCastSurfaceCapturer] can feed Camera2 frames directly.
+     */
+    fun startForCameraSurface(): Surface? {
+        return try {
+            val surface = configureEncoderSurface()
+            startDrainLoop()
+            surface
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed to start Camera2 hardware encoder surface", t)
+            stop()
+            null
+        }
+    }
+
+    /**
+     * Dynamically adjusts encoder bitrate at runtime via [MediaCodec.PARAMETER_KEY_VIDEO_BITRATE].
+     */
+    fun updateBitrate(newBitrateBps: Int) {
+        try {
+            val params = Bundle().apply {
+                putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, newBitrateBps.coerceIn(1_000_000, 16_000_000))
+            }
+            codec?.setParameters(params)
+        } catch (_: Throwable) {
+        }
+    }
+
     fun requestImmediateKeyFrame() {
         try {
             val params = Bundle().apply {

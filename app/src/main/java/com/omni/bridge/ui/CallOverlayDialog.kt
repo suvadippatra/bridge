@@ -425,17 +425,26 @@ fun FullScreenCallOverlay(
                             .testTag("overlay_keypad_button")
                     )
 
+                    val relayActive = callState.isRelayActive
+                    val relayButtonLabel = when (callState.activeRelayMode) {
+                        com.omni.bridge.CallAudioRelayMode.BT_HFP_NATIVE -> "Relay (HFP)"
+                        com.omni.bridge.CallAudioRelayMode.DUPLEX_ACOUSTIC_RELAY -> "Relay Live"
+                        com.omni.bridge.CallAudioRelayMode.PRIVILEGED_CAPTURE_RELAY -> "Relay HD"
+                        com.omni.bridge.CallAudioRelayMode.OFF -> "This Device"
+                    }
                     CallControlGridButton(
-                        label = "Ear / Host",
+                        label = relayButtonLabel,
                         icon = painterResource(R.drawable.ic_phone_in_talk),
-                        selected = !isSpeakerActive && !isBluetoothActive &&
-                            callState.activeAudioRoute == AudioRouteTarget.EARPIECE,
+                        selected = relayActive,
                         onClick = {
-                            onSelectAudioRoute(AudioRouteTarget.EARPIECE)
+                            onSelectAudioRoute(
+                                if (relayActive) AudioRouteTarget.EARPIECE
+                                else AudioRouteTarget.BRIDGE_AUDIO_RELAY
+                            )
                         },
                         modifier = Modifier
                             .weight(1f)
-                            .testTag("overlay_route_earpiece")
+                            .testTag("overlay_route_this_device_relay")
                     )
                 }
 

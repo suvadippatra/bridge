@@ -618,6 +618,32 @@ fun FloatingCallBannerAndSheet(
                                     )
                                 }
                             )
+
+                            val relayActive = callState.isRelayActive
+                            val relayChipLabel = when (callState.activeRelayMode) {
+                                com.omni.bridge.CallAudioRelayMode.BT_HFP_NATIVE -> "This Device · BT HFP"
+                                com.omni.bridge.CallAudioRelayMode.DUPLEX_ACOUSTIC_RELAY -> "This Device · Relay"
+                                com.omni.bridge.CallAudioRelayMode.PRIVILEGED_CAPTURE_RELAY -> "This Device · Direct"
+                                com.omni.bridge.CallAudioRelayMode.OFF -> "This Device"
+                            }
+                            FilterChip(
+                                selected = relayActive,
+                                onClick = {
+                                    onSelectAudioRoute(
+                                        if (relayActive) AudioRouteTarget.EARPIECE
+                                        else AudioRouteTarget.BRIDGE_AUDIO_RELAY
+                                    )
+                                },
+                                label = { Text(relayChipLabel, maxLines = 1, softWrap = false) },
+                                leadingIcon = {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_phone_in_talk),
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                },
+                                modifier = Modifier.testTag("in_call_this_device_relay_chip")
+                            )
                         }
 
                         if (participants.isNotEmpty()) {

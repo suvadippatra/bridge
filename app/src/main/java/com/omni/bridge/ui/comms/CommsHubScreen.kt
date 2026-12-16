@@ -81,10 +81,11 @@ fun CommsHubScreen(
     onSendDtmf: (Char) -> Unit = {},
     activeSpeakingSmsMessageId: Long? = null,
     onSpeakSmsMessage: (messageId: Long, senderDisplayName: String, body: String) -> Unit = { _, _, _ -> },
-    onStopSpeakingSms: () -> Unit = {}
+    onStopSpeakingSms: () -> Unit = {},
+    forceSingleColumnInRightPane: Boolean = false
 ) {
     val context = LocalContext.current
-    val isTabletLayout = isExpanded
+    val isTabletLayout = isExpanded && !forceSingleColumnInRightPane
 
     var selectedSection by remember(workspaceMode) {
         mutableIntStateOf(if (workspaceMode == CommsWorkspaceMode.SMS_ONLY) 2 else 0)

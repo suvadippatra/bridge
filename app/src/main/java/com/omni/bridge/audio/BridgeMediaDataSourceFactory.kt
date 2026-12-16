@@ -9,6 +9,8 @@ import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.cache.CacheDataSource
+import com.omni.bridge.files.RemotePreviewCacheManager
 import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
@@ -31,14 +33,27 @@ internal class BridgeMediaDataSourceFactory(
 ) : DataSource.Factory {
 
     private val localFactory = DefaultDataSource.Factory(appContext)
+    private val httpUpstreamFactory = DataSource.Factory {
+        BridgeTlsHttpDataSource(
+            tlsSocketFactoryProvider = tlsSocketFactoryProvider,
+            authHeadersProvider = authHeadersProvider
+        )
+    }
 
     override fun createDataSource(): DataSource {
+        val simpleCache = RemotePreviewCacheManager.getOrCreateMediaSimpleCache(appContext)
+        val cachedOrDirectHttp: DataSource = if (simpleCache != null) {
+            CacheDataSource.Factory()
+                .setCache(simpleCache)
+                .setUpstreamDataSourceFactory(httpUpstreamFactory)
+                .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+                .createDataSource()
+        } else {
+            httpUpstreamFactory.createDataSource()
+        }
         return RoutingDataSource(
             localDataSource = localFactory.createDataSource(),
-            httpDataSource = BridgeTlsHttpDataSource(
-                tlsSocketFactoryProvider = tlsSocketFactoryProvider,
-                authHeadersProvider = authHeadersProvider
-            )
+            httpDataSource = cachedOrDirectHttp
         )
     }
 

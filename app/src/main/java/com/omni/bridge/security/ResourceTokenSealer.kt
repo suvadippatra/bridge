@@ -67,7 +67,56 @@ object ResourceTokenSealer {
         } else {
             defaultProcessSecret
         }
-        return XChaCha20Poly1305Engine.deriveKey32(material, AAD_CONTEXT)
+        return deriveHkdfSessionKey32(material)
+    }
+
+    /**
+     * Derives a 32-byte AEAD key via HKDF-SHA256 bound to [AAD_CONTEXT].
+     * Returns null when [sessionSecret] is null or blank (fail-closed).
+     */
+    fun resolveStrictKeyOrNull(sessionSecret: String?): ByteArray? {
+        val clean = sessionSecret?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        return deriveHkdfSessionKey32(clean.toByteArray(Charsets.UTF_8))
+    }
+
+    private fun deriveHkdfSessionKey32(ikm: ByteArray): ByteArray =
+        BlindTagGenerator.hkdfSha256(
+            ikm = ikm,
+            salt = HKDF_SALT,
+            info = AAD_CONTEXT.toByteArray(Charsets.UTF_8),
+            length = XChaCha20Poly1305Engine.KEY_BYTES
+        )
+
+    /**
+     * Fail-closed resource sealer: requires an explicit non-blank [sessionSecret] or 32-byte [key32].
+     * Returns null instead of falling back to any process-wide secret.
+     */
+    fun sealResourceStrict(
+        type: SealedResourceType = SealedResourceType.FILE,
+        kind: SealedResourceType = type,
+        targetPathOrUri: String,
+        mimeType: String = "application/octet-stream",
+        peerDeviceId: String = "",
+        sizePx: Int = 0,
+        sessionSecret: String? = null,
+        key32: ByteArray? = null,
+        ttlMs: Long = DEFAULT_TTL_MS,
+        nowMs: Long = System.currentTimeMillis()
+    ): String? {
+        val effectiveKey = key32?.takeIf { it.size == XChaCha20Poly1305Engine.KEY_BYTES }
+            ?: resolveStrictKeyOrNull(sessionSecret)
+            ?: return null
+        return sealWithKey(
+            effectiveKey = effectiveKey,
+            type = type,
+            kind = kind,
+            targetPathOrUri = targetPathOrUri,
+            mimeType = mimeType,
+            peerDeviceId = peerDeviceId,
+            sizePx = sizePx,
+            ttlMs = ttlMs,
+            nowMs = nowMs
+        )
     }
 
     /**
@@ -85,6 +134,32 @@ object ResourceTokenSealer {
         ttlMs: Long = DEFAULT_TTL_MS,
         nowMs: Long = System.currentTimeMillis()
     ): String {
+        val effectiveKey = key32?.takeIf { it.size == XChaCha20Poly1305Engine.KEY_BYTES }
+            ?: resolveKey(sessionSecret)
+        return sealWithKey(
+            effectiveKey = effectiveKey,
+            type = type,
+            kind = kind,
+            targetPathOrUri = targetPathOrUri,
+            mimeType = mimeType,
+            peerDeviceId = peerDeviceId,
+            sizePx = sizePx,
+            ttlMs = ttlMs,
+            nowMs = nowMs
+        )
+    }
+
+    private fun sealWithKey(
+        effectiveKey: ByteArray,
+        type: SealedResourceType,
+        kind: SealedResourceType,
+        targetPathOrUri: String,
+        mimeType: String,
+        peerDeviceId: String,
+        sizePx: Int,
+        ttlMs: Long,
+        nowMs: Long
+    ): String {
         val effectiveType = if (kind != SealedResourceType.FILE) kind else type
         val descriptor = SealedResourceDescriptor(
             type = effectiveType,
@@ -96,7 +171,6 @@ object ResourceTokenSealer {
             expiresAtMs = nowMs + ttlMs.coerceAtLeast(1_000L)
         )
         val payloadBytes = json.encodeToString(descriptor).toByteArray(Charsets.UTF_8)
-        val effectiveKey = key32?.takeIf { it.size == XChaCha20Poly1305Engine.KEY_BYTES } ?: resolveKey(sessionSecret)
         val aadBytes = AAD_CONTEXT.toByteArray(Charsets.UTF_8)
         val sealed = XChaCha20Poly1305Engine.seal(effectiveKey, payloadBytes, aadBytes)
         return Base64.encodeToString(
@@ -149,6 +223,28 @@ object ResourceTokenSealer {
     )
 
     /**
+     * Fail-closed token verifier: returns null if no explicit non-blank [sessionSecret] or 32-byte [key32]
+     * is supplied.
+     */
+    fun openResourceStrict(
+        sealedToken: String,
+        sessionSecret: String? = null,
+        key32: ByteArray? = null,
+        expectedPeerId: String? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): SealedResourceDescriptor? {
+        val effectiveKey = key32?.takeIf { it.size == XChaCha20Poly1305Engine.KEY_BYTES }
+            ?: resolveStrictKeyOrNull(sessionSecret)
+            ?: return null
+        return openWithKey(
+            sealedToken = sealedToken,
+            effectiveKey = effectiveKey,
+            expectedPeerId = expectedPeerId,
+            nowMs = nowMs
+        )
+    }
+
+    /**
      * Unseals and validates a URL-safe Base64 resource token, verifying AEAD integrity,
      * expiration timestamp, and optional [expectedPeerId].
      */
@@ -159,13 +255,28 @@ object ResourceTokenSealer {
         expectedPeerId: String? = null,
         nowMs: Long = System.currentTimeMillis()
     ): SealedResourceDescriptor? {
+        val effectiveKey = key32?.takeIf { it.size == XChaCha20Poly1305Engine.KEY_BYTES }
+            ?: resolveKey(sessionSecret)
+        return openWithKey(
+            sealedToken = sealedToken,
+            effectiveKey = effectiveKey,
+            expectedPeerId = expectedPeerId,
+            nowMs = nowMs
+        )
+    }
+
+    private fun openWithKey(
+        sealedToken: String,
+        effectiveKey: ByteArray,
+        expectedPeerId: String?,
+        nowMs: Long
+    ): SealedResourceDescriptor? {
         val clean = sealedToken.trim()
         if (clean.isEmpty()) return null
         val sealedBytes = runCatching {
             Base64.decode(clean, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
         }.getOrNull() ?: return null
 
-        val effectiveKey = key32?.takeIf { it.size == XChaCha20Poly1305Engine.KEY_BYTES } ?: resolveKey(sessionSecret)
         val aadBytes = AAD_CONTEXT.toByteArray(Charsets.UTF_8)
         val plainBytes = XChaCha20Poly1305Engine.open(effectiveKey, sealedBytes, aadBytes) ?: return null
         val descriptor = runCatching {
@@ -192,4 +303,6 @@ object ResourceTokenSealer {
         sessionSecret = sessionSecret,
         key32 = key32
     )
+
+    private val HKDF_SALT: ByteArray = "omni-bridge-hkdf-resource-v2".toByteArray(Charsets.UTF_8)
 }

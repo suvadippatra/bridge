@@ -34,6 +34,11 @@ class BluetoothSpeakerAudioBridge(
     private val active = AtomicBoolean(false)
     private val frameSequence = AtomicInteger(0)
     private val lock = Any()
+    private val audioCodec = OpusOrAdpcmAudioCodec(
+        sampleRateHz = TARGET_SAMPLE_RATE_HZ,
+        channelCount = 1,
+        opusBitrateBps = 32_000
+    )
 
     // Reusable 20 ms 16 kHz mono PCM16 accumulator (320 samples = 640 bytes)
     private val monoFrameBuffer = ByteArray(FRAME_BYTES_16K_MONO_20MS)
@@ -41,12 +46,14 @@ class BluetoothSpeakerAudioBridge(
     private var samplePhaseAccumulator = 0.0
 
     fun isActive(): Boolean = active.get()
+    fun activeCodecLabel(): String = audioCodec.encoderCodec.label
 
     fun start(mediaTitle: String? = null) {
         synchronized(lock) {
             monoFrameOffset = 0
             samplePhaseAccumulator = 0.0
         }
+        val selectedCodec = audioCodec.startEncoder()
         frameSequence.set(0)
         active.set(true)
         stateUpdater {
@@ -57,7 +64,7 @@ class BluetoothSpeakerAudioBridge(
                 activeStreamType = StudioStreamType.LOCAL_AUDIO,
                 activeTransportMode = AudioTransportMode.BLUETOOTH_RFCOMM_MONO16,
                 statusMessage = buildString {
-                    append("Bluetooth Speaker Mode active")
+                    append("BT Speaker (${selectedCodec.label})")
                     if (!mediaTitle.isNullOrBlank()) append(" • ").append(mediaTitle)
                 }
             )
@@ -70,6 +77,7 @@ class BluetoothSpeakerAudioBridge(
             monoFrameOffset = 0
             samplePhaseAccumulator = 0.0
         }
+        audioCodec.releaseEncoder()
         if (wasActive) {
             stateUpdater {
                 copy(
@@ -80,6 +88,20 @@ class BluetoothSpeakerAudioBridge(
                 )
             }
         }
+    }
+
+    /**
+     * Allows Android 10+ System Audio capture (48 kHz stereo PCM) to also route over
+     * compressed Bluetooth Speaker Mode whenever the user selects Bluetooth Speaker output.
+     */
+    fun feedSystemAudioPcm(pcm48kStereo: ByteArray) {
+        if (!active.get() || pcm48kStereo.isEmpty()) return
+        onDecodedPcmTap(
+            pcm16Bytes = pcm48kStereo,
+            length = pcm48kStereo.size,
+            sampleRateHz = 48_000,
+            channelCount = 2
+        )
     }
 
     /**
@@ -131,10 +153,11 @@ class BluetoothSpeakerAudioBridge(
             for (i in readyFrames.indices) {
                 if (!active.get()) break
                 val seq = frameSequence.getAndIncrement()
+                val compressedPayload = audioCodec.encodeFrame(readyFrames[i])
                 transport.sendBluetoothSpeakerMono16kFrame(
                     basePlayAtSyncedMs = basePlayAtMs + (i * FRAME_DURATION_MS),
                     sequence = seq,
-                    mono16kPcmBytes = readyFrames[i]
+                    mono16kPcmBytes = compressedPayload
                 )
             }
         }

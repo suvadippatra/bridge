@@ -428,39 +428,54 @@ class UdpAndBtAudioTransport(
         btReceiverJob?.cancel()
         btReceiverJob = scope.launch(Dispatchers.IO) {
             val dataIn = DataInputStream(BufferedInputStream(inputStream))
-            runCatching {
-                while (isActive) {
-                    val playAtMs = try {
-                        dataIn.readLong()
-                    } catch (_: EOFException) {
-                        break
-                    }
-                    val seq = dataIn.readInt()
-                    val pcmLen = dataIn.readInt()
-                    if (pcmLen <= 0 || pcmLen > MultiSpeakerAudioEngine.PCM_FRAME_BYTES_48K_STEREO * 2) break
-                    val rawPcm = ByteArray(pcmLen)
-                    dataIn.readFully(rawPcm)
+            val btDecoder = OpusOrAdpcmAudioCodec(
+                sampleRateHz = MultiSpeakerAudioEngine.SAMPLE_RATE_BT_HZ,
+                channelCount = 1
+            ).apply { startDecoder() }
+            try {
+                runCatching {
+                    while (isActive) {
+                        val playAtMs = try {
+                            dataIn.readLong()
+                        } catch (_: EOFException) {
+                            break
+                        }
+                        val seq = dataIn.readInt()
+                        val pcmLen = dataIn.readInt()
+                        if (pcmLen <= 0 || pcmLen > MultiSpeakerAudioEngine.PCM_FRAME_BYTES_48K_STEREO * 2) break
+                        val rawPcm = ByteArray(pcmLen)
+                        dataIn.readFully(rawPcm)
 
-                    val activePw = resolveActivePasswordStream()
-                    val pcm = if (rawPcm.isNotEmpty() && rawPcm[0] == PasswordStreamCrypto.AUDIO_FRAME_WIRE_TAG) {
-                        val (sid, key) = activePw ?: continue
-                        PasswordStreamCrypto.openAudioFrame(key, sid, rawPcm) ?: continue
-                    } else if (activePw != null) {
-                        // Drop unencrypted frames when password encryption is active
-                        continue
-                    } else {
-                        rawPcm
-                    }
+                        val activePw = resolveActivePasswordStream()
+                        val decryptedOrRaw = if (rawPcm.isNotEmpty() && rawPcm[0] == PasswordStreamCrypto.AUDIO_FRAME_WIRE_TAG) {
+                            val (sid, key) = activePw ?: continue
+                            PasswordStreamCrypto.openAudioFrame(key, sid, rawPcm) ?: continue
+                        } else if (activePw != null) {
+                            // Drop unencrypted frames when password encryption is active
+                            continue
+                        } else {
+                            rawPcm
+                        }
 
-                    val frame = TimestampedAudioFrame(
-                        playAtSyncedTimestampMs = playAtMs,
-                        sequence = seq,
-                        pcmBytes = pcm,
-                        sampleRateHz = MultiSpeakerAudioEngine.SAMPLE_RATE_BT_HZ,
-                        channelCount = 1
-                    )
-                    enqueueReceivedAudioFrame(frame, AudioTransportMode.BLUETOOTH_RFCOMM_MONO16)
+                        val pcm = if (OpusOrAdpcmAudioCodec.isCompressedWireFrame(decryptedOrRaw)) {
+                            btDecoder.decodeFrame(decryptedOrRaw)
+                        } else {
+                            decryptedOrRaw
+                        }
+                        if (pcm.isEmpty()) continue
+
+                        val frame = TimestampedAudioFrame(
+                            playAtSyncedTimestampMs = playAtMs,
+                            sequence = seq,
+                            pcmBytes = pcm,
+                            sampleRateHz = MultiSpeakerAudioEngine.SAMPLE_RATE_BT_HZ,
+                            channelCount = 1
+                        )
+                        enqueueReceivedAudioFrame(frame, AudioTransportMode.BLUETOOTH_RFCOMM_MONO16)
+                    }
                 }
+            } finally {
+                btDecoder.releaseDecoder()
             }
         }
     }

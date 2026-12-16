@@ -44,7 +44,8 @@ fun CommsHubScreen(
     onSendDtmf: (Char) -> Unit = {},
     activeSpeakingSmsMessageId: Long? = null,
     onSpeakSmsMessage: (messageId: Long, senderDisplayName: String, body: String) -> Unit = { _, _, _ -> },
-    onStopSpeakingSms: () -> Unit = {}
+    onStopSpeakingSms: () -> Unit = {},
+    forceSingleColumnInRightPane: Boolean = false
 ) {
     val activeSlot = if (selectedSimSlotIndex != -1) selectedSimSlotIndex else preferredSimSlot
     DelegateCommsHubScreen(
@@ -80,6 +81,7 @@ fun CommsHubScreen(
         onSendDtmf = onSendDtmf,
         activeSpeakingSmsMessageId = activeSpeakingSmsMessageId,
         onSpeakSmsMessage = onSpeakSmsMessage,
-        onStopSpeakingSms = onStopSpeakingSms
+        onStopSpeakingSms = onStopSpeakingSms,
+        forceSingleColumnInRightPane = forceSingleColumnInRightPane
     )
 }

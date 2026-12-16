@@ -81,7 +81,7 @@ class OmniMediaStoreIndexEngine(
     fun listDirectoryWithChildCounts(
         directoryPath: String,
         bucketFilter: MediaBucketFilter = MediaBucketFilter.ALL,
-        sessionSecret: String = ResourceTokenSealer.runtimeFallbackSecretToken
+        sessionSecret: String = ""
     ): List<RemoteFileEntry> {
         if (bucketFilter != MediaBucketFilter.ALL) {
             return queryMediaBucketEntries(
@@ -111,19 +111,17 @@ class OmniMediaStoreIndexEngine(
                 } else {
                     0
                 }
-                val sealedFileToken = ResourceTokenSealer.sealResource(
+                val sealedFileToken = SealedEndpointSigner.sealFileToken(
                     sessionSecret = sessionSecret,
-                    kind = ResourceKind.FILE,
                     targetPathOrUri = file.absolutePath,
                     mimeType = mime
                 )
-                val isThumbCapable = !isDir && (mime.startsWith("image/") || mime.startsWith("video/"))
+                val isThumbCapable = !isDir && SealedEndpointSigner.isThumbnailSupportedMime(mime)
                 val sealedThumbToken = if (isThumbCapable) {
-                    ResourceTokenSealer.sealResource(
+                    SealedEndpointSigner.sealThumbnailToken(
                         sessionSecret = sessionSecret,
-                        kind = ResourceKind.THUMBNAIL,
                         targetPathOrUri = file.absolutePath,
-                        mimeType = "image/jpeg"
+                        mimeType = "image/webp"
                     )
                 } else {
                     ""
@@ -150,7 +148,7 @@ class OmniMediaStoreIndexEngine(
     @Suppress("DEPRECATION")
     fun queryMediaBucketEntries(
         bucketFilter: MediaBucketFilter,
-        sessionSecret: String = ResourceTokenSealer.runtimeFallbackSecretToken,
+        sessionSecret: String = "",
         limit: Int = 220
     ): List<RemoteFileEntry> {
         val entries = mutableListOf<RemoteFileEntry>()
@@ -252,19 +250,17 @@ class OmniMediaStoreIndexEngine(
                         }
                     }
 
-                    val sealedFileToken = ResourceTokenSealer.sealResource(
+                    val sealedFileToken = SealedEndpointSigner.sealFileToken(
                         sessionSecret = sessionSecret,
-                        kind = ResourceKind.FILE,
                         targetPathOrUri = targetRef,
                         mimeType = mime
                     )
-                    val isThumbCapable = mime.startsWith("image/") || mime.startsWith("video/")
+                    val isThumbCapable = SealedEndpointSigner.isThumbnailSupportedMime(mime)
                     val sealedThumbToken = if (isThumbCapable) {
-                        ResourceTokenSealer.sealResource(
+                        SealedEndpointSigner.sealThumbnailToken(
                             sessionSecret = sessionSecret,
-                            kind = ResourceKind.THUMBNAIL,
                             targetPathOrUri = targetRef,
-                            mimeType = "image/jpeg"
+                            mimeType = "image/webp"
                         )
                     } else {
                         ""
@@ -313,7 +309,7 @@ class OmniMediaStoreIndexEngine(
     fun queryDirectoryFallbackEntries(
         directoryFile: File,
         rootDir: File,
-        sessionSecret: String = ResourceTokenSealer.runtimeFallbackSecretToken,
+        sessionSecret: String = "",
         compactForBluetooth: Boolean = false,
         limit: Int = 350
     ): List<RemoteFileEntry> {

@@ -3,7 +3,6 @@ package com.omni.bridge.ui.components
 import android.os.Build
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -18,7 +17,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -47,6 +45,12 @@ import com.omni.bridge.R
 import com.omni.bridge.transport.TempBroadcastKind
 import com.omni.bridge.transport.TempNearbyUiState
 
+enum class StudioSendTarget(val label: String) {
+    SINGLE_DEVICE("1 Device"),
+    SPEAKER_GROUP("Group"),
+    NEARBY_GUEST("Nearby")
+}
+
 private data class StudioSendActionTile(
     val id: String,
     val label: String,
@@ -56,10 +60,11 @@ private data class StudioSendActionTile(
 )
 
 /**
- * Minimalist responsive Studio Send Hub panel.
- * Features a 2-column grid on phones and 3-column grid on tablets/desktops, inline
- * Bluetooth Speaker Mode (Android 8–16) / System Audio selector, Nearby Open vs Paired
- * visibility toggle, optional passcode lock, and a pinned live broadcast banner.
+ * Simplified 4-Mode Studio Send Hub:
+ * 1. Top Target Picker (`1 Device` | `Group` | `Nearby` + optional PIN lock)
+ * 2. Clean 4-Mode Grid (`Screen Cast` w/ Mirror/Desktop toggle, `Camera Cast`,
+ *    `Audio & Sync Play` w/ Wi-Fi or Compressed BT Speaker, `Live Mic PA`)
+ * 3. Pinned Live Broadcast Banner + Quick Mixer Sheet Trigger
  */
 @Composable
 fun StudioSendHubPanel(
@@ -74,12 +79,17 @@ fun StudioSendHubPanel(
     onStartQuickShare: () -> Unit,
     onToggleLiveMic: () -> Unit,
     onStopActiveBroadcast: () -> Unit,
+    onStartCameraCast: () -> Unit = onStartScreenCast,
+    onToggleDesktopMode: (Boolean) -> Unit = {},
+    isDesktopModeSelected: Boolean = false,
+    onOpenMixerSheet: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
-    var broadcastToNearbyOpen by remember { mutableStateOf(true) }
+    var selectedTarget by remember { mutableStateOf(StudioSendTarget.SINGLE_DEVICE) }
     var usePasscodeLock by remember { mutableStateOf(false) }
     var passcodeDraft by remember { mutableStateOf("") }
 
+    val broadcastToNearbyOpen = selectedTarget == StudioSendTarget.NEARBY_GUEST
     val activePasscode = if (usePasscodeLock) passcodeDraft.trim() else ""
     val isAnyLiveBroadcast = tempNearbyState.isBroadcasting ||
         audioState.isCapturing ||
@@ -88,10 +98,10 @@ fun StudioSendHubPanel(
         isCastSending
 
     val liveTitle = when {
-        audioState.isBluetoothSpeakerModeActive -> "Bluetooth Speaker"
-        audioState.isLiveMicCapturing -> "Live Mic"
-        audioState.isCapturing -> "Audio Cast"
-        isCastSending -> "Screen Cast"
+        audioState.isBluetoothSpeakerModeActive -> "BT Speaker"
+        audioState.isLiveMicCapturing -> "Live Mic PA"
+        audioState.isCapturing -> "Audio Stream"
+        isCastSending -> if (isDesktopModeSelected) "Desktop Cast" else "Screen Cast"
         tempNearbyState.isBroadcasting -> tempNearbyState.broadcastTitle.ifBlank { tempNearbyState.broadcastKind.label }
         else -> ""
     }
@@ -99,46 +109,47 @@ fun StudioSendHubPanel(
     val tiles = listOf(
         StudioSendActionTile(
             id = "screen_cast",
-            label = "Screen Cast",
-            iconPainter = painterResource(R.drawable.ic_cast),
+            label = if (isDesktopModeSelected) "Desktop Cast" else "Screen Cast",
+            iconPainter = painterResource(if (isDesktopModeSelected) R.drawable.ic_desktop_windows else R.drawable.ic_cast),
             isActive = isCastSending || (tempNearbyState.isBroadcasting && tempNearbyState.broadcastKind == TempBroadcastKind.CAST_STREAM),
             onClick = onStartScreenCast
         ),
         StudioSendActionTile(
-            id = "audio_cast",
-            label = if (audioState.audioShareMode == AudioShareMode.BLUETOOTH_SPEAKER) "BT Speaker" else "Audio Cast",
+            id = "camera_cast",
+            label = "Camera Cast",
+            iconPainter = painterResource(R.drawable.ic_videocam),
+            isActive = false,
+            onClick = onStartCameraCast
+        ),
+        StudioSendActionTile(
+            id = "audio_sync",
+            label = when {
+                selectedTarget == StudioSendTarget.SPEAKER_GROUP -> "Group Audio"
+                audioState.audioShareMode == AudioShareMode.BLUETOOTH_SPEAKER -> "BT Speaker"
+                else -> "Audio & Sync"
+            },
             iconPainter = if (audioState.audioShareMode == AudioShareMode.BLUETOOTH_SPEAKER) {
                 painterResource(R.drawable.ic_bluetooth_audio)
             } else {
-                painterResource(R.drawable.ic_speaker_group)
+                rememberVectorPainter(Icons.Default.PlayArrow)
             },
-            isActive = audioState.isBluetoothSpeakerModeActive || (audioState.isCapturing && !audioState.isLiveMicCapturing),
-            onClick = { onStartAudioShare(broadcastToNearbyOpen, activePasscode) }
-        ),
-        StudioSendActionTile(
-            id = "sync_play",
-            label = "Sync Play",
-            iconPainter = rememberVectorPainter(Icons.Default.PlayArrow),
-            isActive = audioState.isPlayingLocalMedia || (tempNearbyState.isBroadcasting && tempNearbyState.broadcastKind == TempBroadcastKind.SYNC_PLAY),
-            onClick = { onStartSyncPlay(broadcastToNearbyOpen, activePasscode) }
-        ),
-        StudioSendActionTile(
-            id = "studio_group",
-            label = "Studio Group",
-            iconPainter = painterResource(R.drawable.ic_hub),
-            isActive = !audioState.activeGroupId.isNullOrBlank() || (tempNearbyState.isBroadcasting && tempNearbyState.broadcastKind == TempBroadcastKind.STUDIO_GROUP),
-            onClick = { onStartStudioGroup(broadcastToNearbyOpen, activePasscode) }
-        ),
-        StudioSendActionTile(
-            id = "quick_share",
-            label = "Quick Share",
-            iconPainter = rememberVectorPainter(Icons.Default.Share),
-            isActive = tempNearbyState.isBroadcasting && tempNearbyState.broadcastKind == TempBroadcastKind.QUICK_SHARE,
-            onClick = onStartQuickShare
+            isActive = audioState.isBluetoothSpeakerModeActive || audioState.isPlayingLocalMedia || (audioState.isCapturing && !audioState.isLiveMicCapturing),
+            onClick = {
+                when (selectedTarget) {
+                    StudioSendTarget.SPEAKER_GROUP -> onStartStudioGroup(false, activePasscode)
+                    else -> {
+                        if (audioState.audioShareMode == AudioShareMode.BLUETOOTH_SPEAKER) {
+                            onStartAudioShare(broadcastToNearbyOpen, activePasscode)
+                        } else {
+                            onStartSyncPlay(broadcastToNearbyOpen, activePasscode)
+                        }
+                    }
+                }
+            }
         ),
         StudioSendActionTile(
             id = "live_mic",
-            label = "Live Mic",
+            label = "Live Mic PA",
             iconPainter = painterResource(R.drawable.ic_mic),
             isActive = audioState.isLiveMicCapturing,
             onClick = onToggleLiveMic
@@ -223,163 +234,36 @@ fun StudioSendHubPanel(
                 }
             }
 
-            // 2. Audio Share Mode Selector (System Audio on Android 10+ | Bluetooth Speaker on Android 8-16)
+            // 2. Target Picker Row (1 Device | Group | Nearby + PIN Lock)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .testTag("studio_audio_share_mode_row"),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    .testTag("studio_target_picker_row"),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                val systemAudioSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
-                FilterChip(
-                    selected = audioState.audioShareMode == AudioShareMode.BLUETOOTH_SPEAKER,
-                    onClick = { onSelectAudioShareMode(AudioShareMode.BLUETOOTH_SPEAKER) },
-                    leadingIcon = {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_bluetooth_audio),
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    },
-                    label = {
-                        Text(
-                            text = "BT Speaker",
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    },
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp)
-                        .testTag("studio_mode_bt_speaker_chip")
-                )
-                FilterChip(
-                    selected = audioState.audioShareMode == AudioShareMode.SYSTEM_AUDIO,
-                    enabled = systemAudioSupported,
-                    onClick = { onSelectAudioShareMode(AudioShareMode.SYSTEM_AUDIO) },
-                    leadingIcon = {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_speaker_group),
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    },
-                    label = {
-                        Text(
-                            text = if (systemAudioSupported) "System Audio" else "Android 10+",
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    },
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp)
-                        .testTag("studio_mode_system_audio_chip")
-                )
-            }
-
-            // 3. Responsive Action Grid (2 columns compact mobile, 3 columns tablet/desktop)
-            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-                val columns = if (maxWidth >= 460.dp) 3 else 2
-                val rows = tiles.chunked(columns)
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    rows.forEach { rowTiles ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            rowTiles.forEach { tile ->
-                                Surface(
-                                    onClick = tile.onClick,
-                                    shape = RoundedCornerShape(16.dp),
-                                    color = if (tile.isActive) {
-                                        MaterialTheme.colorScheme.primaryContainer
-                                    } else {
-                                        MaterialTheme.colorScheme.surfaceContainerHigh
-                                    },
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .heightIn(min = 74.dp)
-                                        .testTag("studio_send_tile_${tile.id}")
-                                ) {
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 10.dp, vertical = 12.dp),
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.Center
-                                    ) {
-                                        Icon(
-                                            painter = tile.iconPainter,
-                                            contentDescription = tile.label,
-                                            tint = if (tile.isActive) {
-                                                MaterialTheme.colorScheme.onPrimaryContainer
-                                            } else {
-                                                MaterialTheme.colorScheme.primary
-                                            },
-                                            modifier = Modifier.size(22.dp)
-                                        )
-                                        Spacer(modifier = Modifier.height(6.dp))
-                                        Text(
-                                            text = tile.label,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = if (tile.isActive) {
-                                                MaterialTheme.colorScheme.onPrimaryContainer
-                                            } else {
-                                                MaterialTheme.colorScheme.onSurface
-                                            },
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                }
-                            }
-                            repeat(columns - rowTiles.size) {
-                                Spacer(modifier = Modifier.weight(1f))
-                            }
-                        }
-                    }
+                StudioSendTarget.entries.forEach { target ->
+                    FilterChip(
+                        selected = selectedTarget == target,
+                        onClick = { selectedTarget = target },
+                        label = { Text(target.label, maxLines = 1, softWrap = false) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("studio_target_${target.name.lowercase()}")
+                    )
                 }
-            }
-
-            // 4. Compact Broadcast Scope & Passcode Lock Row
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                FilterChip(
-                    selected = !broadcastToNearbyOpen,
-                    onClick = { broadcastToNearbyOpen = false },
-                    label = { Text("Paired", maxLines = 1) },
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("studio_send_scope_paired")
-                )
-                FilterChip(
-                    selected = broadcastToNearbyOpen,
-                    onClick = { broadcastToNearbyOpen = true },
-                    label = { Text("Nearby", maxLines = 1) },
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("studio_send_scope_nearby")
-                )
                 FilterChip(
                     selected = usePasscodeLock,
                     onClick = { usePasscodeLock = !usePasscodeLock },
                     leadingIcon = {
                         Icon(
                             imageVector = Icons.Default.Lock,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
+                            contentDescription = "Passcode lock",
+                            modifier = Modifier.size(15.dp)
                         )
                     },
-                    label = { Text("Lock", maxLines = 1) },
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("studio_send_lock_toggle")
+                    label = { Text("PIN", maxLines = 1, softWrap = false) },
+                    modifier = Modifier.testTag("studio_send_passcode_toggle")
                 )
             }
 
@@ -387,13 +271,134 @@ fun StudioSendHubPanel(
                 OutlinedTextField(
                     value = passcodeDraft,
                     onValueChange = { passcodeDraft = it },
-                    label = { Text("Broadcast Passcode") },
+                    placeholder = { Text("Passcode (4+ chars)") },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("studio_send_passcode_input")
                 )
+            }
+
+            // 3. Clean 2x2 Grid of the 4 Core Send Modes
+            tiles.chunked(2).forEach { rowTiles ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    rowTiles.forEach { tile ->
+                        val bg = if (tile.isActive) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        }
+                        val fg = if (tile.isActive) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        }
+                        Surface(
+                            onClick = tile.onClick,
+                            shape = RoundedCornerShape(16.dp),
+                            color = bg,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 68.dp)
+                                .testTag("studio_send_tile_${tile.id}")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    painter = tile.iconPainter,
+                                    contentDescription = tile.label,
+                                    tint = if (tile.isActive) MaterialTheme.colorScheme.primary else fg,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                                Text(
+                                    text = tile.label,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = fg,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. Compact Mode Controls Row: Mirror/Desktop | BT Speaker/Wi-Fi | Mixer
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("studio_audio_share_mode_row"),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FilterChip(
+                    selected = isDesktopModeSelected,
+                    onClick = { onToggleDesktopMode(!isDesktopModeSelected) },
+                    label = { Text(if (isDesktopModeSelected) "Desktop" else "Mirror", maxLines = 1, softWrap = false) },
+                    modifier = Modifier.testTag("studio_screen_desktop_toggle_chip")
+                )
+
+                val systemAudioSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                FilterChip(
+                    selected = audioState.audioShareMode == AudioShareMode.BLUETOOTH_SPEAKER,
+                    onClick = {
+                        val next = if (audioState.audioShareMode == AudioShareMode.BLUETOOTH_SPEAKER && systemAudioSupported) {
+                            AudioShareMode.SYSTEM_AUDIO
+                        } else {
+                            AudioShareMode.BLUETOOTH_SPEAKER
+                        }
+                        onSelectAudioShareMode(next)
+                    },
+                    leadingIcon = {
+                        Icon(
+                            painter = painterResource(
+                                if (audioState.audioShareMode == AudioShareMode.BLUETOOTH_SPEAKER) {
+                                    R.drawable.ic_bluetooth_audio
+                                } else {
+                                    R.drawable.ic_speaker_group
+                                }
+                            ),
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    },
+                    label = {
+                        Text(
+                            text = if (audioState.audioShareMode == AudioShareMode.BLUETOOTH_SPEAKER) "BT Speaker" else "Wi-Fi Audio",
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    },
+                    modifier = Modifier.testTag("studio_audio_mode_bt_speaker")
+                )
+
+                if (onOpenMixerSheet != null) {
+                    Spacer(modifier = Modifier.weight(1f))
+                    FilledTonalButton(
+                        onClick = onOpenMixerSheet,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("studio_open_mixer_sheet_button")
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_tune),
+                            contentDescription = "Open Mixer and Spatial EQ",
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Mixer", maxLines = 1, softWrap = false)
+                    }
+                }
             }
         }
     }

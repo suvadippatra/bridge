@@ -611,7 +611,7 @@ class AuthenticatedNanoHttpServer(
         val activeSecret = sessionTokenProvider()?.takeIf { it.isNotBlank() }
             ?: return newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "Session token unavailable")
         val expectedPeerId = expectedPeerIdProvider(session)
-        val descriptor = ResourceTokenSealer.openResource(
+        val descriptor = SealedEndpointSigner.verifySealedResource(
             sealedToken = sealedToken,
             sessionSecret = activeSecret,
             expectedPeerId = expectedPeerId
@@ -633,7 +633,7 @@ class AuthenticatedNanoHttpServer(
         val activeSecret = sessionTokenProvider()?.takeIf { it.isNotBlank() }
             ?: return newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "Session token unavailable")
         val expectedPeerId = expectedPeerIdProvider(session)
-        val descriptor = ResourceTokenSealer.openResource(
+        val descriptor = SealedEndpointSigner.verifySealedResource(
             sealedToken = sealedToken,
             sessionSecret = activeSecret,
             expectedPeerId = expectedPeerId
@@ -750,16 +750,14 @@ class AuthenticatedNanoHttpServer(
                 val isDir = file.isDirectory
                 val mime = if (isDir) "inode/directory" else RemoteFileAndStreamServer.guessMimeType(file.name)
                 val childCount = if (isDir) runCatching { file.list()?.size ?: 0 }.getOrDefault(0) else 0
-                val sealedRes = ResourceTokenSealer.sealResource(
+                val sealedRes = SealedEndpointSigner.sealFileToken(
                     sessionSecret = secret,
-                    kind = ResourceKind.FILE,
                     targetPathOrUri = rel,
                     mimeType = mime
                 )
-                val sealedThumb = if (!isDir && (mime.startsWith("image/") || mime.startsWith("video/"))) {
-                    ResourceTokenSealer.sealResource(
+                val sealedThumb = if (!isDir && SealedEndpointSigner.isThumbnailSupportedMime(mime)) {
+                    SealedEndpointSigner.sealThumbnailToken(
                         sessionSecret = secret,
-                        kind = ResourceKind.THUMBNAIL,
                         targetPathOrUri = rel,
                         mimeType = "image/webp"
                     )
@@ -850,7 +848,7 @@ class AuthenticatedNanoHttpServer(
         val file = if (isContentUri) null else resolveSafeFile(root, rawPath)
         if (file != null && file.exists() && file.isFile && file.canRead()) {
             val mime = RemoteFileAndStreamServer.guessMimeType(file.name)
-            if (!mime.startsWith("image/") && !mime.startsWith("video/")) {
+            if (!SealedEndpointSigner.isThumbnailSupportedMime(mime)) {
                 return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Unsupported media type for thumbnail")
             }
             val bytes = thumbnailEngine.getThumbnailBytes(file, mime)
@@ -862,7 +860,7 @@ class AuthenticatedNanoHttpServer(
         }
         val mediaItem = mediaStoreEngine.resolveMediaStoreItem(root, rawPath)
             ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "File not found")
-        if (!mediaItem.mimeType.startsWith("image/") && !mediaItem.mimeType.startsWith("video/")) {
+        if (!SealedEndpointSigner.isThumbnailSupportedMime(mediaItem.mimeType)) {
             return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Unsupported media type for thumbnail")
         }
         val jpegBytes = mediaStoreEngine.loadThumbnailJpegBytes(mediaItem.uri.toString(), 256)

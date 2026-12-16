@@ -1060,36 +1060,34 @@ class RemoteFileAndStreamServer(
         registeredProxyUris.add(contentUri.toString())
         if (embeddedServer?.isAlive != true) startServer(preferredHostIp)
         val host = preferredHostIp?.takeIf { it.isNotBlank() } ?: _state.value.boundIpAddress?.takeIf { it.isNotBlank() } ?: resolveLocalHighSpeedIpv4() ?: return null
-        val secret = sessionTokenProvider()?.takeIf { it.isNotBlank() } ?: ResourceTokenSealer.runtimeFallbackSecretToken
+        val secret = com.omni.bridge.files.SealedEndpointSigner.requireSessionSecret(sessionTokenProvider)
         val mime = runCatching { context.contentResolver.getType(contentUri) }.getOrNull()
             ?: guessMimeType(contentUri.lastPathSegment ?: "stream.mp4")
-        val sealedToken = ResourceTokenSealer.sealResource(
-            sessionSecret = secret,
-            kind = ResourceKind.MEDIA_URI,
-            targetPathOrUri = contentUri.toString(),
-            mimeType = mime
+        return com.omni.bridge.files.SealedEndpointSigner.buildSealedProxyUriUrl(
+            scheme = activeScheme(),
+            host = host,
+            port = activePort,
+            contentUri = contentUri,
+            mimeType = mime,
+            sessionSecret = secret
         )
-        return if (sealedToken.isNotBlank()) {
-            "${activeScheme()}://$host:$activePort/api/proxy-uri?id=" + URLEncoder.encode(sealedToken, StandardCharsets.UTF_8.name())
-        } else {
-            buildProxyUriStreamUrl(host, activePort, contentUri)
-        }
     }
 
     fun isProxyUriRegistered(uriString: String): Boolean = registeredProxyUris.contains(uriString)
 
     fun buildProxyUriStreamUrl(peerHost: String, peerPort: Int = activePort, contentUri: Uri): String {
         registeredProxyUris.add(contentUri.toString())
-        val secret = sessionTokenProvider()?.takeIf { it.isNotBlank() } ?: ResourceTokenSealer.runtimeFallbackSecretToken
+        val secret = com.omni.bridge.files.SealedEndpointSigner.requireSessionSecret(sessionTokenProvider)
         val mime = runCatching { context.contentResolver.getType(contentUri) }.getOrNull()
             ?: guessMimeType(contentUri.lastPathSegment ?: "stream.mp4")
-        val sealedToken = ResourceTokenSealer.sealResource(
-            sessionSecret = secret,
-            kind = ResourceKind.MEDIA_URI,
-            targetPathOrUri = contentUri.toString(),
-            mimeType = mime
-        )
-        return "${activeScheme()}://$peerHost:$peerPort/api/proxy-uri?id=" + URLEncoder.encode(sealedToken, StandardCharsets.UTF_8.name())
+        return com.omni.bridge.files.SealedEndpointSigner.buildSealedProxyUriUrl(
+            scheme = activeScheme(),
+            host = peerHost,
+            port = peerPort,
+            contentUri = contentUri,
+            mimeType = mime,
+            sessionSecret = secret
+        ).orEmpty()
     }
 
     fun setActiveStreamTarget(entry: RemoteFileEntry, peerHost: String = _state.value.selectedPeerHost.orEmpty(), peerPort: Int = activePort) {
@@ -1115,7 +1113,7 @@ class RemoteFileAndStreamServer(
         compactForBluetooth: Boolean = false
     ): RemoteDirectoryListing {
         val root = storageRootProvider().canonicalFile
-        val secret = sessionTokenProvider()?.takeIf { it.isNotBlank() } ?: ResourceTokenSealer.runtimeFallbackSecretToken
+        val secret = com.omni.bridge.files.SealedEndpointSigner.requireSessionSecret(sessionTokenProvider).orEmpty()
         val statRoot = runCatching { StatFs(root.absolutePath) }.getOrNull()
         val rootFree = (statRoot?.availableBytes?.takeIf { it > 0L } ?: root.usableSpace).coerceAtLeast(1024L * 1024L)
         val rootTotal = (statRoot?.totalBytes?.takeIf { it > 0L } ?: root.totalSpace).coerceAtLeast(rootFree)
@@ -1187,16 +1185,14 @@ class RemoteFileAndStreamServer(
                 val isDir = file.isDirectory
                 val mime = if (isDir) "inode/directory" else guessMimeType(file.name)
                 val childCount = if (isDir) runCatching { file.list()?.size ?: 0 }.getOrDefault(0) else 0
-                val sealedRes = if (compactForBluetooth) "" else ResourceTokenSealer.sealResource(
+                val sealedRes = if (compactForBluetooth) "" else com.omni.bridge.files.SealedEndpointSigner.sealFileToken(
                     sessionSecret = secret,
-                    kind = ResourceKind.FILE,
                     targetPathOrUri = rel,
                     mimeType = mime
                 )
-                val sealedThumb = if (!compactForBluetooth && !isDir && (mime.startsWith("image/") || mime.startsWith("video/"))) {
-                    ResourceTokenSealer.sealResource(
+                val sealedThumb = if (!compactForBluetooth && !isDir && com.omni.bridge.files.SealedEndpointSigner.isThumbnailSupportedMime(mime)) {
+                    com.omni.bridge.files.SealedEndpointSigner.sealThumbnailToken(
                         sessionSecret = secret,
-                        kind = ResourceKind.THUMBNAIL,
                         targetPathOrUri = rel,
                         mimeType = "image/webp"
                     )

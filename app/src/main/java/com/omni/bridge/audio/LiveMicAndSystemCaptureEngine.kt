@@ -508,6 +508,8 @@ internal class LiveMicAndSystemCaptureEngine(
 
         captureJob = scope.launch(Dispatchers.IO) {
             val readBuf = ByteArray(readBufSize)
+            var consecutiveSilentFrames = 0
+            var warnedRestrictedCapture = false
             while (isActive) {
                 val isSensitiveStream = stateReader().activeStreamType == StudioStreamType.SYSTEM_AUDIO ||
                     stateReader().activeStreamType == StudioStreamType.LIVE_MIC
@@ -534,6 +536,37 @@ internal class LiveMicAndSystemCaptureEngine(
                 } else {
                     readBuf
                 }
+
+                // Detect sustained zero-amplitude silence (>2.5s) on Android System Audio Capture
+                if (!isMicCapture) {
+                    var nonZeroFound = false
+                    var idx = 0
+                    while (idx + 1 < rawStereo.size) {
+                        if (rawStereo[idx].toInt() != 0 || rawStereo[idx + 1].toInt() != 0) {
+                            nonZeroFound = true
+                            break
+                        }
+                        idx += 16
+                    }
+                    if (!nonZeroFound) {
+                        consecutiveSilentFrames++
+                        if (consecutiveSilentFrames == 250 && !warnedRestrictedCapture) {
+                            warnedRestrictedCapture = true
+                            stateUpdater {
+                                copy(statusMessage = "App restricts system audio capture — try Sync Play or local media")
+                            }
+                        }
+                    } else {
+                        consecutiveSilentFrames = 0
+                        if (warnedRestrictedCapture) {
+                            warnedRestrictedCapture = false
+                            stateUpdater {
+                                copy(statusMessage = "Streaming System Audio (48kHz Stereo)")
+                            }
+                        }
+                    }
+                }
+
                 val gainedStereo = if (isMicCapture) {
                     applyMicGainAndNoiseGate(rawStereo, stateReader().micGainBoostDb)
                 } else {

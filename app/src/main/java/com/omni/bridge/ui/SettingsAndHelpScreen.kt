@@ -43,15 +43,19 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -59,6 +63,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -472,6 +477,10 @@ fun SettingsAndHelpScreen(
                 }
 
                 item {
+                    RemotePreviewCacheRowCard()
+                }
+
+                item {
                     ClearSavedDevicesRowCard(
                         savedCount = uiState.savedPeers.size + savedAccessories.size,
                         onClearSavedDevices = onClearSavedDevices
@@ -638,6 +647,11 @@ fun SettingsAndHelpScreen(
                     selectedSubPage = null,
                     onSelectSubPage = { activeSubPage = it }
                 )
+            }
+
+            // 3b. Remote Preview Cache Row
+            item {
+                RemotePreviewCacheRowCard()
             }
 
             // 4. Clear Saved Devices Row
@@ -1095,3 +1109,76 @@ private fun AboutInfoRow(title: String, detail: String) {
         }
     }
 }
+
+@Composable
+private fun RemotePreviewCacheRowCard() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val cacheManager = remember(context) { com.omni.bridge.files.RemotePreviewCacheManager(context) }
+    var cacheBytes by remember { mutableStateOf(0L) }
+    var isClearing by remember { mutableStateOf(false) }
+
+    LaunchedEffect(isClearing) {
+        if (!isClearing) {
+            cacheBytes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                cacheManager.cacheSizeBytes()
+            }
+        }
+    }
+
+    val cacheLabel = remember(cacheBytes) {
+        if (cacheBytes <= 0L) "Empty"
+        else com.omni.bridge.ui.files.formatFileSizeBytes(cacheBytes)
+    }
+
+    Surface(
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("settings_remote_preview_cache_card")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 56.dp)
+                .padding(horizontal = 18.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_storage),
+                    contentDescription = "Remote preview cache",
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = "Preview Cache · $cacheLabel",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            TextButton(
+                onClick = {
+                    isClearing = true
+                    scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                        cacheManager.clearAllCache()
+                        cacheBytes = 0L
+                        isClearing = false
+                    }
+                },
+                enabled = cacheBytes > 0L && !isClearing,
+                modifier = Modifier.testTag("settings_clear_preview_cache_button")
+            ) {
+                Text(if (isClearing) "Clearing..." else "Clear Cache")
+            }
+        }
+    }
+}
+

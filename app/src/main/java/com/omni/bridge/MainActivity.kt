@@ -202,6 +202,29 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun dispatchGenericMotionEvent(ev: android.view.MotionEvent?): Boolean {
+        if (ev != null &&
+            ev.actionMasked == android.view.MotionEvent.ACTION_BUTTON_PRESS &&
+            ev.actionButton == android.view.MotionEvent.BUTTON_BACK
+        ) {
+            onBackPressedDispatcher.onBackPressed()
+            return true
+        }
+        return super.dispatchGenericMotionEvent(ev)
+    }
+
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (event.action == android.view.KeyEvent.ACTION_UP) {
+            val isAltLeft = event.keyCode == android.view.KeyEvent.KEYCODE_DPAD_LEFT && event.isAltPressed
+            val isEsc = event.keyCode == android.view.KeyEvent.KEYCODE_ESCAPE
+            if (isAltLeft || isEsc) {
+                onBackPressedDispatcher.onBackPressed()
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun onDestroy() {
         runCatching { unregisterReceiver(shutdownReceiver) }
         super.onDestroy()

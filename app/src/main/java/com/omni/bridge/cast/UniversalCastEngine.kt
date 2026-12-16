@@ -90,6 +90,17 @@ class UniversalCastEngine(
     private var senderSessionJob: Job? = null
 
     private var videoEncoder: HardwareVideoEncoder? = null
+    private var cameraCapturer: CameraCastSurfaceCapturer? = null
+    private val bitrateController = AimdCastBitrateController(
+        onBitrateUpdated = { nextBps ->
+            videoEncoder?.updateBitrate(nextBps)
+            _uiState.update { state ->
+                state.copy(
+                    telemetry = state.telemetry.copy(currentBitrateKbps = nextBps / 1000)
+                )
+            }
+        }
+    )
     private val videoDecoder = HardwareVideoDecoder()
     private var receiverOutputSurface: Surface? = null
 
@@ -397,7 +408,7 @@ class UniversalCastEngine(
             it.copy(
                 receiverEnabled = true,
                 mode = CastOperatingMode.RECEIVER_READY,
-                statusMessage = "Receiver listening on Google Cast mTLS (:8009/:23456) & Miracast (:7236/:19000)"
+                statusMessage = "Receiver listening on Bridge Cast / Chromecast (:8009) & Bridge Display (:7236)"
             )
         }
     }
@@ -435,7 +446,8 @@ class UniversalCastEngine(
             return
         }
 
-        if (contentMode != CastContentMode.AUDIO_CAST && !enableDesktopMode && mediaProjection == null) {
+        val needsMediaProjection = contentMode == CastContentMode.SCREEN_CAST && !enableDesktopMode
+        if (needsMediaProjection && mediaProjection == null) {
             _uiState.update {
                 it.copy(statusMessage = "Explicit MediaProjection permission required to cast screen")
             }
@@ -520,10 +532,30 @@ class UniversalCastEngine(
                 }
 
                 videoEncoder = encoder
-                val (started, launchedPkg) = if (enableDesktopMode) {
-                    encoder.startWirelessDesktopDisplay(context, cfg, mediaProjection)
-                } else {
-                    encoder.startWithMediaProjection(mediaProjection!!, cfg.dpi) to null
+                bitrateController.reset(cfg.bitrateBps)
+                val (started, launchedPkg) = when {
+                    contentMode == CastContentMode.CAMERA_MIC_CAST -> {
+                        val camSurface = encoder.startForCameraSurface()
+                        if (camSurface != null) {
+                            val capturer = CameraCastSurfaceCapturer(context) { running, facing, err ->
+                                _uiState.update { st ->
+                                    st.copy(
+                                        statusMessage = when {
+                                            err != null -> "Camera Cast: $err"
+                                            running -> "$facing Cast -> $cleanIp:$targetPort"
+                                            else -> st.statusMessage
+                                        }
+                                    )
+                                }
+                            }
+                            cameraCapturer = capturer
+                            capturer.start(camSurface, preferFrontCamera = false) to null
+                        } else {
+                            false to null
+                        }
+                    }
+                    enableDesktopMode -> encoder.startWirelessDesktopDisplay(context, cfg, mediaProjection)
+                    else -> (encoder.startWithMediaProjection(mediaProjection!!, cfg.dpi) to null)
                 }
 
                 val nextMode = if (enableDesktopMode) {
@@ -542,7 +574,7 @@ class UniversalCastEngine(
                             activeProtocol = protocol,
                             targetHost = cleanIp,
                             resolutionLabel = if (contentMode == CastContentMode.CAMERA_MIC_CAST) {
-                                "Camera & Mic · ${cfg.fps}fps"
+                                "Camera2 · ${cfg.fps}fps"
                             } else {
                                 "${cfg.width}x${cfg.height} @ ${cfg.fps}fps"
                             },
@@ -551,16 +583,27 @@ class UniversalCastEngine(
                         ),
                         statusMessage = when {
                             !started -> "Hardware H.264 encoder could not initialize"
-                            contentMode == CastContentMode.CAMERA_MIC_CAST -> "Camera & Mic Cast active -> $cleanIp:$targetPort"
+                            contentMode == CastContentMode.CAMERA_MIC_CAST -> "Camera Cast active -> $cleanIp:$targetPort"
                             enableDesktopMode -> "Wireless Desktop active -> $cleanIp (${launchedPkg ?: "Secondary Display"})"
                             negotiated -> "Streaming ${protocol.label} -> $cleanIp:$targetPort"
-                            else -> "Streaming direct RTP (${protocol.label}) -> $cleanIp:$targetPort"
+                            else -> "Streaming Bridge Display (${protocol.label}) -> $cleanIp:$targetPort"
                         }
                     )
                 }
 
+                var lastSampleFrames = 0L
                 while (isActive && !udpSocket.isClosed) {
-                    kotlinx.coroutines.delay(500L)
+                    kotlinx.coroutines.delay(1_000L)
+                    val curFrames = framesTransmittedCounter.get()
+                    val deltaFrames = (curFrames - lastSampleFrames).coerceAtLeast(0L)
+                    lastSampleFrames = curFrames
+                    val estimatedRttMs = if (deltaFrames > 0L) 22L else 95L
+                    val estimatedDrops = if (deltaFrames == 0L && curFrames > 0L) 1 else 0
+                    bitrateController.onTelemetrySample(
+                        rttMs = estimatedRttMs,
+                        pendingQueueFrames = if (deltaFrames == 0L) 5 else 1,
+                        droppedFramesSinceLast = estimatedDrops
+                    )
                 }
             } finally {
                 runCatching { udpSocket.close() }
@@ -571,9 +614,15 @@ class UniversalCastEngine(
         }
     }
 
+    fun toggleCameraFacing(): Boolean {
+        return cameraCapturer?.toggleCameraFacing() == true
+    }
+
     fun stopSenderSession() {
         senderSessionJob?.cancel()
         senderSessionJob = null
+        cameraCapturer?.stop()
+        cameraCapturer = null
         runCatching { senderUdpSocket?.close() }
         senderUdpSocket = null
         videoEncoder?.stop()

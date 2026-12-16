@@ -400,6 +400,14 @@ enum class AudioRouteTarget {
 }
 
 @Serializable
+enum class CallAudioRelayMode {
+    OFF,
+    BT_HFP_NATIVE,
+    DUPLEX_ACOUSTIC_RELAY,
+    PRIVILEGED_CAPTURE_RELAY
+}
+
+@Serializable
 data class MmsPartAttachment(
     val partId: Long,
     val contentType: String,
@@ -592,7 +600,9 @@ sealed interface ControlPacket {
         val isRemoteMirroredCall: Boolean = false,
         val conferenceParticipants: List<ConferenceParticipant> = emptyList(),
         val canHold: Boolean = false,
-        val callConnectedAtElapsedMs: Long = 0L
+        val callConnectedAtElapsedMs: Long = 0L,
+        val activeRelayMode: CallAudioRelayMode = CallAudioRelayMode.OFF,
+        val canInjectCarrierDtmf: Boolean = isHostDefaultDialer
     ) : ControlPacket
 
     @Serializable
@@ -605,6 +615,28 @@ sealed interface ControlPacket {
         val simSlotIndex: Int = -1,
         val targetCallId: String? = null,
         val commandId: String = "call-${System.nanoTime()}"
+    ) : ControlPacket
+
+    @Serializable
+    @SerialName("call_audio_relay_control")
+    data class CallAudioRelayControlPacket(
+        val enable: Boolean,
+        val role: String = "COMPANION_REQUEST",
+        val activeMode: CallAudioRelayMode = CallAudioRelayMode.OFF,
+        val udpPort: Int = 45460,
+        val sampleRateHz: Int = 16_000,
+        val codec: String = "ADPCM_16K",
+        val peerHostIp: String? = null,
+        val commandId: String = "relay-${System.nanoTime()}"
+    ) : ControlPacket
+
+    @Serializable
+    @SerialName("call_audio_relay_frame")
+    data class CallAudioRelayFramePacket(
+        val seq: Int,
+        val fromHost: Boolean,
+        val sampleRateHz: Int = 16_000,
+        val payloadBase64: String
     ) : ControlPacket
 
     @Serializable

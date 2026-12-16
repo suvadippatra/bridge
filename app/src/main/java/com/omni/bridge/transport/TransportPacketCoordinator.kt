@@ -137,6 +137,8 @@ class TransportPacketCoordinator(
             // Hard-denied sensitive owner-only categories
             is ControlPacket.CallEventPacket,
             is ControlPacket.CallActionCommand,
+            is ControlPacket.CallAudioRelayControlPacket,
+            is ControlPacket.CallAudioRelayFramePacket,
             is ControlPacket.CallHistorySyncPacket,
             is ControlPacket.RemoteCallLogDeleteCommand,
             is ControlPacket.HeadsetHandoffCommand,
@@ -549,6 +551,13 @@ class TransportPacketCoordinator(
             is ControlPacket.ModeToggleCommand -> router.backpackManager.applyRemoteModeCommand(rawPacket)
             is ControlPacket.MediaSyncCommand -> router.audioEngine.handleIncomingMediaSyncCommand(rawPacket)
             is ControlPacket.CallActionCommand -> router.telecomBridge.handleIncomingCallAction(rawPacket)
+            is ControlPacket.CallAudioRelayControlPacket -> {
+                val peerIp = peerMap[peerKey]?.ipAddress?.takeIf { it.isNotBlank() }
+                router.telecomBridge.handleCallAudioRelayControl(rawPacket, peerIp)
+            }
+            is ControlPacket.CallAudioRelayFramePacket -> {
+                router.telecomBridge.handleCallAudioRelayFrame(rawPacket)
+            }
             is ControlPacket.CallEventPacket -> {
                 val callKey = rawPacket.callId.ifBlank { rawPacket.phoneNumber.ifBlank { "call" } }
                 val prevState = lastCallStatesByKey[callKey]
