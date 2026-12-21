@@ -104,7 +104,11 @@ fun InstantDropAndClipboardSheet(
     onStopTempBroadcast: () -> Unit = {},
     onToggleTempReceive: (Boolean) -> Unit = {},
     onJoinTempBroadcast: (com.omni.bridge.transport.DiscoveredTempBroadcast, String) -> String? = { _, _ -> null },
-    onLeaveTempGuestSession: () -> Unit = {}
+    onLeaveTempGuestSession: () -> Unit = {},
+    connectAttempt: com.omni.bridge.ConnectAttemptState? = null,
+    onRefreshTempNearby: (() -> Unit)? = null,
+    onCancelConnectAttempt: () -> Unit = onLeaveTempGuestSession,
+    onDismissConnectBanner: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var manualClipInput by remember { mutableStateOf("") }
@@ -292,7 +296,11 @@ fun InstantDropAndClipboardSheet(
                             onToggleReceive = onToggleTempReceive,
                             onJoinBroadcast = onJoinTempBroadcast,
                             onLeaveGuestSession = onLeaveTempGuestSession,
-                            filterKinds = setOf(com.omni.bridge.transport.TempBroadcastKind.QUICK_SHARE)
+                            filterKinds = setOf(com.omni.bridge.transport.TempBroadcastKind.QUICK_SHARE),
+                            connectAttempt = connectAttempt,
+                            onRefresh = onRefreshTempNearby,
+                            onCancelConnect = onCancelConnectAttempt,
+                            onDismissConnectBanner = onDismissConnectBanner
                         )
                     }
 

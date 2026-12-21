@@ -26,6 +26,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.UnknownHostException
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 
 /**
  * Built-in HTTP & HTTPS `CONNECT` Internet Relay Proxy Server on TCP port `45458`
@@ -244,12 +245,17 @@ class InternetShareProxyServer(
             var bridgeTokenHeader: String? = null
             var contentLength = 0L
 
+            var hasHostHeader = false
+            var isChunked = false
             for (i in 1 until lines.size) {
                 val line = lines[i]
                 when {
                     line.startsWith("Host:", ignoreCase = true) -> {
-                        hostHeader = line.substringAfter(":").trim()
-                        headers.add(line)
+                        if (!hasHostHeader) {
+                            hasHostHeader = true
+                            hostHeader = line.substringAfter(":").trim()
+                            headers.add(line)
+                        }
                     }
                     line.startsWith("Proxy-Authorization:", ignoreCase = true) -> {
                         proxyAuthHeader = line.substringAfter(":").trim()
@@ -261,10 +267,27 @@ class InternetShareProxyServer(
                         contentLength = line.substringAfter(":").trim().toLongOrNull()?.coerceAtLeast(0L) ?: 0L
                         headers.add(line)
                     }
-                    !line.startsWith("Proxy-Connection:", ignoreCase = true) -> {
+                    line.startsWith("Transfer-Encoding:", ignoreCase = true) -> {
+                        if (line.substringAfter(":").contains("chunked", ignoreCase = true)) {
+                            isChunked = true
+                        }
+                    }
+                    line.startsWith("Proxy-Connection:", ignoreCase = true) ||
+                        line.startsWith("Connection:", ignoreCase = true) ||
+                        line.startsWith("Keep-Alive:", ignoreCase = true) ||
+                        line.startsWith("TE:", ignoreCase = true) ||
+                        line.startsWith("Trailer:", ignoreCase = true) ||
+                        line.startsWith("Upgrade:", ignoreCase = true) ||
+                        line.startsWith("Proxy-Authenticate:", ignoreCase = true) -> Unit
+                    else -> {
                         headers.add(line)
                     }
                 }
+            }
+            if (method != "CONNECT" && isChunked) {
+                clientOut.write("HTTP/1.1 501 Not Implemented\r\n\r\n".toByteArray(StandardCharsets.ISO_8859_1))
+                clientOut.flush()
+                return
             }
 
             if (!isAuthorizedToken(bridgeTokenHeader, proxyAuthHeader)) {
@@ -350,18 +373,26 @@ class InternetShareProxyServer(
         }
     }
 
+    private fun constantTimeEquals(a: String?, b: String): Boolean {
+        if (a.isNullOrEmpty()) return false
+        return MessageDigest.isEqual(
+            a.toByteArray(StandardCharsets.UTF_8),
+            b.toByteArray(StandardCharsets.UTF_8)
+        )
+    }
+
     private fun isAuthorizedToken(bridgeToken: String?, proxyAuth: String?): Boolean {
-        val expected = requiredAuthToken?.takeIf { it.isNotBlank() } ?: return true
-        if (bridgeToken == expected) return true
+        val expected = requiredAuthToken?.takeIf { it.isNotBlank() } ?: return false
+        if (constantTimeEquals(bridgeToken, expected)) return true
         if (proxyAuth.isNullOrBlank()) return false
         if (proxyAuth.startsWith("Bearer ", ignoreCase = true)) {
-            return proxyAuth.substring(7).trim() == expected
+            return constantTimeEquals(proxyAuth.substring(7).trim(), expected)
         }
         if (proxyAuth.startsWith("Basic ", ignoreCase = true)) {
             val decoded = runCatching {
                 String(Base64.decode(proxyAuth.substring(6).trim(), Base64.DEFAULT), StandardCharsets.UTF_8)
             }.getOrNull() ?: return false
-            return decoded == expected || decoded.substringAfter(":") == expected
+            return constantTimeEquals(decoded, expected) || constantTimeEquals(decoded.substringAfter(":"), expected)
         }
         return false
     }
@@ -425,19 +456,16 @@ class InternetShareProxyServer(
         private val INTERNAL_BRIDGE_PORTS = setOf(2121, 8765, 8766, 45454, 45455, 45456, 45457, 45458, 45459, 45460)
 
         fun isAuthorizedPeerSubnetIp(rawIp: String): Boolean {
-            val ip = rawIp.trim().removePrefix("/")
+            val ip = rawIp.trim().removePrefix("/").substringBefore('%')
             if (ip.isEmpty()) return false
-            return ip == "127.0.0.1" ||
-                ip == "::1" ||
-                ip.startsWith("192.168.") ||
-                ip.startsWith("10.") ||
-                ip.startsWith("172.16.") ||
-                ip.startsWith("172.17.") ||
-                ip.startsWith("172.18.") ||
-                ip.startsWith("172.19.") ||
-                ip.startsWith("172.2") ||
-                ip.startsWith("172.30.") ||
-                ip.startsWith("172.31.")
+            if (ip == "127.0.0.1" || ip == "::1") return true
+            val normalized = if (ip.startsWith("::ffff:", ignoreCase = true)) ip.substring(7) else ip
+            if (normalized.startsWith("192.168.") || normalized.startsWith("10.")) return true
+            if (normalized.startsWith("172.")) {
+                val secondOctet = normalized.substringAfter("172.").substringBefore('.').toIntOrNull()
+                return secondOctet != null && secondOctet in 16..31
+            }
+            return false
         }
 
         fun isBlockedSsrfDestination(rawHost: String, port: Int): Boolean {

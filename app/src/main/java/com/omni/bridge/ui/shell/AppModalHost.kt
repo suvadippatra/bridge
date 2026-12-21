@@ -106,6 +106,10 @@ fun BoxScope.AppModalHost(
                 viewModel.joinTempNearbyBroadcast(broadcast, passcode)
             },
             onLeaveTempGuestSession = { viewModel.leaveTempGuestSession() },
+            connectAttempt = uiState.connectAttempt,
+            onRefreshTempNearby = { viewModel.refreshNearbyDevices(null) },
+            onCancelConnectAttempt = { viewModel.cancelActiveConnectAttempt() },
+            onDismissConnectBanner = { viewModel.dismissConnectAttemptBanner() },
             onToggleLanHttpPortal = { enabled -> viewModel.setLanHttpPortalEnabled(enabled) },
             onDismiss = { viewModel.closeQuickShareSheet() },
             onPickQuickShareFiles = { uris -> viewModel.shareQuickFiles(uris) },

@@ -80,7 +80,7 @@ internal class TransportPacketDispatchAndWakeHelper(
         val savedList = router.settingsStore.savedPeers.value
         if (savedList.isEmpty()) return false
         val targetRecord = preferredPeerId?.takeIf { it.isNotBlank() }?.let { id ->
-            savedList.firstOrNull { it.deviceId == id }
+            savedList.firstOrNull { it.deviceId.equals(id, ignoreCase = true) }
         } ?: router.settingsStore.resolvePrimarySavedPeer() ?: return false
 
         var wokeAny = false

@@ -283,7 +283,9 @@ internal class TransportHealthAndPowerHelper(
             }
             router.hotspotWakeController.disconnectRemoteHotspot()
             val cm = context.getSystemService(ConnectivityManager::class.java)
-            cm?.bindProcessToNetwork(null)
+            if (router.discoveryArbiter.canClearGlobalNetworkBinding()) {
+                cm?.bindProcessToNetwork(null)
+            }
             router.refreshHealthInternal("Eco step-down: $reason")
         }
     }

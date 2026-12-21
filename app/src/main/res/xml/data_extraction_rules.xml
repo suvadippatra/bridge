@@ -5,7 +5,14 @@
         <exclude domain="sharedpref" path="bridge_mtls_trust_store_enc.xml"/>
         <exclude domain="sharedpref" path="bridge_mtls_trust_store_enc_keyset.xml"/>
         <exclude domain="sharedpref" path="omni_bridge_qr_session.xml"/>
-        <exclude domain="sharedpref" path="bridge_offline_mesh_prefs.xml"/>
+        <exclude domain="sharedpref" path="bridge_mesh_identity_v1.xml"/>
+        <exclude domain="sharedpref" path="bridge_pro_mail_creds.xml"/>
+        <exclude domain="sharedpref" path="bridge_pro_mail_creds_keyset.xml"/>
+        <exclude domain="sharedpref" path="bridge_personal_data_cache.xml"/>
+        <exclude domain="sharedpref" path="bridge_clipboard_history.xml"/>
+        <exclude domain="sharedpref" path="bridge_device_chat_hub.xml"/>
+        <exclude domain="sharedpref" path="bridge_file_transfer_queue.xml"/>
+        <exclude domain="sharedpref" path="bridge_activity_log.xml"/>
         <exclude domain="sharedpref" path="bridge_prefs.xml"/>
         <exclude domain="sharedpref" path="bridge_settings.xml"/>
     </cloud-backup>
@@ -14,7 +21,14 @@
         <exclude domain="sharedpref" path="bridge_mtls_trust_store_enc.xml"/>
         <exclude domain="sharedpref" path="bridge_mtls_trust_store_enc_keyset.xml"/>
         <exclude domain="sharedpref" path="omni_bridge_qr_session.xml"/>
-        <exclude domain="sharedpref" path="bridge_offline_mesh_prefs.xml"/>
+        <exclude domain="sharedpref" path="bridge_mesh_identity_v1.xml"/>
+        <exclude domain="sharedpref" path="bridge_pro_mail_creds.xml"/>
+        <exclude domain="sharedpref" path="bridge_pro_mail_creds_keyset.xml"/>
+        <exclude domain="sharedpref" path="bridge_personal_data_cache.xml"/>
+        <exclude domain="sharedpref" path="bridge_clipboard_history.xml"/>
+        <exclude domain="sharedpref" path="bridge_device_chat_hub.xml"/>
+        <exclude domain="sharedpref" path="bridge_file_transfer_queue.xml"/>
+        <exclude domain="sharedpref" path="bridge_activity_log.xml"/>
         <exclude domain="sharedpref" path="bridge_prefs.xml"/>
         <exclude domain="sharedpref" path="bridge_settings.xml"/>
     </device-transfer>

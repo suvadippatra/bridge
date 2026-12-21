@@ -99,6 +99,18 @@ class AudioEngineTest {
         )
         router.processIncomingPacketForTest(
             peerKey = "node-sec01",
+            rawPacket = ControlPacket.PairRequestPacket(
+                sessionId = "pair-audio-1",
+                initiatorDeviceId = "node-sec01",
+                initiatorDeviceName = "Secondary Phone",
+                initiatorRole = TopologyMode.RECEIVER,
+                initiatorNonce = "nonce-audio-1",
+                transport = TransportType.HOTSPOT_AP
+            ),
+            transport = TransportType.HOTSPOT_AP
+        )
+        router.processIncomingPacketForTest(
+            peerKey = "node-sec01",
             rawPacket = ControlPacket.PairConfirmPacket(
                 sessionId = "pair-audio-1",
                 senderDeviceId = "node-sec01",

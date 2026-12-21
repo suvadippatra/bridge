@@ -6,6 +6,8 @@ import com.omni.bridge.AudioEqPreset
 import com.omni.bridge.AudioQualityPreset
 import com.omni.bridge.HeadphoneRoutingMode
 import com.omni.bridge.PacketCodec
+import com.omni.bridge.PeerAccessPermission
+import com.omni.bridge.PeerAccessPermissions
 import com.omni.bridge.PowerSavingModules
 import com.omni.bridge.SavedPeerRecord
 import com.omni.bridge.TopologyMode
@@ -117,6 +119,21 @@ class BridgeSettingsStore(context: Context) {
 
     private val _savedPeers = MutableStateFlow(readSavedPeers())
     val savedPeers: StateFlow<List<SavedPeerRecord>> = _savedPeers.asStateFlow()
+
+    private val _defaultAccessPermissions = MutableStateFlow(
+        PeerAccessPermissions(
+            allowCalls = prefs.getBoolean(KEY_DEFAULT_ALLOW_CALLS, true),
+            allowContacts = prefs.getBoolean(KEY_DEFAULT_ALLOW_CONTACTS, true),
+            allowSms = prefs.getBoolean(KEY_DEFAULT_ALLOW_SMS, true),
+            allowFiles = prefs.getBoolean(KEY_DEFAULT_ALLOW_FILES, true)
+        )
+    )
+    val defaultAccessPermissions: StateFlow<PeerAccessPermissions> = _defaultAccessPermissions.asStateFlow()
+
+    private val _showAllDiscoveryRoles = MutableStateFlow(
+        prefs.getBoolean(KEY_SHOW_ALL_DISCOVERY_ROLES, true)
+    )
+    val showAllDiscoveryRoles: StateFlow<Boolean> = _showAllDiscoveryRoles.asStateFlow()
 
     private val _savedAudioAccessories = MutableStateFlow(readSavedAudioAccessories())
     val savedAudioAccessories: StateFlow<List<SavedAudioAccessory>> = _savedAudioAccessories.asStateFlow()
@@ -437,6 +454,86 @@ class BridgeSettingsStore(context: Context) {
         TopologyMode.SIMULTANEOUS -> true
     }
 
+    /**
+     * Returns the exact discovery role filter without collapsing SIMULTANEOUS into HOST.
+     */
+    fun resolveDiscoveryRoleFilter(mode: TopologyMode = _topologyMode.value): TopologyMode = mode
+
+    fun setShowAllDiscoveryRoles(enabled: Boolean) {
+        _showAllDiscoveryRoles.value = enabled
+        prefs.edit().putBoolean(KEY_SHOW_ALL_DISCOVERY_ROLES, enabled).apply()
+    }
+
+    fun setDefaultAccessPermissions(permissions: PeerAccessPermissions) {
+        _defaultAccessPermissions.value = permissions
+        prefs.edit()
+            .putBoolean(KEY_DEFAULT_ALLOW_CALLS, permissions.allowCalls)
+            .putBoolean(KEY_DEFAULT_ALLOW_CONTACTS, permissions.allowContacts)
+            .putBoolean(KEY_DEFAULT_ALLOW_SMS, permissions.allowSms)
+            .putBoolean(KEY_DEFAULT_ALLOW_FILES, permissions.allowFiles)
+            .apply()
+    }
+
+    fun getPeerAccessPermissions(deviceId: String?): PeerAccessPermissions {
+        val raw = deviceId?.trim().orEmpty()
+        if (raw.isNotEmpty()) {
+            val stripped = when {
+                raw.startsWith("bt-in-", ignoreCase = true) -> raw.removePrefix("bt-in-").substringBeforeLast("-")
+                raw.startsWith("bt-", ignoreCase = true) -> raw.substring(3)
+                raw.startsWith("lan-in-", ignoreCase = true) -> raw.removePrefix("lan-in-").substringBeforeLast("-")
+                raw.startsWith("lan-", ignoreCase = true) -> raw.substring(4)
+                else -> raw
+            }
+            val saved = _savedPeers.value.firstOrNull {
+                it.deviceId.equals(raw, ignoreCase = true) ||
+                    it.deviceId.equals(stripped, ignoreCase = true) ||
+                    (it.btMac.isNotBlank() && (it.btMac.equals(raw, ignoreCase = true) || it.btMac.equals(stripped, ignoreCase = true))) ||
+                    (it.knownBleMac.isNotBlank() && (it.knownBleMac.equals(raw, ignoreCase = true) || it.knownBleMac.equals(stripped, ignoreCase = true))) ||
+                    (!it.lastIp.isNullOrBlank() && (it.lastIp.equals(raw, ignoreCase = true) || it.lastIp.equals(stripped, ignoreCase = true)))
+            }
+            if (saved != null) return saved.accessPermissions()
+        }
+        return PeerAccessPermissions(
+            allowCalls = false,
+            allowContacts = false,
+            allowSms = false,
+            allowFiles = false
+        )
+    }
+
+    fun isPermissionAllowedForPeer(deviceId: String?, permission: PeerAccessPermission): Boolean =
+        getPeerAccessPermissions(deviceId).isAllowed(permission)
+
+    fun updatePeerAccessPermissions(deviceId: String, permissions: PeerAccessPermissions) {
+        val cleanId = deviceId.trim()
+        if (cleanId.isEmpty()) return
+        val current = _savedPeers.value.toMutableList()
+        val idx = current.indexOfFirst { it.deviceId.equals(cleanId, ignoreCase = true) }
+        if (idx >= 0) {
+            current[idx] = current[idx].copy(
+                allowCalls = permissions.allowCalls,
+                allowContacts = permissions.allowContacts,
+                allowSms = permissions.allowSms,
+                allowFiles = permissions.allowFiles
+            )
+            _savedPeers.value = current
+            persistSavedPeers(current)
+        }
+    }
+
+    fun updatePeerPairwiseSecret(deviceId: String, secretHex: String) {
+        val cleanId = deviceId.trim()
+        val cleanSecret = secretHex.trim()
+        if (cleanId.isEmpty() || cleanSecret.isEmpty()) return
+        val current = _savedPeers.value.toMutableList()
+        val idx = current.indexOfFirst { it.deviceId.equals(cleanId, ignoreCase = true) }
+        if (idx >= 0) {
+            current[idx] = current[idx].copy(pairwiseSecretHex = cleanSecret)
+            _savedPeers.value = current
+            persistSavedPeers(current)
+        }
+    }
+
     fun setTopologyMode(mode: TopologyMode) {
         _topologyMode.value = mode
         prefs.edit().putString(KEY_TOPOLOGY_MODE, mode.name).apply()
@@ -560,7 +657,7 @@ class BridgeSettingsStore(context: Context) {
         val normalized = peer.copy(isDefault = false)
         val current = _savedPeers.value.toMutableList()
         val idx = current.indexOfFirst {
-            it.deviceId == normalized.deviceId ||
+            it.deviceId.equals(normalized.deviceId, ignoreCase = true) ||
                 (normalized.btMac.isNotBlank() && it.btMac.equals(normalized.btMac, ignoreCase = true))
         }
         if (idx >= 0) {
@@ -593,7 +690,7 @@ class BridgeSettingsStore(context: Context) {
     }
 
     fun removeSavedPeer(id: String) {
-        val current = _savedPeers.value.filter { it.deviceId != id }
+        val current = _savedPeers.value.filter { !it.deviceId.equals(id, ignoreCase = true) }
         _savedPeers.value = current
         persistSavedPeers(current)
     }
@@ -979,6 +1076,11 @@ class BridgeSettingsStore(context: Context) {
         private const val KEY_AUTO_SWITCH_SAME_WIFI = "auto_switch_same_wifi_enabled"
         private const val KEY_CHAT_AUTO_SWITCH_WIFI_FILES = "chat_auto_switch_wifi_for_files"
         private const val KEY_CHAT_AUTO_DOWNLOAD_INCOMING_FILES = "chat_auto_download_incoming_files"
+        private const val KEY_DEFAULT_ALLOW_CALLS = "default_allow_calls"
+        private const val KEY_DEFAULT_ALLOW_CONTACTS = "default_allow_contacts"
+        private const val KEY_DEFAULT_ALLOW_SMS = "default_allow_sms"
+        private const val KEY_DEFAULT_ALLOW_FILES = "default_allow_files"
+        private const val KEY_SHOW_ALL_DISCOVERY_ROLES = "show_all_discovery_roles"
         const val KEY_SAVED_RECORDS_RESET_VERSION = "saved_records_reset_version"
         const val CURRENT_SAVED_RECORDS_RESET_VERSION = 1
 

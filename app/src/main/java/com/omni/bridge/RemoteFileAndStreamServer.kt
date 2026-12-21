@@ -104,7 +104,9 @@ class RemoteFileAndStreamServer(
     var tlsContextProvider: (() -> SSLContext?)? = null,
     var tlsSocketFactoryProvider: (() -> SSLSocketFactory?)? = null,
     var tempStreamGrantValidator: (String?) -> Boolean = { false },
-    var onRemoteStoragePermissionNeeded: ((peerHost: String, remotePath: String) -> Unit)? = null
+    var onRemoteStoragePermissionNeeded: ((peerHost: String, remotePath: String) -> Unit)? = null,
+    var peerIdByIpProvider: (String) -> String? = { null },
+    var isFilesAllowedForPeer: (String) -> Boolean = { true }
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var embeddedServer: AuthenticatedNanoHttpServer? = null
@@ -152,6 +154,8 @@ class RemoteFileAndStreamServer(
             stagedQuickShareItemsProvider = stagedQuickShareItemsProvider,
             tlsContextProvider = if (useTls) tlsContextProvider else null,
             tempStreamGrantValidator = tempStreamGrantValidator,
+            peerIdByIpProvider = peerIdByIpProvider,
+            isFilesAllowedForPeer = isFilesAllowedForPeer,
             onIncomingFileSaved = { fileName, mimeType, totalBytes, savedFile, pending ->
                 val resolvedPeerId = resolveCanonicalPeerId(null, sessionTokenProvider())
                 transferQueue.recordIncomingFile(

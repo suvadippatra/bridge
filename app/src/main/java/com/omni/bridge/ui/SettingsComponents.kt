@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.outlined.Call
 import androidx.compose.material.icons.outlined.MailOutline
 import androidx.compose.material.icons.outlined.Notifications
+import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -775,7 +776,13 @@ fun NetworkAndHotspotSettingsCard(
     onShowDeviceLatencyTelemetryChange: (Boolean) -> Unit = {},
     onAutoSwitchSameWifiChange: (Boolean) -> Unit = {},
     onChatAutoSwitchWifiForFilesChange: (Boolean) -> Unit = {},
-    onChatAutoDownloadIncomingFilesChange: (Boolean) -> Unit = {}
+    onChatAutoDownloadIncomingFilesChange: (Boolean) -> Unit = {},
+    topologyMode: com.omni.bridge.TopologyMode = com.omni.bridge.TopologyMode.SIMULTANEOUS,
+    showAllDiscoveryRoles: Boolean = true,
+    defaultAccessPermissions: com.omni.bridge.PeerAccessPermissions = com.omni.bridge.PeerAccessPermissions(),
+    onTopologyModeChange: (com.omni.bridge.TopologyMode) -> Unit = {},
+    onShowAllDiscoveryRolesChange: (Boolean) -> Unit = {},
+    onDefaultAccessPermissionsChange: (com.omni.bridge.PeerAccessPermissions) -> Unit = {}
 ) {
     Surface(
         modifier = Modifier
@@ -788,6 +795,67 @@ fun NetworkAndHotspotSettingsCard(
             modifier = Modifier.padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            Text(
+                text = "Discovery Role",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.primary
+            )
+            com.omni.bridge.ui.modals.RoleFilterStrip(
+                currentMode = topologyMode,
+                showAllRoles = showAllDiscoveryRoles,
+                hiddenByRoleCount = 0,
+                onSelectMode = onTopologyModeChange,
+                onToggleShowAllRoles = onShowAllDiscoveryRolesChange
+            )
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+
+            Text(
+                text = "Default Nearby Access",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.primary
+            )
+            com.omni.bridge.ui.modals.DefaultPeerAccessRow(
+                label = "Calls",
+                icon = Icons.Outlined.Call,
+                checked = defaultAccessPermissions.allowCalls,
+                onCheckedChange = {
+                    onDefaultAccessPermissionsChange(defaultAccessPermissions.copy(allowCalls = it))
+                },
+                testTag = "settings_default_access_calls"
+            )
+            com.omni.bridge.ui.modals.DefaultPeerAccessRow(
+                label = "Contacts",
+                icon = Icons.Outlined.Person,
+                checked = defaultAccessPermissions.allowContacts,
+                onCheckedChange = {
+                    onDefaultAccessPermissionsChange(defaultAccessPermissions.copy(allowContacts = it))
+                },
+                testTag = "settings_default_access_contacts"
+            )
+            com.omni.bridge.ui.modals.DefaultPeerAccessRow(
+                label = "Messages",
+                painter = painterResource(R.drawable.ic_sms),
+                checked = defaultAccessPermissions.allowSms,
+                onCheckedChange = {
+                    onDefaultAccessPermissionsChange(defaultAccessPermissions.copy(allowSms = it))
+                },
+                testTag = "settings_default_access_sms"
+            )
+            com.omni.bridge.ui.modals.DefaultPeerAccessRow(
+                label = "Files",
+                painter = painterResource(R.drawable.ic_folder),
+                checked = defaultAccessPermissions.allowFiles,
+                onCheckedChange = {
+                    onDefaultAccessPermissionsChange(defaultAccessPermissions.copy(allowFiles = it))
+                },
+                testTag = "settings_default_access_files"
+            )
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+
             MinimalistSwitchRow(
                 icon = painterResource(R.drawable.ic_wifi),
                 title = "Auto-Switch Same Wi-Fi",

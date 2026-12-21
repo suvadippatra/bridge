@@ -44,7 +44,8 @@ data class WifiDirectTempBroadcastRecord(
     val audioUdpPort: Int,
     val mediaTitle: String,
     val peerAddress: String,
-    val lastSeenEpochMs: Long = System.currentTimeMillis()
+    val lastSeenEpochMs: Long = System.currentTimeMillis(),
+    val senderDeviceId: String = ""
 )
 
 /**
@@ -57,7 +58,8 @@ data class WifiDirectTempBroadcastRecord(
 class WifiDirectTransport(
     private val context: Context,
     private val onGroupReady: (isGroupOwner: Boolean, groupOwnerIp: String) -> Unit,
-    private val onPeersUpdated: (List<WifiP2pDevice>) -> Unit
+    private val onPeersUpdated: (List<WifiP2pDevice>) -> Unit,
+    private val discoveryArbiter: com.omni.bridge.transport.UnifiedDiscoveryArbiter? = null
 ) {
     private val manager: WifiP2pManager? =
         context.applicationContext.getSystemService(WifiP2pManager::class.java)
@@ -299,7 +301,8 @@ class WifiDirectTransport(
         passcodeHash: String,
         httpPort: Int,
         audioUdpPort: Int,
-        mediaTitle: String = ""
+        mediaTitle: String = "",
+        senderDeviceId: String = ""
     ) {
         val mgr = manager ?: return
         val ch = ensureChannelInitialized() ?: return
@@ -309,19 +312,21 @@ class WifiDirectTransport(
             activeTempDnsSdService?.let { prev ->
                 mgr.removeLocalService(ch, prev, null)
             }
+            // Keep TXT lean (<180 bytes) so Android vendor Wi-Fi Direct firmware never drops it.
+            // Passcode verification happens over the relay challenge-response after joining.
             val record = buildMap {
                 put("app", "omnitemp")
+                if (senderDeviceId.isNotBlank()) put("did", senderDeviceId.take(16))
                 put("sid", sessionId.take(20))
-                put("k", kindName.take(16))
-                put("n", senderName.take(24))
-                if (hostIp.isNotBlank()) put("ip", hostIp.take(24))
-                if (directSsid.isNotBlank()) put("ss", directSsid.take(36))
-                if (directPassphrase.isNotBlank()) put("pw", directPassphrase.take(32))
+                put("k", kindName.take(14))
+                put("n", senderName.take(20))
+                if (hostIp.isNotBlank()) put("ip", hostIp.take(20))
+                if (directSsid.isNotBlank()) put("ss", directSsid.take(32))
+                if (directPassphrase.isNotBlank()) put("pw", directPassphrase.take(63))
                 put("lk", if (passcodeRequired) "1" else "0")
-                if (passcodeHash.isNotBlank()) put("ph", passcodeHash.take(24))
                 put("hp", httpPort.toString())
                 put("ap", audioUdpPort.toString())
-                if (mediaTitle.isNotBlank()) put("mt", mediaTitle.take(24))
+                if (mediaTitle.isNotBlank()) put("mt", mediaTitle.take(20))
             }
             val serviceInfo = android.net.wifi.p2p.nsd.WifiP2pDnsSdServiceInfo.newInstance(
                 "_omnitemp",
@@ -329,16 +334,38 @@ class WifiDirectTransport(
                 record
             )
             activeTempDnsSdService = serviceInfo
-            mgr.addLocalService(ch, serviceInfo, null)
+            mgr.addLocalService(
+                ch,
+                serviceInfo,
+                object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() {
+                        discoveryArbiter?.updateWifiDirectError(null)
+                    }
+                    override fun onFailure(reason: Int) {
+                        discoveryArbiter?.updateWifiDirectError("DNS-SD register failed ($reason)")
+                    }
+                }
+            )
         }
     }
 
     fun clearTempNearbyDnsSdService() {
         val mgr = manager ?: return
         val ch = channel ?: return
+        val current = activeTempDnsSdService ?: return
         runCatching {
-            activeTempDnsSdService?.let { mgr.removeLocalService(ch, it, null) }
-            activeTempDnsSdService = null
+            mgr.removeLocalService(
+                ch,
+                current,
+                object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() {
+                        if (activeTempDnsSdService === current) activeTempDnsSdService = null
+                    }
+                    override fun onFailure(reason: Int) {
+                        discoveryArbiter?.updateWifiDirectError("DNS-SD remove failed ($reason)")
+                    }
+                }
+            )
         }
     }
 
@@ -558,10 +585,18 @@ class WifiDirectTransport(
     /**
      * Secondary-side or concurrent P2P peer discovery + DNS-SD service discovery.
      */
+    fun clearAndDiscoverPeers(onResult: (Boolean) -> Unit = {}) {
+        clearDiscoveredDiscoveryCaches()
+        discoverPeers(onResult)
+    }
+
     fun discoverPeers(onResult: (Boolean) -> Unit = {}) {
         val mgr = manager ?: return onResult(false)
         val ch = ensureChannelInitialized() ?: return onResult(false)
-        if (!hasP2pPermissions()) return onResult(false)
+        if (!hasP2pPermissions()) {
+            discoveryArbiter?.updateWifiDirectError("Allow Nearby Wi-Fi / Location permission")
+            return onResult(false)
+        }
 
         clearDiscoveredDiscoveryCaches()
 
@@ -575,7 +610,7 @@ class WifiDirectTransport(
                     val now = System.currentTimeMillis()
                     if (appTag == "omnisync") {
                         val roleStr = record["role"].orEmpty()
-                        val role = runCatching { TopologyMode.valueOf(roleStr) }.getOrDefault(TopologyMode.HOST)
+                        val role = runCatching { TopologyMode.valueOf(roleStr) }.getOrDefault(TopologyMode.SIMULTANEOUS)
                         if (addr.isNotBlank() && (srcDevice == null || isLiveWifiP2pDevice(srcDevice))) {
                             dnsSdSeenAtByAddress[addr] = now
                             record["id"]?.trim()?.takeIf { it.isNotEmpty() }?.let { dnsSdIdsByAddress[addr] = it }
@@ -594,12 +629,13 @@ class WifiDirectTransport(
                                 directSsid = record["ss"].orEmpty(),
                                 directPassphrase = record["pw"].orEmpty(),
                                 passcodeRequired = record["lk"] == "1",
-                                passcodeHash = record["ph"].orEmpty(),
+                                passcodeHash = "",
                                 httpPort = record["hp"]?.toIntOrNull() ?: RemoteFileAndStreamServer.HTTP_PORT,
                                 audioUdpPort = record["ap"]?.toIntOrNull() ?: MultiSpeakerAudioEngine.UDP_AUDIO_PORT,
                                 mediaTitle = record["mt"].orEmpty(),
                                 peerAddress = addr,
-                                lastSeenEpochMs = now
+                                lastSeenEpochMs = now,
+                                senderDeviceId = record["did"].orEmpty().trim()
                             )
                             tempBroadcastMap[sid] = item
                             val cutoff = now - DNS_SD_STALE_TTL_MS
@@ -618,7 +654,9 @@ class WifiDirectTransport(
                                 runCatching { mgr.discoverServices(ch, null) }
                             }
                         }
-                        override fun onFailure(reason: Int) {}
+                        override fun onFailure(reason: Int) {
+                            discoveryArbiter?.updateWifiDirectError(describeP2pFailure(reason))
+                        }
                     })
                 }
                 override fun onFailure(reason: Int) {
@@ -629,6 +667,7 @@ class WifiDirectTransport(
 
         mgr.discoverPeers(ch, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
+                discoveryArbiter?.updateWifiDirectError(null)
                 mainHandler.postDelayed({
                     if (hasP2pPermissions()) {
                         runCatching { mgr.discoverServices(ch, null) }
@@ -639,6 +678,7 @@ class WifiDirectTransport(
 
             override fun onFailure(reason: Int) {
                 Log.w(TAG, "discoverPeers failed: reason=$reason")
+                discoveryArbiter?.updateWifiDirectError(describeP2pFailure(reason))
                 runCatching { mgr.discoverServices(ch, null) }
                 onResult(false)
             }
@@ -736,7 +776,12 @@ class WifiDirectTransport(
     private fun unbindProcessNetwork() {
         runCatching {
             val cm = context.getSystemService(ConnectivityManager::class.java)
-            cm?.bindProcessToNetwork(null)
+            val arbiter = discoveryArbiter
+            if (arbiter != null) {
+                arbiter.releaseNetworkBindingLease("wifi_direct_transport", cm)
+            } else {
+                cm?.bindProcessToNetwork(null)
+            }
         }
     }
 
@@ -786,8 +831,15 @@ class WifiDirectTransport(
         const val MAX_GROUP_OWNER_INTENT = 15
         const val HUB_GROUP_OWNER_INTENT = 14
         const val COMPANION_GROUP_OWNER_INTENT = 2
-        const val DNS_SD_STALE_TTL_MS = 25_000L
+        const val DNS_SD_STALE_TTL_MS = 18_000L
         private val GROUP_INFO_RETRY_DELAYS_MS = longArrayOf(300L, 400L, 500L, 500L, 500L, 500L)
+
+        fun describeP2pFailure(reason: Int): String = when (reason) {
+            WifiP2pManager.BUSY -> "Wi-Fi Direct busy — retry in a moment"
+            WifiP2pManager.P2P_UNSUPPORTED -> "Wi-Fi Direct unsupported on this phone"
+            WifiP2pManager.NO_SERVICE_REQUESTS -> "Wi-Fi Direct service request missing"
+            else -> "Wi-Fi Direct error (code $reason)"
+        }
 
         fun isLiveWifiP2pDevice(device: WifiP2pDevice): Boolean {
             return device.status == WifiP2pDevice.AVAILABLE ||

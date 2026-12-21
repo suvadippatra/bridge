@@ -138,6 +138,20 @@ class TransportRouterTest {
             peerKey = "node-tab01",
             btAddress = "AA:BB:CC:DD:EE:01",
             fallbackName = "Galaxy Tab S9",
+            rawPacket = ControlPacket.PairRequestPacket(
+                sessionId = "pair-1",
+                initiatorDeviceId = "node-tab01",
+                initiatorDeviceName = "Galaxy Tab S9",
+                initiatorRole = TopologyMode.RECEIVER,
+                initiatorNonce = "nonce-1",
+                transport = TransportType.BLUETOOTH_RFCOMM
+            ),
+            transport = TransportType.BLUETOOTH_RFCOMM
+        )
+        router.processIncomingPacketForTest(
+            peerKey = "node-tab01",
+            btAddress = "AA:BB:CC:DD:EE:01",
+            fallbackName = "Galaxy Tab S9",
             rawPacket = ControlPacket.PairConfirmPacket(
                 sessionId = "pair-1",
                 senderDeviceId = "node-tab01",
@@ -189,6 +203,20 @@ class TransportRouterTest {
             peerKey = "node-phone02",
             btAddress = "AA:BB:CC:DD:EE:02",
             fallbackName = "Pixel 9 Pro",
+            rawPacket = ControlPacket.PairRequestPacket(
+                sessionId = "pair-2",
+                initiatorDeviceId = "node-phone02",
+                initiatorDeviceName = "Pixel 9 Pro",
+                initiatorRole = TopologyMode.HOST,
+                initiatorNonce = "nonce-2",
+                transport = TransportType.BLUETOOTH_RFCOMM
+            ),
+            transport = TransportType.BLUETOOTH_RFCOMM
+        )
+        router.processIncomingPacketForTest(
+            peerKey = "node-phone02",
+            btAddress = "AA:BB:CC:DD:EE:02",
+            fallbackName = "Pixel 9 Pro",
             rawPacket = ControlPacket.PairConfirmPacket(
                 sessionId = "pair-2",
                 senderDeviceId = "node-phone02",
@@ -211,6 +239,20 @@ class TransportRouterTest {
                 deviceId = "node-extra03",
                 deviceName = "Extra Device",
                 isTablet = false
+            ),
+            transport = TransportType.BLUETOOTH_RFCOMM
+        )
+        router.processIncomingPacketForTest(
+            peerKey = "node-extra03",
+            btAddress = "AA:BB:CC:DD:EE:03",
+            fallbackName = "Extra Device",
+            rawPacket = ControlPacket.PairRequestPacket(
+                sessionId = "pair-3",
+                initiatorDeviceId = "node-extra03",
+                initiatorDeviceName = "Extra Device",
+                initiatorRole = TopologyMode.RECEIVER,
+                initiatorNonce = "nonce-3",
+                transport = TransportType.BLUETOOTH_RFCOMM
             ),
             transport = TransportType.BLUETOOTH_RFCOMM
         )
@@ -243,6 +285,31 @@ class TransportRouterTest {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         val router = TransportRouter(ctx)
         router.settingsStore.removeSavedPeer("node-host01")
+
+        // 0. Unsaved peer HotspotWakeCommand is blocked by zero-trust least-privilege default
+        router.processIncomingPacketForTest(
+            peerKey = "node-host01",
+            btAddress = "AA:BB:CC:DD:EE:99",
+            fallbackName = "SIM Host",
+            rawPacket = ControlPacket.HotspotWakeCommand(
+                enableHotspot = true,
+                preferredSsid = "HostShare_5G",
+                preferredPassphrase = null,
+                targetIp = "192.168.43.1"
+            ),
+            transport = TransportType.BLUETOOTH_RFCOMM
+        )
+        assertFalse(router.hotspotWakeController.state.value.needsHotspotPasswordFromHost)
+
+        // Save peer as trusted owner device before verifying password privacy flow
+        router.settingsStore.saveOrUpdatePeer(
+            SavedPeerRecord(
+                deviceId = "node-host01",
+                customName = "SIM Host",
+                btMac = "AA:BB:CC:DD:EE:99",
+                trustTier = PeerTrustTier.OWNER_TRUSTED
+            )
+        )
 
         // 1. Host sends HotspotWakeCommand WITHOUT passphrase -> Receiver marks needsHotspotPasswordFromHost = true
         router.processIncomingPacketForTest(
@@ -348,17 +415,19 @@ class TransportRouterTest {
         )
         assertEquals(null, router.settingsStore.getSavedPeer("node-qrhost"))
 
+        val qrIntent = router.pendingOutboundPairIntents["node-qrhost"]
+        assertNotNull(qrIntent)
         // Once the Host auto-accepts the QR session token and confirms mutual pairing, both sides save
         router.processIncomingPacketForTest(
             peerKey = "lan-192.168.49.1",
             btAddress = null,
             fallbackName = "Pixel 9 Host",
             rawPacket = ControlPacket.PairChallengeResponsePacket(
-                sessionId = "qr-test-session",
+                sessionId = qrIntent!!.sessionId,
                 responderDeviceId = "node-qrhost",
                 responderDeviceName = "Pixel 9 Host",
                 responderRole = TopologyMode.HOST,
-                initiatorNonce = "nonceA",
+                initiatorNonce = qrIntent.initiatorNonce,
                 responderNonce = "nonceB",
                 verificationCode = "123456",
                 autoAcceptedSavedPeer = true,
@@ -429,6 +498,7 @@ class TransportRouterTest {
         router.settingsStore.setBackgroundAutoReconnectDefault(true)
 
         // Seed a verified Default Device that is currently offline/asleep
+        val testSecret = "sleephost-pairwise-secret-hex"
         router.settingsStore.upsertSavedPeer(
             SavedPeerRecord(
                 deviceId = "node-sleephost",
@@ -437,7 +507,8 @@ class TransportRouterTest {
                 lastIp = "192.168.1.77",
                 hasSimCard = true,
                 topologyMode = TopologyMode.HOST,
-                isDefault = true
+                isDefault = true,
+                pairwiseSecretHex = testSecret
             )
         )
         assertEquals(0, router.peers.value.size)
@@ -466,7 +537,7 @@ class TransportRouterTest {
         assertTrue(filesQueued)
         assertEquals(3, router.pendingWakeCommandCountForTest())
 
-        // When the sleeping Default Device connects and sends HandshakeHelloPacket, the queue flushes automatically
+        // Unverified HandshakeHelloPacket alone must NOT flush queued wake commands
         router.processIncomingPacketForTest(
             peerKey = "node-sleephost",
             btAddress = "AA:BB:CC:DD:EE:77",
@@ -475,6 +546,30 @@ class TransportRouterTest {
                 deviceId = "node-sleephost",
                 deviceName = "Sleeping SIM Host",
                 isTablet = false
+            ),
+            transport = TransportType.BLUETOOTH_RFCOMM
+        )
+        assertEquals(3, router.pendingWakeCommandCountForTest())
+
+        // Once the saved Default Device proves its pairwise secret via PairRequestPacket, the queue flushes
+        val sessionId = "wake-pair-1"
+        val nonce = "wake-nonce-1"
+        val mac = javax.crypto.Mac.getInstance("HmacSHA256").apply {
+            init(javax.crypto.spec.SecretKeySpec(testSecret.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+        }
+        val validHmac = mac.doFinal("$sessionId|$nonce|node-sleephost".toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        router.processIncomingPacketForTest(
+            peerKey = "node-sleephost",
+            btAddress = "AA:BB:CC:DD:EE:77",
+            fallbackName = "Sleeping SIM Host",
+            rawPacket = ControlPacket.PairRequestPacket(
+                sessionId = sessionId,
+                initiatorDeviceId = "node-sleephost",
+                initiatorDeviceName = "Sleeping SIM Host",
+                initiatorRole = TopologyMode.HOST,
+                initiatorNonce = nonce,
+                savedTokenHmac = validHmac
             ),
             transport = TransportType.BLUETOOTH_RFCOMM
         )
@@ -534,7 +629,8 @@ class TransportRouterTest {
         assertNull(router.health.value.pendingPairingSession)
         assertTrue(router.peers.value.isEmpty())
 
-        // 2. PairChallengeResponsePacket(autoAcceptedSavedPeer = true) immediately promotes peer and clears connectingPeerId
+        // 2. Unsolicited/mismatched PairChallengeResponsePacket(autoAcceptedSavedPeer = true) for unsaved peer
+        // must NOT silently promote; it drops to explicit 6-digit PIN verification
         router.processIncomingPacketForTest(
             peerKey = "node-livepeer",
             rawPacket = ControlPacket.PairChallengeResponsePacket(
@@ -546,6 +642,24 @@ class TransportRouterTest {
                 responderNonce = "2222",
                 verificationCode = "654321",
                 autoAcceptedSavedPeer = true,
+                sessionAuthToken = "tok-oneplus"
+            ),
+            transport = TransportType.LAN_MDNS
+        )
+        assertTrue(router.peers.value.isEmpty())
+        assertNotNull(router.health.value.pendingPairingSession)
+        val pendingSessionId = router.health.value.pendingPairingSession!!.sessionId
+
+        // 2b. Matching PairConfirmPacket(accepted = true) for the active pending session promotes peer
+        router.processIncomingPacketForTest(
+            peerKey = "node-livepeer",
+            rawPacket = ControlPacket.PairConfirmPacket(
+                sessionId = pendingSessionId,
+                senderDeviceId = "node-livepeer",
+                senderDeviceName = "OnePlus 13",
+                senderRole = TopologyMode.HOST,
+                accepted = true,
+                verificationCode = router.health.value.pendingPairingSession!!.verificationCode,
                 sessionAuthToken = "tok-oneplus"
             ),
             transport = TransportType.LAN_MDNS
@@ -811,6 +925,20 @@ class TransportRouterTest {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         val router = TransportRouter(ctx)
 
+        router.processIncomingPacketForTest(
+            peerKey = "node-peer-stop",
+            btAddress = "aa:bb:cc:dd:ee:99",
+            fallbackName = "Peer Stop",
+            rawPacket = ControlPacket.PairRequestPacket(
+                sessionId = "pair-stop-1",
+                initiatorDeviceId = "node-peer-stop",
+                initiatorDeviceName = "Peer Stop",
+                initiatorRole = TopologyMode.RECEIVER,
+                initiatorNonce = "nonce-stop-1",
+                transport = TransportType.BLUETOOTH_RFCOMM
+            ),
+            transport = TransportType.BLUETOOTH_RFCOMM
+        )
         router.processIncomingPacketForTest(
             peerKey = "node-peer-stop",
             btAddress = "aa:bb:cc:dd:ee:99",

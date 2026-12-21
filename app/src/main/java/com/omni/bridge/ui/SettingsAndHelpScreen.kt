@@ -155,7 +155,9 @@ fun SettingsAndHelpScreen(
     onToggleFtpServer: (() -> Unit)? = null,
     onConnectByIp: (String) -> Unit = {},
     onClearSavedDevices: () -> Unit = {},
-    onShutDownApp: () -> Unit = {}
+    onShutDownApp: () -> Unit = {},
+    onShowAllDiscoveryRolesChange: (Boolean) -> Unit = {},
+    onDefaultAccessPermissionsChange: (com.omni.bridge.PeerAccessPermissions) -> Unit = {}
 ) {
     val context = LocalContext.current
     val settingsStore = remember(context) { BridgeSettingsStore(context.applicationContext) }
@@ -230,7 +232,13 @@ fun SettingsAndHelpScreen(
                     onShowDeviceLatencyTelemetryChange = onShowDeviceLatencyTelemetryChange,
                     onAutoSwitchSameWifiChange = onAutoSwitchSameWifiChange,
                     onChatAutoSwitchWifiForFilesChange = onChatAutoSwitchWifiForFilesChange,
-                    onChatAutoDownloadIncomingFilesChange = onChatAutoDownloadIncomingFilesChange
+                    onChatAutoDownloadIncomingFilesChange = onChatAutoDownloadIncomingFilesChange,
+                    topologyMode = uiState.topologyMode,
+                    showAllDiscoveryRoles = uiState.showAllDiscoveryRoles,
+                    defaultAccessPermissions = uiState.defaultAccessPermissions,
+                    onTopologyModeChange = onTopologyModeChange,
+                    onShowAllDiscoveryRolesChange = onShowAllDiscoveryRolesChange,
+                    onDefaultAccessPermissionsChange = onDefaultAccessPermissionsChange
                 )
             }
 

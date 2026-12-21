@@ -231,7 +231,22 @@ fun PrimaryTabDevicesHost(
                 }
             },
             onSetConnectionPriority = { priority -> viewModel.setConnectionPriority(priority) },
-            onOpenTempConnect = { onNavigateToTab(PrimaryTab.STUDIO) }
+            onOpenTempConnect = { onNavigateToTab(PrimaryTab.STUDIO) },
+            onRefreshDevices = { mode ->
+                val scope = if (mode == QrTransportMode.BLUETOOTH) {
+                    PreConnectScope.CONNECT_BLUETOOTH
+                } else {
+                    PreConnectScope.CONNECT_WIFI
+                }
+                viewModel.checkPermissionsOrRun(scope) {
+                    viewModel.refreshNearbyDevices(mode)
+                }
+            },
+            onCancelConnect = { viewModel.cancelActiveConnectAttempt() },
+            onDismissConnectBanner = { viewModel.dismissConnectAttemptBanner() },
+            onToggleShowAllRoles = { enabled -> viewModel.setShowAllDiscoveryRoles(enabled) },
+            onSetDefaultAccessPermissions = { perms -> viewModel.setDefaultAccessPermissions(perms) },
+            onSetPeerAccessPermissions = { peerId, perms -> viewModel.setPeerAccessPermissions(peerId, perms) }
         )
     }
 }

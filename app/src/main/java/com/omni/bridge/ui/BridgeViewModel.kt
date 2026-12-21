@@ -749,6 +749,9 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     fun requestHighBandwidthP2p() { registry.activeRouter()?.requestHighBandwidthLink() }
     fun startBluetoothDiscoveryScan(): Boolean = registry.activeRouter()?.startBtDiscoveryScan() ?: false
     fun startWifiDiscoveryScan(): Boolean = registry.activeRouter()?.startWifiDiscoveryScan() ?: false
+    fun refreshNearbyDevices(mode: QrTransportMode? = null): Boolean = registry.activeRouter()?.refreshNearbyDevices(mode) ?: false
+    fun cancelActiveConnectAttempt() { registry.activeRouter()?.cancelActiveConnectAttempt() }
+    fun dismissConnectAttemptBanner() { registry.activeRouter()?.dismissConnectAttemptBanner() }
     fun stopBluetoothDiscoveryScan() { registry.activeRouter()?.stopBtDiscoveryScan() }
     fun connectSavedOrScannedPeer(device: DiscoveredBtDevice) = filesAndPeerFacade.connectSavedOrScannedPeer(device)
     fun connectSavedOrScannedPeer(peerId: String) = filesAndPeerFacade.connectSavedOrScannedPeer(peerId)
@@ -790,6 +793,9 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
 
     // Settings, Radios & Permissions
     fun setTopologyMode(mode: TopologyMode) = settingsAndAudioFacade.setTopologyMode(mode)
+    fun setShowAllDiscoveryRoles(enabled: Boolean) = settingsAndAudioFacade.setShowAllDiscoveryRoles(enabled)
+    fun setDefaultAccessPermissions(permissions: PeerAccessPermissions) = settingsAndAudioFacade.setDefaultAccessPermissions(permissions)
+    fun setPeerAccessPermissions(deviceId: String, permissions: PeerAccessPermissions) = settingsAndAudioFacade.setPeerAccessPermissions(deviceId, permissions)
     fun setConnectionPriority(p: ConnectionPriority) = settingsAndAudioFacade.setConnectionPriority(p)
     fun setHotspotBand(b: HotspotBand) { _uiState.update { it.copy(selectedHotspotBand = b) } }
     fun setHotspotAutoWakeEnabled(e: Boolean) { settingsStore.setHotspotAutoWakeEnabled(e); _uiState.update { it.copy(hotspotAutoWakeEnabled = e) } }

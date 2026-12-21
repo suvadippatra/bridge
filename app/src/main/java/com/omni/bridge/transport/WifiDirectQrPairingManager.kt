@@ -66,7 +66,9 @@ typealias QrPairingManager = WifiDirectQrPairingManager
  */
 class WifiDirectQrPairingManager(
     context: Context,
-    private val wifiDirectTransport: WifiDirectTransport? = null
+    private val wifiDirectTransport: WifiDirectTransport? = null,
+    private val discoveryArbiter: com.omni.bridge.transport.UnifiedDiscoveryArbiter? = null,
+    private val deviceTlsKeystore: com.omni.bridge.security.DeviceTlsKeystore? = null
 ) {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -146,6 +148,7 @@ class WifiDirectQrPairingManager(
             controlPort = LanDiscoveryAndTcpTransport.TCP_CONTROL_PORT,
             sessionAuthToken = token
         )
+        deviceTlsKeystore?.beginPairingWindow()
         _activeGroupPayload.value = initial
         _isPreparingGroup.value = true
         onPayloadUpdated(initial)
@@ -225,8 +228,10 @@ class WifiDirectQrPairingManager(
     fun joinScannedWifiDirectGroup(
         payload: ControlPacket.QrPairingPayload,
         onGroupJoined: (groupOwnerIp: String, controlPort: Int) -> Unit,
-        onFailed: (String) -> Unit = {}
+        onFailed: (String) -> Unit = {},
+        onProgress: (String) -> Unit = {}
     ) {
+        deviceTlsKeystore?.beginPairingWindow()
         val targetIp = payload.groupOwnerIp.ifBlank { DEFAULT_GROUP_OWNER_IP }
         val targetPort = if (payload.controlPort > 0) payload.controlPort else LanDiscoveryAndTcpTransport.TCP_CONTROL_PORT
         val ssid = payload.wifiDirectSsid.trim()
@@ -235,8 +240,10 @@ class WifiDirectQrPairingManager(
         if (ssid.isBlank() || passphrase.length < 8) {
             val lanFallback = payload.lanIpv4.trim().ifBlank { payload.lastKnownIp?.trim().orEmpty() }
             if (lanFallback.isNotBlank()) {
+                onProgress("Joining over shared Wi-Fi ($lanFallback)")
                 onGroupJoined(lanFallback, targetPort)
             } else if (targetIp.isNotBlank() && targetIp != DEFAULT_GROUP_OWNER_IP) {
+                onProgress("Dialing $targetIp")
                 onGroupJoined(targetIp, targetPort)
             } else {
                 val msg = "Host Wi-Fi Direct group not ready — ask Host to refresh Wi-Fi QR"
@@ -249,6 +256,7 @@ class WifiDirectQrPairingManager(
         val cm = connectivityManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && cm != null) {
             releaseClientWifiDirectCallback()
+            onProgress("Requesting Wi-Fi Direct link ($ssid)")
             val specifier = WifiNetworkSpecifier.Builder().setSsid(ssid).setWpa2Passphrase(passphrase).build()
             val request = NetworkRequest.Builder()
                 .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
@@ -260,26 +268,40 @@ class WifiDirectQrPairingManager(
             val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     activeWifiDirectNetwork = network
+                    discoveryArbiter?.acquireNetworkBindingLease(LEASE_OWNER_QR)
                     if (notified.compareAndSet(false, true)) {
-                        // Allow 450ms for local route + DHCP address assignment on Android 13-15 before dialing TCP
-                        mainHandler.postDelayed({ onGroupJoined(targetIp, targetPort) }, 450L)
+                        onProgress("Waiting for Host control port")
+                        probeTcpReachability(
+                            network = network,
+                            targetIp = targetIp,
+                            targetPort = targetPort,
+                            maxWaitMs = 4_000L
+                        ) { reachable ->
+                            if (reachable) {
+                                mainHandler.post { onGroupJoined(targetIp, targetPort) }
+                            } else {
+                                mainHandler.post {
+                                    onFailed("Connected to Wi-Fi Direct but Host control port ($targetIp:$targetPort) was unreachable")
+                                }
+                            }
+                        }
                     }
                 }
                 override fun onLost(network: Network) {
                     if (activeWifiDirectNetwork == network) activeWifiDirectNetwork = null
-                    runCatching { cm.bindProcessToNetwork(null) }
+                    releaseLeaseOrClearBinding(cm)
                 }
                 override fun onUnavailable() {
                     activeWifiDirectNetwork = null
-                    runCatching { cm.bindProcessToNetwork(null) }
+                    releaseLeaseOrClearBinding(cm)
                     if (notified.compareAndSet(false, true)) {
+                        onProgress("Trying fallback Wi-Fi Direct join")
                         joinViaWifiP2pConfigFallback(ssid, passphrase, targetIp, targetPort, onGroupJoined, onFailed)
                     }
                 }
             }
             clientWifiDirectCallback = callback
             runCatching {
-                // 35s gives the user ample time to tap "Connect" on Android's system Wi-Fi Direct prompt + DHCP
                 cm.requestNetwork(request, callback, 35_000)
             }.onFailure {
                 if (notified.compareAndSet(false, true)) {
@@ -287,7 +309,51 @@ class WifiDirectQrPairingManager(
                 }
             }
         } else {
+            onProgress("Joining Wi-Fi Direct group")
             joinViaWifiP2pConfigFallback(ssid, passphrase, targetIp, targetPort, onGroupJoined, onFailed)
+        }
+    }
+
+    private fun probeTcpReachability(
+        network: Network,
+        targetIp: String,
+        targetPort: Int,
+        maxWaitMs: Long,
+        onDone: (Boolean) -> Unit
+    ) {
+        val executor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "WifiDirectReachabilityProbe").apply { isDaemon = true }
+        }
+        executor.execute {
+            val deadline = System.currentTimeMillis() + maxWaitMs
+            var reachable = false
+            try {
+                while (System.currentTimeMillis() < deadline && activeWifiDirectNetwork === network) {
+                    val socket = java.net.Socket()
+                    try {
+                        runCatching { network.bindSocket(socket) }
+                        socket.connect(java.net.InetSocketAddress(targetIp, targetPort), 350)
+                        reachable = true
+                        break
+                    } catch (_: Exception) {
+                        runCatching { Thread.sleep(200L) }
+                    } finally {
+                        runCatching { socket.close() }
+                    }
+                }
+            } finally {
+                onDone(reachable)
+                executor.shutdown()
+            }
+        }
+    }
+
+    private fun releaseLeaseOrClearBinding(cm: ConnectivityManager?) {
+        val arbiter = discoveryArbiter
+        if (arbiter != null) {
+            arbiter.releaseNetworkBindingLease(LEASE_OWNER_QR, cm)
+        } else {
+            runCatching { cm?.bindProcessToNetwork(null) }
         }
     }
 
@@ -850,7 +916,7 @@ class WifiDirectQrPairingManager(
             clientWifiDirectCallback = null
         }
         activeWifiDirectNetwork = null
-        runCatching { connectivityManager?.bindProcessToNetwork(null) }
+        releaseLeaseOrClearBinding(connectivityManager)
     }
 
     fun cleanup() {
@@ -862,6 +928,7 @@ class WifiDirectQrPairingManager(
         private const val TAG = "WifiDirectQrPairing"
         private const val PREFS_NAME = "omni_bridge_qr_session"
         private const val KEY_SESSION_TOKEN = "session_auth_token"
+        private const val LEASE_OWNER_QR = "wifi_direct_qr"
         const val DEFAULT_GROUP_OWNER_IP = "192.168.49.1"
         private const val SB2_QR_PREFIX = "SB2|"
         const val SB2_TTL_MS = 10 * 60_000L

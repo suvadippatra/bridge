@@ -58,7 +58,8 @@ class BleRoleBeaconAndHandoverManager(
     private val l2capPsmProvider: (() -> Int)? = null,
     private val blindTagSecretProvider: (() -> ByteArray?)? = null,
     private val ownerFinderSecretProvider: (() -> ByteArray?)? = null,
-    private val groupFinderSecretProvider: (() -> ByteArray?)? = null
+    private val groupFinderSecretProvider: (() -> ByteArray?)? = null,
+    private val discoveryArbiter: UnifiedDiscoveryArbiter? = null
 ) {
     private val appContext = context.applicationContext
     private val bluetoothManager: BluetoothManager? =
@@ -125,6 +126,11 @@ class BleRoleBeaconAndHandoverManager(
             override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
                 if (activeAdvertiseCallback !== this) return
                 isAdvertising = true
+                discoveryArbiter?.updateBleAdvertiseHealth(
+                    supported = true,
+                    permissionGranted = true,
+                    error = null
+                )
                 val currentPsm = (l2capPsmProvider?.invoke() ?: 0).coerceIn(0, 65535)
                 if (currentPsm > 0 && currentPsm != lastAdvertisedPsm) {
                     refreshAdvertisingIfActive()
@@ -140,7 +146,20 @@ class BleRoleBeaconAndHandoverManager(
                     hasRetriedWithoutScanResponseName = true
                     Log.d(TAG, "Retrying BLE Role Beacon advertise without scan response device name")
                     startAdvertisingInternal(req, includeScanResponseDeviceName = false)
+                    return
                 }
+                val reason = when (errorCode) {
+                    ADVERTISE_FAILED_TOO_MANY_ADVERTISERS -> "BLE advertiser slot busy"
+                    ADVERTISE_FAILED_FEATURE_UNSUPPORTED -> "BLE advertising unsupported"
+                    ADVERTISE_FAILED_DATA_TOO_LARGE -> "BLE beacon payload too large"
+                    ADVERTISE_FAILED_ALREADY_STARTED -> null
+                    else -> "BLE advertising failed (code $errorCode)"
+                }
+                discoveryArbiter?.updateBleAdvertiseHealth(
+                    supported = errorCode != ADVERTISE_FAILED_FEATURE_UNSUPPORTED,
+                    permissionGranted = hasAdvertisePermission(),
+                    error = reason
+                )
             }
         }
     }
@@ -167,9 +186,28 @@ class BleRoleBeaconAndHandoverManager(
         role: TopologyMode,
         isTablet: Boolean
     ) {
-        if (!hasAdvertisePermission()) return
-        val adapter = bluetoothAdapter ?: return
+        if (!hasAdvertisePermission()) {
+            discoveryArbiter?.updateBleAdvertiseHealth(
+                supported = runCatching { bluetoothAdapter?.bluetoothLeAdvertiser != null }.getOrDefault(false),
+                permissionGranted = false,
+                error = "Allow Bluetooth advertise so nearby phones see you"
+            )
+            return
+        }
+        val adapter = bluetoothAdapter ?: run {
+            discoveryArbiter?.updateBleAdvertiseHealth(supported = false, permissionGranted = true, error = "Bluetooth unavailable")
+            return
+        }
         if (!adapter.isEnabled) return
+        val adv = runCatching { adapter.bluetoothLeAdvertiser }.getOrNull()
+        if (adv == null) {
+            discoveryArbiter?.updateBleAdvertiseHealth(
+                supported = false,
+                permissionGranted = true,
+                error = "Phone lacks BLE advertising — use Wi-Fi or Classic visibility"
+            )
+            return
+        }
         stopAdvertising()
 
         val request = AdvertiseRequest(
@@ -181,6 +219,21 @@ class BleRoleBeaconAndHandoverManager(
         lastAdvertiseRequest = request
         hasRetriedWithoutScanResponseName = false
         startAdvertisingInternal(request, includeScanResponseDeviceName = true)
+    }
+
+    fun pauseAdvertisingForQuickShare() {
+        stopAdvertising()
+    }
+
+    fun resumeAdvertisingAfterQuickShare() {
+        val req = lastAdvertiseRequest ?: return
+        hasRetriedWithoutScanResponseName = false
+        startAdvertisingInternal(req, includeScanResponseDeviceName = true)
+    }
+
+    fun clearAndRestartScan() {
+        stopScanning()
+        startRoleFilteredScan()
     }
 
     fun refreshAdvertisingIfActive() {

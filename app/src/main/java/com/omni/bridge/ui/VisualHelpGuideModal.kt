@@ -284,6 +284,42 @@ private val VISUAL_HELP_ITEMS = listOf(
         summary = "Displays your live link transport (Bluetooth LE, Wi-Fi LAN, or Wi-Fi Direct) and active high-speed data leases. When file browsing or casting stops, Wi-Fi leases release automatically to save battery.",
         howToUse = "Check the pill in the top header bar to see active link speed and lease count",
         sketchType = HelpSketchType.KEEP_ALIVE_PULSE
+    ),
+    VisualHelpItem(
+        id = "refresh_nearby_devices",
+        category = HelpCategory.ROLES,
+        title = "Clean Refresh & Pull-to-Refresh",
+        badge = "Nearby",
+        summary = "Clears stale offline peers and restarts Bluetooth, BLE, Wi-Fi LAN, and Wi-Fi Direct scans from scratch so only live reachable devices appear.",
+        howToUse = "Add a Device -> Nearby Devices -> tap Refresh icon or pull down on My Devices",
+        sketchType = HelpSketchType.ROLES_BRIDGE
+    ),
+    VisualHelpItem(
+        id = "host_receiver_all_roles",
+        category = HelpCategory.ROLES,
+        title = "Both / Host / Receiver & All Roles",
+        badge = "Discovery",
+        summary = "Choose whether this device acts as Both, Host, or Receiver. Toggle All roles to see nearby peers regardless of role so two devices always discover each other.",
+        howToUse = "Nearby Devices or Settings -> Network & Hotspot -> Discovery Role",
+        sketchType = HelpSketchType.ROLES_BRIDGE
+    ),
+    VisualHelpItem(
+        id = "connect_progress_monitor",
+        category = HelpCategory.ROLES,
+        title = "Live Connect Monitor & Cancel",
+        badge = "Pairing",
+        summary = "Shows each live step when connecting or joining Quick Share (Resolving, Joining Link, Connecting, Verifying, Syncing) with instant Cancel and Retry.",
+        howToUse = "Tap Connect or Join -> track progress banner -> Cancel or Retry anytime",
+        sketchType = HelpSketchType.KEEP_ALIVE_PULSE
+    ),
+    VisualHelpItem(
+        id = "per_peer_access_switches",
+        category = HelpCategory.POWER,
+        title = "Calls, Contacts, SMS & Files Access",
+        badge = "Privacy",
+        summary = "Control exactly what each paired or nearby device can access. Disabling a toggle blocks sync packets immediately and returns HTTP 403 for remote file requests.",
+        howToUse = "Nearby Devices, any device card, or Settings -> Default Nearby Access",
+        sketchType = HelpSketchType.BACKPACK_SHIELD
     )
 )
 

@@ -26,6 +26,8 @@ import android.util.Base64
 import com.omni.bridge.security.BlindTagGenerator
 import com.omni.bridge.security.PairingChallengeAuth
 import com.omni.bridge.security.XChaCha20Poly1305Engine
+import com.omni.bridge.transport.CanonicalPeerResolver
+import com.omni.bridge.transport.UnifiedDiscoveryArbiter
 import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.io.InputStreamReader
@@ -101,7 +103,10 @@ class LanDiscoveryAndTcpTransport(
     private val preferredNetworkProvider: ((host: String) -> Network?)? = null,
     private val isPeerPinnedProvider: (String) -> Boolean = { false },
     private val isPeerForgottenProvider: (String) -> Boolean = { false },
-    private val customTcpPort: Int = TCP_CONTROL_PORT
+    private val customTcpPort: Int = TCP_CONTROL_PORT,
+    private val inboundTlsContextProvider: (() -> SSLContext?)? = null,
+    private val discoveryArbiter: UnifiedDiscoveryArbiter? = null,
+    private val showAllDiscoveryRolesProvider: () -> Boolean = { true }
 ) {
     fun getBoundTcpPort(): Int = tcpServerSocket?.localPort?.takeIf { it > 0 } ?: customTcpPort
     private val nsdManager: NsdManager? =
@@ -163,7 +168,8 @@ class LanDiscoveryAndTcpTransport(
         @Volatile var isAuthenticated: Boolean = false,
         @Volatile var pendingChallengeNonceHex: String = "",
         val connectedAtMs: Long = System.currentTimeMillis(),
-        @Volatile var lastActivityAtMs: Long = System.currentTimeMillis()
+        @Volatile var lastActivityAtMs: Long = System.currentTimeMillis(),
+        @Volatile var peerCertFingerprintSha256: String = ""
     ) {
         private val writeLock = Any()
 
@@ -189,14 +195,9 @@ class LanDiscoveryAndTcpTransport(
         hubMode: Boolean = true,
         topologyMode: TopologyMode = if (hubMode) TopologyMode.HOST else TopologyMode.RECEIVER
     ) {
-        val resolvedMode = if (topologyMode == TopologyMode.SIMULTANEOUS) {
-            if (hubMode) TopologyMode.HOST else TopologyMode.RECEIVER
-        } else {
-            topologyMode
-        }
-        val roleChanged = isHubRole != hubMode || localTopologyMode != resolvedMode
+        val roleChanged = isHubRole != hubMode || localTopologyMode != topologyMode
         isHubRole = hubMode
-        localTopologyMode = resolvedMode
+        localTopologyMode = topologyMode
         fastBeaconWindowUntilMs = System.currentTimeMillis() + FAST_BEACON_WINDOW_MS
         if (isRunning) {
             if (tcpAcceptJob?.isActive != true) startTcpServer()
@@ -294,14 +295,9 @@ class LanDiscoveryAndTcpTransport(
     }
 
     fun updateRoleFilter(hubMode: Boolean, topologyMode: TopologyMode) {
-        val resolvedMode = if (topologyMode == TopologyMode.SIMULTANEOUS) {
-            if (hubMode) TopologyMode.HOST else TopologyMode.RECEIVER
-        } else {
-            topologyMode
-        }
-        val roleChanged = isHubRole != hubMode || localTopologyMode != resolvedMode
+        val roleChanged = isHubRole != hubMode || localTopologyMode != topologyMode
         isHubRole = hubMode
-        localTopologyMode = resolvedMode
+        localTopologyMode = topologyMode
         fastBeaconWindowUntilMs = System.currentTimeMillis() + FAST_BEACON_WINDOW_MS
         if (isRunning) {
             if (tcpAcceptJob?.isActive != true) startTcpServer()
@@ -319,10 +315,50 @@ class LanDiscoveryAndTcpTransport(
     }
 
     private fun isRoleCompatible(remoteMode: TopologyMode): Boolean {
+        if (showAllDiscoveryRolesProvider()) return true
         if (localTopologyMode == TopologyMode.SIMULTANEOUS || remoteMode == TopologyMode.SIMULTANEOUS) {
             return true
         }
         return localTopologyMode != remoteMode
+    }
+
+    fun getPeerCertFingerprint(peerIdOrIp: String): String {
+        val clean = peerIdOrIp.trim()
+        if (clean.isEmpty()) return ""
+        val normIp = CanonicalPeerResolver.normalizeClientIp(clean)
+        val conn = activeConnections[clean]
+            ?: activeConnections.values.firstOrNull {
+                it.peerId.equals(clean, ignoreCase = true) ||
+                    (normIp.isNotBlank() && CanonicalPeerResolver.normalizeClientIp(it.remoteIp) == normIp) ||
+                    (normIp.isNotBlank() && it.peerId.startsWith("lan-in-", ignoreCase = true) && it.peerId.contains(normIp))
+            }
+        return conn?.peerCertFingerprintSha256.orEmpty()
+    }
+
+    fun getSoleUnauthenticatedPeerCertFingerprint(): String =
+        activeConnections.values
+            .filter { !it.isAuthenticated && it.peerCertFingerprintSha256.isNotBlank() }
+            .singleOrNull()
+            ?.peerCertFingerprintSha256
+            .orEmpty()
+
+    fun getPeerIdByClientIp(rawClientIp: String): String? {
+        val cleanIp = CanonicalPeerResolver.normalizeClientIp(rawClientIp)
+        if (cleanIp.isEmpty()) return null
+        return activeConnections.values.firstOrNull {
+            it.isAuthenticated && CanonicalPeerResolver.normalizeClientIp(it.remoteIp) == cleanIp
+        }?.peerId
+    }
+
+    fun markPeerAuthenticated(peerId: String) {
+        val clean = peerId.trim()
+        if (clean.isEmpty()) return
+        activeConnections[clean]?.isAuthenticated = true
+        activeConnections.values.forEach { conn ->
+            if (conn.peerId.equals(clean, ignoreCase = true)) {
+                conn.isAuthenticated = true
+            }
+        }
     }
 
     private fun publishDiscoveredLanPeers() {
@@ -347,20 +383,27 @@ class LanDiscoveryAndTcpTransport(
         timeoutMs: Int = 450
     ): Boolean = withContext(Dispatchers.IO) {
         if (host.isBlank() || isLocalAddress(host)) return@withContext false
+        val normHost = CanonicalPeerResolver.normalizeClientIp(host)
         val now = System.currentTimeMillis()
         val existingById = expectedPeerId?.let { activeConnections[it] }
         if (existingById != null) {
-            if (!existingById.socket.isClosed && (now - existingById.lastActivityAtMs) < STALE_SOCKET_IDLE_MS) {
+            if (!existingById.socket.isClosed && existingById.isAuthenticated && (now - existingById.lastActivityAtMs) < STALE_SOCKET_IDLE_MS) {
                 return@withContext true
             }
-            removeConnection(existingById.peerId, expectedConn = existingById)
+            if (existingById.socket.isClosed || (now - existingById.lastActivityAtMs) >= STALE_SOCKET_IDLE_MS) {
+                removeConnection(existingById.peerId, expectedConn = existingById)
+            }
         }
-        val existingByIp = activeConnections.values.firstOrNull { it.remoteIp == host }
+        val existingByIp = activeConnections.values.firstOrNull {
+            CanonicalPeerResolver.normalizeClientIp(it.remoteIp) == normHost
+        }
         if (existingByIp != null) {
-            if (!existingByIp.socket.isClosed && (now - existingByIp.lastActivityAtMs) < STALE_SOCKET_IDLE_MS) {
+            if (!existingByIp.socket.isClosed && existingByIp.isAuthenticated && (now - existingByIp.lastActivityAtMs) < STALE_SOCKET_IDLE_MS) {
                 return@withContext true
             }
-            removeConnection(existingByIp.peerId, expectedConn = existingByIp)
+            if (existingByIp.socket.isClosed || (now - existingByIp.lastActivityAtMs) >= STALE_SOCKET_IDLE_MS) {
+                removeConnection(existingByIp.peerId, expectedConn = existingByIp)
+            }
         }
 
         var rawSocket: Socket? = null
@@ -382,24 +425,37 @@ class LanDiscoveryAndTcpTransport(
             onSocketConnectFailed(targetId, "Invalid or local host address")
             return
         }
+        val normHost = CanonicalPeerResolver.normalizeClientIp(host)
         val now = System.currentTimeMillis()
         val existingById = expectedPeerId?.let { activeConnections[it] }
         if (existingById != null) {
-            if (!existingById.socket.isClosed && (now - existingById.lastActivityAtMs) < STALE_SOCKET_IDLE_MS) {
-                onSocketConnected(existingById.peerId, host)
+            if (!existingById.socket.isClosed && existingById.isAuthenticated && (now - existingById.lastActivityAtMs) < STALE_SOCKET_IDLE_MS) {
+                onSocketConnected(existingById.peerId, normHost)
                 return
             }
-            removeConnection(existingById.peerId, expectedConn = existingById)
+            if (existingById.socket.isClosed || (now - existingById.lastActivityAtMs) >= STALE_SOCKET_IDLE_MS) {
+                removeConnection(existingById.peerId, expectedConn = existingById)
+            }
         }
-        val existingByIp = activeConnections.values.firstOrNull { it.remoteIp == host && !it.socket.isClosed }
+        val existingByIp = activeConnections.values.firstOrNull {
+            CanonicalPeerResolver.normalizeClientIp(it.remoteIp) == normHost && !it.socket.isClosed
+        }
         if (existingByIp != null) {
-            if ((now - existingByIp.lastActivityAtMs) < STALE_SOCKET_IDLE_MS) {
-                onSocketConnected(existingByIp.peerId, host)
+            if (existingByIp.isAuthenticated && (now - existingByIp.lastActivityAtMs) < STALE_SOCKET_IDLE_MS) {
+                onSocketConnected(existingByIp.peerId, normHost)
                 return
             }
-            removeConnection(existingByIp.peerId, expectedConn = existingByIp)
+            if (!existingByIp.isAuthenticated && (now - existingByIp.connectedAtMs) < UNAUTH_PAIRING_TIMEOUT_MS) {
+                onSocketConnected(existingByIp.peerId, normHost)
+                return
+            }
+            if ((now - existingByIp.lastActivityAtMs) >= STALE_SOCKET_IDLE_MS ||
+                (!existingByIp.isAuthenticated && (now - existingByIp.connectedAtMs) >= UNAUTH_PAIRING_TIMEOUT_MS)
+            ) {
+                removeConnection(existingByIp.peerId, expectedConn = existingByIp)
+            }
         }
-        if (!connectingHosts.add(host)) return
+        if (!connectingHosts.add(normHost)) return
 
         scope.launch {
             var rawSocket: Socket? = null
@@ -430,7 +486,7 @@ class LanDiscoveryAndTcpTransport(
                 onSocketConnectFailed(targetId, e.message ?: "TCP connection failed")
             } finally {
                 runCatching { rawSocket?.close() }
-                connectingHosts.remove(host)
+                connectingHosts.remove(normHost)
             }
         }
     }
@@ -511,12 +567,14 @@ class LanDiscoveryAndTcpTransport(
 
     fun sendPacket(targetPeerId: String?, packet: ControlPacket): Boolean {
         val raw = PacketCodec.encodePacket(packet)
+        val isBroadcastEligible = isPairingControlPacket(packet) || packet is ControlPacket.HandshakeHelloPacket
         if (targetPeerId != null) {
             val conn = activeConnections[targetPeerId]
                 ?: activeConnections.values.firstOrNull {
                     it.peerId == targetPeerId || it.remoteIp == targetPeerId.removePrefix("lan-")
                 }
                 ?: return false
+            if (!conn.isAuthenticated && !isBroadcastEligible) return false
             val wireLine = sealLineForWire(raw, conn, packet)
             val sent = conn.sendLine(wireLine)
             if (!sent) removeConnection(conn.peerId, expectedConn = conn)
@@ -525,6 +583,7 @@ class LanDiscoveryAndTcpTransport(
         if (activeConnections.isEmpty()) return false
         var anySent = false
         activeConnections.forEach { (id, conn) ->
+            if (!conn.isAuthenticated && !isBroadcastEligible) return@forEach
             val wireLine = sealLineForWire(raw, conn, packet)
             if (conn.sendLine(wireLine)) {
                 anySent = true
@@ -539,6 +598,7 @@ class LanDiscoveryAndTcpTransport(
 
     fun connectedRemoteIps(): Set<String> =
         activeConnections.values.mapNotNull { conn ->
+            if (!conn.isAuthenticated) return@mapNotNull null
             conn.remoteIp.takeIf { it.isNotBlank() && !it.startsWith("lan-") }
         }.toSet()
 
@@ -564,7 +624,7 @@ class LanDiscoveryAndTcpTransport(
         tcpAcceptJob?.cancel()
         tcpAcceptJob = scope.launch {
             runCatching {
-                val sslCtx = tlsContextProvider?.invoke()
+                val sslCtx = inboundTlsContextProvider?.invoke() ?: tlsContextProvider?.invoke()
                 val server: ServerSocket = if (sslCtx != null) {
                     (sslCtx.serverSocketFactory.createServerSocket() as SSLServerSocket).apply {
                         reuseAddress = true
@@ -588,13 +648,20 @@ class LanDiscoveryAndTcpTransport(
                         runCatching {
                             client.tcpNoDelay = true
                             client.keepAlive = true
+                            var capturedCertFp = ""
                             if (client is SSLSocket) {
                                 client.soTimeout = TLS_HANDSHAKE_TIMEOUT_MS
                                 client.startHandshake()
                                 client.soTimeout = 0
+                                capturedCertFp = extractPeerCertFingerprint(client)
                             }
-                            val remoteIp = client.inetAddress?.hostAddress.orEmpty()
-                            handleConnectedSocket(client, fallbackPeerId = "lan-$remoteIp", isInbound = true)
+                            val remoteIp = CanonicalPeerResolver.normalizeClientIp(client.inetAddress?.hostAddress)
+                            handleConnectedSocket(
+                                socket = client,
+                                fallbackPeerId = "lan-$remoteIp",
+                                isInbound = true,
+                                peerCertFingerprintSha256 = capturedCertFp
+                            )
                         }.onFailure { err ->
                             Log.w(TAG, "Inbound TCP/TLS client failed handshake: ${err.message}")
                             runCatching { client.close() }
@@ -607,8 +674,23 @@ class LanDiscoveryAndTcpTransport(
         }
     }
 
-    private fun handleConnectedSocket(socket: Socket, fallbackPeerId: String, isInbound: Boolean) {
-        val remoteIp = socket.inetAddress?.hostAddress ?: fallbackPeerId
+    private fun extractPeerCertFingerprint(socket: Socket): String {
+        if (socket !is SSLSocket) return ""
+        return runCatching {
+            val leaf = socket.session.peerCertificates.firstOrNull() ?: return@runCatching ""
+            com.omni.bridge.security.DeviceTlsKeystore.sha256Hex(leaf.encoded)
+        }.getOrDefault("")
+    }
+
+    private fun handleConnectedSocket(
+        socket: Socket,
+        fallbackPeerId: String,
+        isInbound: Boolean,
+        peerCertFingerprintSha256: String = ""
+    ) {
+        val remoteIp = CanonicalPeerResolver.normalizeClientIp(socket.inetAddress?.hostAddress)
+            .ifBlank { fallbackPeerId }
+        val resolvedFp = peerCertFingerprintSha256.ifBlank { extractPeerCertFingerprint(socket) }
         // Assign inbound sockets a unique temporary key until HandshakeHelloPacket arrives so that
         // simultaneous cross-connects do not kill each other's outbound socket before rekeyTcpConnection!
         val initialKey = if (isInbound) {
@@ -625,7 +707,8 @@ class LanDiscoveryAndTcpTransport(
             isInbound = isInbound,
             socket = socket,
             writer = writer,
-            readerJob = null
+            readerJob = null,
+            peerCertFingerprintSha256 = resolvedFp
         )
         val displaced = activeConnections.put(initialKey, conn)
         if (displaced != null && displaced !== conn) {
@@ -661,7 +744,12 @@ class LanDiscoveryAndTcpTransport(
         conn.readerJob = readerJob
 
         localHandshakeProvider?.invoke()?.let { hello ->
-            conn.sendLine(PacketCodec.encodePacket(hello))
+            val outgoing = if (!conn.isAuthenticated) {
+                hello.copy(capabilities = hello.capabilities.copy(sessionAuthToken = ""))
+            } else {
+                hello
+            }
+            conn.sendLine(PacketCodec.encodePacket(outgoing))
         }
         val localFp = localCertFingerprintProvider?.invoke().orEmpty()
         if (isInbound && localFp.isNotBlank() && !pairingSecretProvider?.invoke().isNullOrBlank()) {
@@ -688,6 +776,7 @@ class LanDiscoveryAndTcpTransport(
         connRef: PeerTcpConnection
     ): String {
         connRef.lastActivityAtMs = System.currentTimeMillis()
+        val isSealed = line.startsWith(XCHACHA_LINE_PREFIX)
         val decodedLine = openLineFromWire(line)
         if (decodedLine == null) {
             Log.w(TAG, "Dropped tampered or undecryptable XChaCha20 TCP frame from $remoteIp")
@@ -695,6 +784,16 @@ class LanDiscoveryAndTcpTransport(
         }
         val packet = runCatching { PacketCodec.decodePacket(decodedLine) }.getOrNull() ?: return currentKey
         if (packet is ControlPacket.UnknownControlPacket) return currentKey
+        if (!isSealed &&
+            socket !is SSLSocket &&
+            connRef.isAuthenticated &&
+            activeTcpCipherKey32() != null &&
+            !isPairingControlPacket(packet) &&
+            packet !is ControlPacket.HandshakeHelloPacket
+        ) {
+            Log.w(TAG, "Dropped unsealed plaintext TCP frame on authenticated non-TLS socket from $remoteIp")
+            return currentKey
+        }
 
         // Handle cert-bound HMAC-SHA256 SecurityChallenge / SecurityProof packets transparently
         if (packet is ControlPacket.SecurityChallengePacket) {
@@ -726,7 +825,9 @@ class LanDiscoveryAndTcpTransport(
             val localFp = localCertFingerprintProvider?.invoke().orEmpty()
             val secret = pairingSecretProvider?.invoke().orEmpty()
             if (expectedNonce.isNotBlank() && localFp.isNotBlank() && secret.isNotBlank()) {
-                val valid = PairingChallengeAuth.verifyProof(
+                val certMatchesSocket = connRef.peerCertFingerprintSha256.isNotBlank() &&
+                    connRef.peerCertFingerprintSha256.equals(packet.senderCertFingerprintSha256, ignoreCase = true)
+                val valid = certMatchesSocket && PairingChallengeAuth.verifyProof(
                     expectedChallengeHex = expectedNonce,
                     clientCertFingerprint = packet.senderCertFingerprintSha256,
                     serverCertFingerprint = localFp,
@@ -804,6 +905,12 @@ class LanDiscoveryAndTcpTransport(
         } else if (isPairingPacket) {
             // Allow PairRequest / PairChallengeResponse / PairConfirm over live TCP sockets before full auth completes
             if (!pairingPeerId.isNullOrBlank()) {
+                if (socket !is SSLSocket && tlsContextProvider?.invoke() != null && isPeerPinnedProvider(pairingPeerId)) {
+                    Log.w(TAG, "Blocked plaintext TCP pairing downgrade for already-pinned peer $pairingPeerId ($remoteIp)")
+                    runCatching { socket.close() }
+                    removeConnection(currentKey, expectedConn = connRef)
+                    return currentKey
+                }
                 if (isPeerForgottenProvider(pairingPeerId)) {
                     // Explicit QR or manual re-pair clears forgotten state on PairRequest when verified;
                     // allow PairRequest through to TransportRouter so QR token validation can run.
@@ -820,16 +927,9 @@ class LanDiscoveryAndTcpTransport(
                     if (!kept) return updatedKey
                 }
             }
-            if ((packet is ControlPacket.PairConfirmPacket && packet.accepted) ||
-                (packet is ControlPacket.PairChallengeResponsePacket && packet.autoAcceptedSavedPeer)
-            ) {
-                connRef.isAuthenticated = true
-                val promotedId = pairingPeerId ?: updatedKey.takeUnless { it.startsWith("lan-") }
-                if (!promotedId.isNullOrBlank() && remoteIp.isNotBlank() && !remoteIp.startsWith("lan-")) {
-                    onPeerEndpointDiscovered(promotedId, remoteIp, listeningPort, TransportType.LAN_MDNS)
-                }
-                publishDiscoveredLanPeers()
-            } else if (packet is ControlPacket.PairConfirmPacket && !packet.accepted && !connRef.isAuthenticated) {
+            // Keep socket quarantined (!connRef.isAuthenticated) until TransportPairingAndQrCoordinator
+            // verifies session/HMAC/user Accept and explicitly calls markPeerAuthenticated(peerId).
+            if (packet is ControlPacket.PairConfirmPacket && !packet.accepted && !connRef.isAuthenticated) {
                 onPacketReceived(updatedKey, packet, TransportType.LAN_MDNS)
                 runCatching { socket.close() }
                 removeConnection(updatedKey, expectedConn = connRef)
@@ -972,29 +1072,35 @@ class LanDiscoveryAndTcpTransport(
         }
     }
 
-    fun refreshDiscoveryNow() {
+    fun clearAndRescanNow() {
+        val activeIds = activeConnections.keys.toSet()
+        discoveredLanMap.entries.removeIf { !activeIds.contains(it.key) }
+        publishDiscoveredLanPeers()
         fastBeaconWindowUntilMs = System.currentTimeMillis() + FAST_BEACON_WINDOW_MS
         if (isRunning) {
+            stopNsdDiscovery()
+            nsdResolveQueue.clear()
+            isResolvingNsd.set(false)
             if (registrationListener == null) {
                 registerNsdService()
             }
-            if (discoveryListener == null) {
-                startNsdDiscovery()
-            }
+            startNsdDiscovery()
             startUdpBeaconSender()
             scope.launch {
-                repeat(3) { idx ->
-                    if (idx > 0) delay(250L)
+                listOf(0L, 250L, 600L).forEach { waitMs ->
+                    if (waitMs > 0L) delay(waitMs)
                     sendUdpDiscoveryBeaconInternal()
                 }
             }
-            publishDiscoveredLanPeers()
         } else {
             scope.launch {
                 sendUdpDiscoveryBeaconInternal()
             }
         }
+        discoveryArbiter?.markRefreshed()
     }
+
+    fun refreshDiscoveryNow() = clearAndRescanNow()
 
     private fun currentBlindTagHex(): String {
         val secret = blindTagSecretProvider?.invoke()?.takeIf { it.size >= 8 } ?: return ""
@@ -1050,13 +1156,26 @@ class LanDiscoveryAndTcpTransport(
             }
         }
         val listener = object : NsdManager.RegistrationListener {
-            override fun onServiceRegistered(serviceInfo: NsdServiceInfo) = Unit
-            override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) = Unit
+            override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {
+                discoveryArbiter?.updateNsdHealth(healthy = true, error = null)
+            }
+            override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                discoveryArbiter?.updateNsdHealth(
+                    healthy = false,
+                    error = "Wi-Fi NSD advertise failed (code $errorCode); using UDP probe"
+                )
+            }
             override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) = Unit
             override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) = Unit
         }
         registrationListener = listener
         runCatching { manager.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener) }
+            .onFailure { err ->
+                discoveryArbiter?.updateNsdHealth(
+                    healthy = false,
+                    error = "Wi-Fi NSD unavailable: ${err.message ?: "unknown"}"
+                )
+            }
     }
 
     private fun unregisterNsdService() {
@@ -1066,21 +1185,46 @@ class LanDiscoveryAndTcpTransport(
     }
 
     private fun startNsdDiscovery() {
-        val manager = nsdManager ?: return
+        val manager = nsdManager ?: run {
+            discoveryArbiter?.updateNsdHealth(healthy = false, error = "Wi-Fi NSD service unavailable")
+            return
+        }
         val listener = object : NsdManager.DiscoveryListener {
-            override fun onDiscoveryStarted(regType: String) = Unit
+            override fun onDiscoveryStarted(regType: String) {
+                discoveryArbiter?.updateNsdHealth(healthy = true, error = null)
+            }
             override fun onServiceFound(service: NsdServiceInfo) {
                 if (!service.serviceType.contains("_omnisync")) return
                 if (service.serviceName.contains(localDeviceId)) return
                 enqueueNsdResolve(service)
             }
-            override fun onServiceLost(service: NsdServiceInfo) = Unit
+            override fun onServiceLost(service: NsdServiceInfo) {
+                val lostName = service.serviceName.orEmpty()
+                if (lostName.isBlank()) return
+                val removed = discoveredLanMap.entries.removeIf { (deviceId, _) ->
+                    lostName.contains(deviceId, ignoreCase = true)
+                }
+                if (removed) {
+                    publishDiscoveredLanPeers()
+                }
+            }
             override fun onDiscoveryStopped(serviceType: String) = Unit
-            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                discoveryArbiter?.updateNsdHealth(
+                    healthy = false,
+                    error = "Wi-Fi NSD scan failed (code $errorCode); using UDP probe"
+                )
+            }
             override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
         }
         discoveryListener = listener
         runCatching { manager.discoverServices(NSD_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener) }
+            .onFailure { err ->
+                discoveryArbiter?.updateNsdHealth(
+                    healthy = false,
+                    error = "Wi-Fi NSD scan error: ${err.message ?: "unknown"}"
+                )
+            }
     }
 
     private fun enqueueNsdResolve(service: NsdServiceInfo) {
@@ -1301,7 +1445,7 @@ class LanDiscoveryAndTcpTransport(
         private const val STEADY_BEACON_MS = 6_000L
         private const val IDLE_BEACON_MS = 10_000L
         private const val LAN_STALE_PRUNE_INTERVAL_MS = 3_000L
-        private const val LAN_DISCOVERY_STALE_MS = 16_000L
+        private const val LAN_DISCOVERY_STALE_MS = 10_000L
         private const val STALE_SOCKET_IDLE_MS = 12_000L
         private const val SIMULTANEOUS_CONNECT_WINDOW_MS = 5_000L
         private const val XCHACHA_LINE_PREFIX = "XCHACHA1:"

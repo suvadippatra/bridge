@@ -60,6 +60,83 @@ enum class QrTransportMode(val label: String) {
 }
 
 /**
+ * Per-peer feature access switches enforced by both transport handlers and remote HTTP endpoints.
+ */
+@Serializable
+enum class PeerAccessPermission {
+    CALLS,
+    CONTACTS,
+    SMS,
+    FILES
+}
+
+@Serializable
+data class PeerAccessPermissions(
+    val allowCalls: Boolean = true,
+    val allowContacts: Boolean = true,
+    val allowSms: Boolean = true,
+    val allowFiles: Boolean = true
+) {
+    fun isAllowed(permission: PeerAccessPermission): Boolean = when (permission) {
+        PeerAccessPermission.CALLS -> allowCalls
+        PeerAccessPermission.CONTACTS -> allowContacts
+        PeerAccessPermission.SMS -> allowSms
+        PeerAccessPermission.FILES -> allowFiles
+    }
+}
+
+@Serializable
+enum class ConnectSessionKind {
+    PERMANENT_PAIR,
+    QUICK_SHARE
+}
+
+@Serializable
+enum class ConnectAttemptStage(val label: String) {
+    IDLE("Idle"),
+    RESOLVING("Resolving"),
+    JOINING_LINK("Joining link"),
+    CONNECTING("Connecting"),
+    AUTH_VERIFY("Verifying"),
+    SYNCING("Syncing"),
+    CONNECTED("Connected"),
+    FAILED("Failed"),
+    CANCELLED("Cancelled")
+}
+
+@Serializable
+data class ConnectAttemptState(
+    val peerKey: String = "",
+    val peerName: String = "",
+    val transport: TransportType = TransportType.NONE,
+    val sessionKind: ConnectSessionKind = ConnectSessionKind.PERMANENT_PAIR,
+    val stage: ConnectAttemptStage = ConnectAttemptStage.IDLE,
+    val detail: String = "",
+    val errorReason: String? = null,
+    val startedAtMs: Long = 0L,
+    val stageStartedAtMs: Long = 0L
+) {
+    val isActive: Boolean
+        get() = stage == ConnectAttemptStage.RESOLVING ||
+            stage == ConnectAttemptStage.JOINING_LINK ||
+            stage == ConnectAttemptStage.CONNECTING ||
+            stage == ConnectAttemptStage.AUTH_VERIFY ||
+            stage == ConnectAttemptStage.SYNCING
+}
+
+@Serializable
+data class DiscoveryHealthStatus(
+    val bleAdvertiseSupported: Boolean = true,
+    val bleAdvertisePermissionGranted: Boolean = true,
+    val bleAdvertiseError: String? = null,
+    val isBtDiscoverable: Boolean = true,
+    val nsdHealthy: Boolean = true,
+    val nsdError: String? = null,
+    val wifiDirectError: String? = null,
+    val lastRefreshAtMs: Long = 0L
+)
+
+/**
  * Active 6-digit verification handshake session displayed on both initiator and responder devices.
  */
 @Serializable
@@ -296,7 +373,8 @@ data class PeerDeviceState(
     val isWifiConnected: Boolean = false,
     val isMobileDataActive: Boolean = false,
     val isBluetoothActive: Boolean = false,
-    val thermalStatus: ThermalStatusLevel = ThermalStatusLevel.NORMAL
+    val thermalStatus: ThermalStatusLevel = ThermalStatusLevel.NORMAL,
+    val accessPermissions: PeerAccessPermissions? = null
 )
 
 /**
@@ -318,7 +396,13 @@ data class SavedPeerRecord(
     val sessionAuthToken: String = "",
     val topologyMode: TopologyMode = TopologyMode.HOST,
     val trustTier: PeerTrustTier = PeerTrustTier.OWNER_TRUSTED,
-    val groupId: String? = null
+    val groupId: String? = null,
+    val allowCalls: Boolean = true,
+    val allowContacts: Boolean = true,
+    val allowSms: Boolean = true,
+    val allowFiles: Boolean = true,
+    val pairwiseSecretHex: String = "",
+    val knownBleMac: String = ""
 ) {
     val capabilities: PeerCapabilityMatrix
         get() = PeerCapabilityMatrix(
@@ -327,6 +411,13 @@ data class SavedPeerRecord(
             simSlotLabels = simSlotLabels,
             sessionAuthToken = sessionAuthToken
         )
+
+    fun accessPermissions(): PeerAccessPermissions = PeerAccessPermissions(
+        allowCalls = allowCalls,
+        allowContacts = allowContacts,
+        allowSms = allowSms,
+        allowFiles = allowFiles
+    )
 }
 
 @Serializable
@@ -806,7 +897,8 @@ sealed interface ControlPacket {
         val responderNonce: String,
         val verificationCode: String,
         val autoAcceptedSavedPeer: Boolean = false,
-        val sessionAuthToken: String = ""
+        val sessionAuthToken: String = "",
+        val pairwiseSecretHex: String = ""
     ) : ControlPacket
 
     @Serializable
@@ -818,7 +910,8 @@ sealed interface ControlPacket {
         val senderRole: TopologyMode = TopologyMode.HOST,
         val accepted: Boolean,
         val verificationCode: String,
-        val sessionAuthToken: String = ""
+        val sessionAuthToken: String = "",
+        val pairwiseSecretHex: String = ""
     ) : ControlPacket
 
     @Serializable

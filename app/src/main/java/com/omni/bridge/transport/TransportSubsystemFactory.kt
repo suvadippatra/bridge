@@ -223,7 +223,8 @@ internal class TransportSubsystemFactory(
                 }
             },
             l2capPsmProvider = { router.bluetoothTransport.listeningControlL2capPsm },
-            blindTagSecretProvider = { router.resolveActiveGroupMeshKeyInternal() }
+            blindTagSecretProvider = { router.resolveActiveGroupMeshKeyInternal() },
+            discoveryArbiter = router.discoveryArbiter
         )
 
     fun createHotspotWakeController(): HotspotWakeController =
@@ -273,7 +274,15 @@ internal class TransportSubsystemFactory(
             onSocketConnectFailed = { peerIdOrHost, reason ->
                 router.clearConnectingPeerIfMatches(peerIdOrHost)
                 router.removePendingOutboundPairIntentInternal(peerIdOrHost, null, peerIdOrHost)
-                router.refreshHealthInternal("Wi-Fi connection failed ($reason)")
+                val msg = "Wi-Fi connection failed ($reason)"
+                router.setConnectAttemptStage(
+                    targetKey = peerIdOrHost,
+                    stage = ConnectAttemptStage.FAILED,
+                    detail = msg,
+                    errorReason = reason.ifBlank { msg },
+                    transportLabel = "Wi-Fi"
+                )
+                router.refreshHealthInternal(msg)
             },
             localDeviceNameProvider = { router.localDeviceName },
             preferredNetworkProvider = { host ->
@@ -283,11 +292,19 @@ internal class TransportSubsystemFactory(
                 }
             },
             isPeerPinnedProvider = { peerId ->
-                router.deviceTlsKeystore.state.value.pinnedPeers.containsKey(peerId)
+                router.deviceTlsKeystore.state.value.pinnedPeers.keys.any { it.equals(peerId, ignoreCase = true) }
             },
             isPeerForgottenProvider = { peerId ->
                 router.isPeerForgotten(peerId, null)
-            }
+            },
+            inboundTlsContextProvider = {
+                router.deviceTlsKeystore.buildMutualTlsContext(
+                    strictPinningProvider = { !router.deviceTlsKeystore.isPairingWindowActive() },
+                    allowUnpinnedPreAuthInbound = true
+                )
+            },
+            discoveryArbiter = router.discoveryArbiter,
+            showAllDiscoveryRolesProvider = { router.settingsStore.showAllDiscoveryRoles.value }
         )
 
     fun createWifiDirectTransport(): WifiDirectTransport =
@@ -316,7 +333,8 @@ internal class TransportSubsystemFactory(
             },
             onPeersUpdated = { devices ->
                 router.refreshHealthInternal("Wi-Fi Direct peers: ${devices.size}")
-            }
+            },
+            discoveryArbiter = router.discoveryArbiter
         )
 
     fun createBluetoothTransport(): BluetoothRfcommTransport =
@@ -380,7 +398,15 @@ internal class TransportSubsystemFactory(
                 if (router.isScanningActive) {
                     router.bleRoleBeaconManager.startRoleFilteredScan()
                 }
-                router.refreshHealthInternal("Bluetooth connection failed ($reason)")
+                val msg = "Bluetooth connection failed ($reason)"
+                router.setConnectAttemptStage(
+                    targetKey = macAddress,
+                    stage = ConnectAttemptStage.FAILED,
+                    detail = reason.ifBlank { msg },
+                    errorReason = reason.ifBlank { msg },
+                    transportLabel = "Bluetooth"
+                )
+                router.refreshHealthInternal(msg)
             },
             onClassicPeerDiscovered = { classicDev ->
                 val qrTargetId = router.pendingQrBtTargetDeviceId
@@ -401,8 +427,18 @@ internal class TransportSubsystemFactory(
                         router.connectBtDevice(dialMac, l2capPsmOverride = psmOverride)
                     }
                 }
+            },
+            onConnectStageChanged = { macAddress, detail ->
+                router.setConnectAttemptStage(
+                    targetKey = macAddress,
+                    stage = ConnectAttemptStage.CONNECTING,
+                    detail = detail,
+                    transportLabel = "Bluetooth"
+                )
             }
-        )
+        ).apply {
+            isPeerForgottenProvider = { peerIdOrMac -> router.isPeerForgotten(peerIdOrMac, peerIdOrMac) }
+        }
 
     fun createIdlePowerController(): IdlePowerStateController =
         IdlePowerStateController(
@@ -520,7 +556,9 @@ internal class TransportSubsystemFactory(
                 }
             },
             wifiDirectTransport = router.wifiDirectTransport,
-            qrPairingManager = router.qrPairingManager
+            qrPairingManager = router.qrPairingManager,
+            discoveryArbiter = router.discoveryArbiter,
+            canonicalPeerResolver = router.canonicalPeerResolver
         )
 
     fun createHeadphoneController(): HeadphoneMultipointController =
@@ -554,9 +592,30 @@ internal class TransportSubsystemFactory(
             },
             onSendPacket = { pkt ->
                 val candidatePeerId = router.personalDataSyncManager.state.value.activePeerId.takeIf { it.isNotBlank() }
-                val liveTargetPeerId = candidatePeerId?.takeIf { router.peerMap.containsKey(it) }
-                    ?: candidatePeerId
-                router.sendPacket(pkt, targetDeviceId = liveTargetPeerId)
+                val requiredPerm = when (pkt) {
+                    is ControlPacket.ContactsSyncPacket, is ControlPacket.RemoteContactMutationCommand -> PeerAccessPermission.CONTACTS
+                    is ControlPacket.CallHistorySyncPacket, is ControlPacket.RemoteCallLogDeleteCommand -> PeerAccessPermission.CALLS
+                    is ControlPacket.SmsSyncPacket, is ControlPacket.SendSmsCommand -> PeerAccessPermission.SMS
+                    else -> null
+                }
+                if (requiredPerm != null) {
+                    if (candidatePeerId != null) {
+                        if (!router.isPermissionAllowedForPeer(candidatePeerId, requiredPerm)) {
+                            false
+                        } else {
+                            router.sendPacket(pkt, targetDeviceId = candidatePeerId)
+                        }
+                    } else {
+                        val targets = router.peerMap.keys.filter { router.isPermissionAllowedForPeer(it, requiredPerm) }
+                        if (targets.isEmpty()) {
+                            false
+                        } else {
+                            targets.any { router.sendPacket(pkt, targetDeviceId = it) }
+                        }
+                    }
+                } else {
+                    router.sendPacket(pkt, targetDeviceId = candidatePeerId)
+                }
             }
         )
 
@@ -564,7 +623,16 @@ internal class TransportSubsystemFactory(
         CallerIdAndTelecomBridge(
             context = context,
             headphoneController = router.headphoneController,
-            onSendPacket = { router.sendPacket(it) },
+            onSendPacket = { pkt ->
+                val targets = router.peerMap.keys.filter { router.isPermissionAllowedForPeer(it, PeerAccessPermission.CALLS) }
+                if (router.peerMap.isNotEmpty() && targets.isEmpty()) {
+                    false
+                } else if (targets.size < router.peerMap.size) {
+                    targets.any { router.sendPacket(pkt, targetDeviceId = it) }
+                } else {
+                    router.sendPacket(pkt)
+                }
+            },
             onCallEnded = { router.personalDataSyncManager.onCallEnded() },
             onHostIncomingCallHook = { packet ->
                 val hasActiveAccessory = router.voiceAnnouncementEngine.isHostAudioAccessoryConnected(
@@ -617,9 +685,23 @@ internal class TransportSubsystemFactory(
             tlsContextProvider = { router.deviceTlsKeystore.buildMutualTlsContext() },
             tlsSocketFactoryProvider = { router.deviceTlsKeystore.buildMutualTlsContext()?.socketFactory },
             tempStreamGrantValidator = { token -> router.tempNearbyEngine.isValidTempStreamGrant(token) },
+            peerIdByIpProvider = { normalizedIp ->
+                router.lanTransport.getPeerIdByClientIp(normalizedIp)
+                    ?: router.peerMap.values.firstOrNull {
+                        it.connectionLifecycleState == ConnectionLifecycleState.CONNECTED &&
+                            it.ipAddress?.let { ip -> CanonicalPeerResolver.normalizeClientIp(ip) } == normalizedIp
+                    }?.deviceId
+                    ?: router.canonicalPeerResolver.resolveCanonicalId(ipAddress = normalizedIp)
+            },
+            isFilesAllowedForPeer = { peerId ->
+                router.isPermissionAllowedForPeer(peerId, PeerAccessPermission.FILES)
+            },
             onRemoteStoragePermissionNeeded = { peerHost, remotePath ->
-                val targetPeerId = router.peerMap.values.firstOrNull { it.ipAddress == peerHost }?.deviceId
-                    ?: router.peerMap.keys.firstOrNull()
+                val normHost = CanonicalPeerResolver.normalizeClientIp(peerHost)
+                val targetPeerId = router.peerMap.values.firstOrNull {
+                    it.connectionLifecycleState == ConnectionLifecycleState.CONNECTED &&
+                        it.ipAddress?.let { ip -> CanonicalPeerResolver.normalizeClientIp(ip) } == normHost
+                }?.deviceId
                 if (!targetPeerId.isNullOrBlank()) {
                     router.remoteActionCoordinator.sendSilentActionRequest(
                         peerId = targetPeerId,
@@ -641,10 +723,14 @@ internal class TransportSubsystemFactory(
                 router.activityLogStore.log(ActivityLogCategory.FILES, title, detail, isError = isErr)
             }
             peerTokenResolver = { targetIp ->
-                router.peerMap.values.firstOrNull { it.ipAddress == targetIp }?.capabilities?.sessionAuthToken?.takeIf { it.isNotBlank() }
-                    ?: router.settingsStore.savedPeers.value.firstOrNull { it.lastIp == targetIp }?.sessionAuthToken?.takeIf { it.isNotBlank() }
-                    ?: router.peerMap.values.firstOrNull { it.capabilities.sessionAuthToken.isNotBlank() }?.capabilities?.sessionAuthToken
-                    ?: router.settingsStore.savedPeers.value.firstOrNull { it.sessionAuthToken.isNotBlank() }?.sessionAuthToken
+                val normTargetIp = CanonicalPeerResolver.normalizeClientIp(targetIp)
+                router.settingsStore.savedPeers.value.firstOrNull {
+                    it.lastIp?.let { ip -> CanonicalPeerResolver.normalizeClientIp(ip) } == normTargetIp
+                }?.sessionAuthToken?.takeIf { it.isNotBlank() }
+                    ?: router.peerMap.values.firstOrNull {
+                        it.connectionLifecycleState == ConnectionLifecycleState.CONNECTED &&
+                            it.ipAddress?.let { ip -> CanonicalPeerResolver.normalizeClientIp(ip) } == normTargetIp
+                    }?.capabilities?.sessionAuthToken?.takeIf { it.isNotBlank() }
             }
         }
 

@@ -345,7 +345,10 @@ class BridgeFixesRegressionTest {
             assertTrue(received.any { it is ControlPacket.HandshakeHelloPacket })
             assertTrue(received.any { it is ControlPacket.PairRequestPacket })
             assertTrue(received.any { it is ControlPacket.PairConfirmPacket && it.accepted })
-            assertTrue(discoveredEndpoints.contains("receiver-new-1"))
+            assertFalse(
+                "Unauthenticated peer must not trigger onPeerEndpointDiscovered before auth",
+                discoveredEndpoints.contains("receiver-new-1")
+            )
 
             // 2. Unauthenticated socket sending non-pairing sensitive packet must be blocked immediately
             val blockedReceivedCountBefore = received.count { it is ControlPacket.RemoteInputCommandPacket }

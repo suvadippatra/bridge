@@ -186,5 +186,9 @@ data class BridgeUiState(
     val activeSpeakingSmsMessageId: Long? = null,
     val deviceChatHub: DeviceChatHubUiState = DeviceChatHubUiState(),
     val pendingRemoteActionRequest: IncomingRemoteActionRequest? = null,
-    val studioScannerState: UnifiedStudioScannerState = UnifiedStudioScannerState()
+    val studioScannerState: UnifiedStudioScannerState = UnifiedStudioScannerState(),
+    val connectAttempt: com.omni.bridge.ConnectAttemptState? = null,
+    val discoveryHealth: com.omni.bridge.DiscoveryHealthStatus = com.omni.bridge.DiscoveryHealthStatus(),
+    val showAllDiscoveryRoles: Boolean = true,
+    val defaultAccessPermissions: com.omni.bridge.PeerAccessPermissions = com.omni.bridge.PeerAccessPermissions()
 )

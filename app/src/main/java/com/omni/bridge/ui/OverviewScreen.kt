@@ -69,7 +69,16 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import com.omni.bridge.PeerAccessPermission
+import com.omni.bridge.PeerAccessPermissions
+import com.omni.bridge.QrTransportMode
+import com.omni.bridge.ui.modals.ConnectAttemptProgressBanner
+import com.omni.bridge.ui.modals.PeerAccessToggleChips
+import kotlinx.coroutines.delay
+import androidx.compose.runtime.LaunchedEffect
 import com.omni.bridge.BtConnectionStatus
+import com.omni.bridge.ConnectAttemptStage
 import com.omni.bridge.ConnectionLifecycleState
 import com.omni.bridge.DiscoveredBtDevice
 import com.omni.bridge.PeerDeviceState
@@ -143,9 +152,24 @@ fun OverviewScreen(
         onTriggerHotspotWake()
     },
     onSetConnectionPriority: (com.omni.bridge.data.ConnectionPriority) -> Unit = {},
-    onOpenTempConnect: (() -> Unit)? = null
+    onOpenTempConnect: (() -> Unit)? = null,
+    onRefreshDevices: (QrTransportMode?) -> Unit = { mode ->
+        if (mode == QrTransportMode.BLUETOOTH) onTriggerPeerScan() else onTriggerWifiScan()
+    },
+    onCancelConnect: () -> Unit = {},
+    onDismissConnectBanner: () -> Unit = {},
+    onToggleShowAllRoles: (Boolean) -> Unit = {},
+    onSetDefaultAccessPermissions: (PeerAccessPermissions) -> Unit = {},
+    onSetPeerAccessPermissions: (String, PeerAccessPermissions) -> Unit = { _, _ -> }
 ) {
     var showAddDeviceSheet by remember { mutableStateOf(false) }
+    var isPullRefreshing by remember { mutableStateOf(false) }
+    LaunchedEffect(isPullRefreshing) {
+        if (isPullRefreshing) {
+            delay(1_100L)
+            isPullRefreshing = false
+        }
+    }
     var showActivityLog by remember { mutableStateOf(false) }
     var sheetTargetDevice by remember { mutableStateOf<MergedPeerDevice?>(null) }
     var renameDraft by remember { mutableStateOf("") }
@@ -216,18 +240,26 @@ fun OverviewScreen(
         else -> ConnectionLifecycleState.IDLE
     }
 
-    Box(
-        modifier = Modifier.fillMaxSize(),
-        contentAlignment = Alignment.TopCenter
+    PullToRefreshBox(
+        isRefreshing = isPullRefreshing,
+        onRefresh = {
+            isPullRefreshing = true
+            onRefreshDevices(null)
+        },
+        modifier = Modifier.fillMaxSize()
     ) {
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .widthIn(max = 680.dp)
-                .testTag("overview_screen_list"),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+        Box(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.TopCenter
         ) {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .widthIn(max = 680.dp)
+                    .testTag("overview_screen_list"),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
             // Clean Pixel-style Header Row with relocated "+ Add a Device" pill button + Active Verification Banner
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -327,72 +359,100 @@ fun OverviewScreen(
                             onRequestBtDiscoverable = onRequestBtDiscoverable,
                             connectionPriority = uiState.connectionPriority,
                             onSelectConnectionPriority = onSetConnectionPriority,
-                            onOpenTempConnect = onOpenTempConnect
+                            onOpenTempConnect = onOpenTempConnect,
+                            showAllDiscoveryRoles = uiState.showAllDiscoveryRoles,
+                            discoveryHealth = uiState.discoveryHealth,
+                            connectAttempt = uiState.connectAttempt,
+                            onToggleShowAllRoles = onToggleShowAllRoles,
+                            onRefreshDevices = onRefreshDevices,
+                            onCancelConnect = onCancelConnect,
+                            onDismissConnectBanner = onDismissConnectBanner,
+                            defaultAccessPermissions = uiState.defaultAccessPermissions,
+                            onToggleDefaultAccess = { perm, enabled ->
+                                val cur = uiState.defaultAccessPermissions
+                                val updated = when (perm) {
+                                    PeerAccessPermission.CALLS -> cur.copy(allowCalls = enabled)
+                                    PeerAccessPermission.CONTACTS -> cur.copy(allowContacts = enabled)
+                                    PeerAccessPermission.SMS -> cur.copy(allowSms = enabled)
+                                    PeerAccessPermission.FILES -> cur.copy(allowFiles = enabled)
+                                }
+                                onSetDefaultAccessPermissions(updated)
+                            }
                         )
                     }
 
                     val health = uiState.transportHealth
                     if (!showAddDeviceSheet) {
-                        val note = health.lastWatchdogNote
-                        val lowerNote = note.lowercase()
-                        val isFailureNote = connectedPeers.isEmpty() && (
-                            lowerNote.contains("failed") ||
-                                lowerNote.contains("not found") ||
-                                lowerNote.contains("not visible") ||
-                                lowerNote.contains("timed out") ||
-                                lowerNote.contains("no address")
+                        val hasTypedAttempt = uiState.connectAttempt != null && uiState.connectAttempt.stage != ConnectAttemptStage.IDLE
+                        if (hasTypedAttempt) {
+                            ConnectAttemptProgressBanner(
+                                attempt = uiState.connectAttempt,
+                                onCancel = onCancelConnect,
+                                onDismiss = onDismissConnectBanner,
+                                onRetry = { showAddDeviceSheet = true }
                             )
-                        val isActiveProgress = uiState.isConnectingPeerId != null
-                        if ((isActiveProgress || isFailureNote) && dismissedNoteText != note) {
-                            Surface(
-                                shape = RoundedCornerShape(16.dp),
-                                color = if (isFailureNote) {
-                                    MaterialTheme.colorScheme.errorContainer
-                                } else {
-                                    MaterialTheme.colorScheme.secondaryContainer
-                                },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("overview_live_connection_status_pill")
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        } else {
+                            val note = health.lastWatchdogNote
+                            val lowerNote = note.lowercase()
+                            val isFailureNote = connectedPeers.isEmpty() && (
+                                lowerNote.contains("failed") ||
+                                    lowerNote.contains("not found") ||
+                                    lowerNote.contains("not visible") ||
+                                    lowerNote.contains("timed out") ||
+                                    lowerNote.contains("no address")
+                                )
+                            val isActiveProgress = uiState.isConnectingPeerId != null
+                            if ((isActiveProgress || isFailureNote) && dismissedNoteText != note) {
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = if (isFailureNote) {
+                                        MaterialTheme.colorScheme.errorContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.secondaryContainer
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("overview_live_connection_status_pill")
                                 ) {
-                                    if (!isFailureNote) {
-                                        androidx.compose.material3.CircularProgressIndicator(
-                                            modifier = Modifier.size(14.dp),
-                                            strokeWidth = 2.dp,
-                                            color = MaterialTheme.colorScheme.onSecondaryContainer
-                                        )
-                                    }
-                                    Text(
-                                        text = note.ifBlank { "Connecting to peer..." },
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = if (isFailureNote) {
-                                            MaterialTheme.colorScheme.onErrorContainer
-                                        } else {
-                                            MaterialTheme.colorScheme.onSecondaryContainer
-                                        },
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    IconButton(
-                                        onClick = { dismissedNoteText = note },
-                                        modifier = Modifier.size(26.dp)
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Close,
-                                            contentDescription = "Dismiss connection notice",
-                                            tint = if (isFailureNote) {
+                                        if (!isFailureNote) {
+                                            androidx.compose.material3.CircularProgressIndicator(
+                                                modifier = Modifier.size(14.dp),
+                                                strokeWidth = 2.dp,
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                                            )
+                                        }
+                                        Text(
+                                            text = note.ifBlank { "Connecting to peer..." },
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = if (isFailureNote) {
                                                 MaterialTheme.colorScheme.onErrorContainer
                                             } else {
                                                 MaterialTheme.colorScheme.onSecondaryContainer
                                             },
-                                            modifier = Modifier.size(15.dp)
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
                                         )
+                                        IconButton(
+                                            onClick = { dismissedNoteText = note },
+                                            modifier = Modifier.size(48.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Close,
+                                                contentDescription = "Dismiss connection notice",
+                                                tint = if (isFailureNote) {
+                                                    MaterialTheme.colorScheme.onErrorContainer
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSecondaryContainer
+                                                },
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -535,8 +595,21 @@ fun OverviewScreen(
                         }
 
                         connectedMergedDevices.forEach { item ->
+                            val perms = item.savedPeer?.accessPermissions()
+                                ?: item.livePeer?.accessPermissions
+                                ?: uiState.defaultAccessPermissions
                             MergedPeerDeviceCard(
                                 item = item,
+                                permissions = perms,
+                                onTogglePermission = { perm, enabled ->
+                                    val updated = when (perm) {
+                                        PeerAccessPermission.CALLS -> perms.copy(allowCalls = enabled)
+                                        PeerAccessPermission.CONTACTS -> perms.copy(allowContacts = enabled)
+                                        PeerAccessPermission.SMS -> perms.copy(allowSms = enabled)
+                                        PeerAccessPermission.FILES -> perms.copy(allowFiles = enabled)
+                                    }
+                                    onSetPeerAccessPermissions(item.deviceId, updated)
+                                },
                                 onTapOpenWorkspace = {
                                     onOpenDeviceWorkspace(item.deviceId)
                                 },
@@ -573,8 +646,20 @@ fun OverviewScreen(
                         )
 
                         savedOfflineDevices.forEach { item ->
+                            val perms = item.savedPeer?.accessPermissions()
+                                ?: uiState.defaultAccessPermissions
                             MergedPeerDeviceCard(
                                 item = item,
+                                permissions = perms,
+                                onTogglePermission = { perm, enabled ->
+                                    val updated = when (perm) {
+                                        PeerAccessPermission.CALLS -> perms.copy(allowCalls = enabled)
+                                        PeerAccessPermission.CONTACTS -> perms.copy(allowContacts = enabled)
+                                        PeerAccessPermission.SMS -> perms.copy(allowSms = enabled)
+                                        PeerAccessPermission.FILES -> perms.copy(allowFiles = enabled)
+                                    }
+                                    onSetPeerAccessPermissions(item.deviceId, updated)
+                                },
                                 onTapOpenWorkspace = {
                                     onOpenDeviceWorkspace(item.deviceId)
                                 },
@@ -736,6 +821,7 @@ fun OverviewScreen(
             }
         }
     }
+    }
 
     val pendingPairingSession = uiState.transportHealth.pendingPairingSession
     if (pendingPairingSession != null) {
@@ -884,6 +970,23 @@ fun OverviewScreen(
                         Text("Rename Device", maxLines = 1, softWrap = false)
                     }
 
+                    val sheetPerms = uiState.savedPeers.firstOrNull { it.deviceId == activeSheetDevice.deviceId }?.accessPermissions()
+                        ?: activeSheetDevice.livePeer?.accessPermissions
+                        ?: uiState.defaultAccessPermissions
+                    PeerAccessToggleChips(
+                        permissions = sheetPerms,
+                        onToggle = { perm, enabled ->
+                            val updated = when (perm) {
+                                PeerAccessPermission.CALLS -> sheetPerms.copy(allowCalls = enabled)
+                                PeerAccessPermission.CONTACTS -> sheetPerms.copy(allowContacts = enabled)
+                                PeerAccessPermission.SMS -> sheetPerms.copy(allowSms = enabled)
+                                PeerAccessPermission.FILES -> sheetPerms.copy(allowFiles = enabled)
+                            }
+                            onSetPeerAccessPermissions(activeSheetDevice.deviceId, updated)
+                        },
+                        testTagPrefix = "sheet_access_${activeSheetDevice.deviceId}"
+                    )
+
                     if (activeSheetDevice.livePeer != null) {
                         val currentTransport = activeSheetDevice.livePeer.activeTransport
                         Surface(
@@ -1018,6 +1121,8 @@ fun OverviewScreen(
 @Composable
 private fun MergedPeerDeviceCard(
     item: MergedPeerDevice,
+    permissions: PeerAccessPermissions,
+    onTogglePermission: (PeerAccessPermission, Boolean) -> Unit,
     onTapOpenWorkspace: () -> Unit,
     onLongPressManage: () -> Unit,
     onReconnectSavedPeer: () -> Unit = {}
@@ -1258,6 +1363,12 @@ private fun MergedPeerDeviceCard(
                     }
                 }
             }
+
+            PeerAccessToggleChips(
+                permissions = permissions,
+                onToggle = onTogglePermission,
+                testTagPrefix = "peer_access_${item.deviceId}"
+            )
         }
     }
 }

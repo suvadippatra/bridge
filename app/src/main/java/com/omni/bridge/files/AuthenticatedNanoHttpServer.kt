@@ -60,7 +60,9 @@ class AuthenticatedNanoHttpServer(
     },
     private val tlsContextProvider: (() -> SSLContext?)? = null,
     private val onAutoStopped: () -> Unit = {},
-    private val tempStreamGrantValidator: (String?) -> Boolean = { false }
+    private val tempStreamGrantValidator: (String?) -> Boolean = { false },
+    private val peerIdByIpProvider: (String) -> String? = { null },
+    private val isFilesAllowedForPeer: (String) -> Boolean = { true }
 ) : NanoHTTPD(hostname, port) {
 
     private val mediaStoreEngine = OmniMediaStoreIndexEngine(appContext)
@@ -150,8 +152,16 @@ class AuthenticatedNanoHttpServer(
         buildDropCookieHeader(token = token, isTlsActive = isTlsActive)
 
     private fun isQuickDropAuthorized(session: IHTTPSession): Boolean {
+        val remoteIp = session.remoteIpAddress?.trim().orEmpty().ifBlank { "unknown" }
+        if (checkDropLockoutRemainingSec(remoteIp) > 0L) return false
         val candidate = extractQuickDropKeyOrPin(session) ?: return false
-        return quickDropAuthValidator(candidate)
+        val valid = quickDropAuthValidator(candidate)
+        if (!valid) {
+            recordFailedDropAuth(remoteIp)
+        } else {
+            failedDropAuthByIp.remove(remoteIp)
+        }
+        return valid
     }
 
     private fun isTempStreamAuthorized(session: IHTTPSession): Boolean {
@@ -196,18 +206,26 @@ class AuthenticatedNanoHttpServer(
         } else if (session.method == Method.GET && uri == "/api/resource") {
             if (!isAuthorized(session)) {
                 newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "403 Forbidden: Unauthorized")
+            } else if (!isFilesAccessAllowedForSession(session)) {
+                filesAccessDeniedResponse()
             } else {
                 val sealedId = qp("id")
                 trackTransfer { handleSealedResource(session, sealedId) }
             }
         } else if (session.method == Method.GET && uri == "/api/proxy-uri") {
-            if (!isAuthorized(session) && !isTempStreamAuthorized(session)) {
+            val tempOk = isTempStreamAuthorized(session)
+            val authOk = isAuthorized(session)
+            if (!authOk && !tempOk) {
                 newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "403 Forbidden: Unauthorized")
+            } else if (!tempOk && !isFilesAccessAllowedForSession(session)) {
+                filesAccessDeniedResponse()
             } else {
                 trackTransfer { handleSealedProxyUriRequest(session, qp("id")) }
             }
         } else if (!isAuthorized(session)) {
             newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "403 Forbidden: Unauthorized")
+        } else if (!isFilesAccessAllowedForSession(session)) {
+            filesAccessDeniedResponse()
         } else {
             when {
                 session.method == Method.GET && uri == "/api/list" -> handleList(qp("path"), qp("bucket"))
@@ -665,8 +683,26 @@ class AuthenticatedNanoHttpServer(
     private fun isLoopbackIp(ip: String): Boolean =
         ip == "127.0.0.1" || ip == "::1" || ip == "localhost" || ip.startsWith("127.")
 
+    private fun normalizeIp(raw: String): String =
+        com.omni.bridge.transport.CanonicalPeerResolver.normalizeClientIp(raw)
+
+    private fun isFilesAccessAllowedForSession(session: IHTTPSession): Boolean {
+        val rawIp = session.remoteIpAddress?.trim().orEmpty()
+        val normalizedIp = normalizeIp(rawIp)
+        if (isLoopbackIp(normalizedIp)) return true
+        val peerId = peerIdByIpProvider(normalizedIp) ?: return false
+        return isFilesAllowedForPeer(peerId)
+    }
+
+    private fun filesAccessDeniedResponse(): Response =
+        newFixedLengthResponse(
+            Response.Status.FORBIDDEN,
+            "application/json",
+            """{"error":"files_access_disabled"}"""
+        )
+
     private fun isAuthorized(session: IHTTPSession): Boolean {
-        val clientIp = session.remoteIpAddress?.trim().orEmpty()
+        val clientIp = normalizeIp(session.remoteIpAddress?.trim().orEmpty())
         if (clientIp.isEmpty()) return false
         val expectedToken = sessionTokenProvider()?.trim()
         val reqToken = session.headers["x-bridge-token"]?.trim()
@@ -678,7 +714,7 @@ class AuthenticatedNanoHttpServer(
         )
         if (!tokenMatches) return false
 
-        val authorizedIps = authorizedPeerIpsProvider()
+        val authorizedIps = authorizedPeerIpsProvider().map { normalizeIp(it) }.toSet()
         if (authorizedIps.isEmpty()) return false
         return clientIp in authorizedIps || isLoopbackIp(clientIp)
     }
@@ -813,7 +849,7 @@ class AuthenticatedNanoHttpServer(
         if (file != null && file.exists() && file.isFile && file.canRead()) {
             val mime = RemoteFileAndStreamServer.guessMimeType(file.name)
             return newFixedLengthResponse(Response.Status.OK, mime, FileInputStream(file), file.length()).apply {
-                addHeader("Content-Disposition", "attachment; filename=\"${file.name}\"")
+                addHeader("Content-Disposition", "attachment; filename=\"${sanitizeHeaderFilename(file.name)}\"")
                 addHeader("Accept-Ranges", "bytes")
             }
         }
@@ -837,7 +873,7 @@ class AuthenticatedNanoHttpServer(
             newChunkedResponse(Response.Status.OK, mediaItem.mimeType, stream)
         }
         return response.apply {
-            addHeader("Content-Disposition", "attachment; filename=\"${mediaItem.displayName}\"")
+            addHeader("Content-Disposition", "attachment; filename=\"${sanitizeHeaderFilename(mediaItem.displayName)}\"")
             addHeader("Accept-Ranges", "bytes")
         }
     }
@@ -1052,35 +1088,52 @@ class AuthenticatedNanoHttpServer(
 
         val contentType = session.headers["content-type"].orEmpty()
         val outFile = File(defaultDestDir, safeName)
+        val existedBeforeResume = resumeOffset > 0L && outFile.exists()
+        val maxWritableBytes = (availableBytes - safetyReserveBytes).coerceAtLeast(0L)
         var bytesWritten = 0L
         val sha256Digest = MessageDigest.getInstance("SHA-256")
 
         try {
             if (contentType.startsWith("multipart/form-data", ignoreCase = true)) {
+                if (contentLength > 0L && contentLength > maxWritableBytes) {
+                    onInsufficientStorageError(safeName, contentLength, availableBytes)
+                    return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, MIME_PLAINTEXT, "INSUFFICIENT_STORAGE: Receiver storage full")
+                }
                 val tempFiles = HashMap<String, String>()
                 session.parseBody(tempFiles)
                 val firstPart = tempFiles.entries.firstOrNull()
                     ?: return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Empty payload")
                 val partFile = File(firstPart.value)
-                if (partFile.length() + safetyReserveBytes > availableBytes) {
-                    onInsufficientStorageError(safeName, partFile.length(), availableBytes)
-                    return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, MIME_PLAINTEXT, "INSUFFICIENT_STORAGE: Receiver storage full")
-                }
-                partFile.inputStream().use { input ->
-                    FileOutputStream(outFile).use { output ->
-                        val buffer = ByteArray(RemoteFileAndStreamServer.IO_BUFFER_BYTES)
-                        while (true) {
-                            val n = input.read(buffer)
-                            if (n <= 0) break
-                            sha256Digest.update(buffer, 0, n)
-                            output.write(buffer, 0, n)
-                            bytesWritten += n
+                try {
+                    if (partFile.length() + safetyReserveBytes > availableBytes) {
+                        onInsufficientStorageError(safeName, partFile.length(), availableBytes)
+                        return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, MIME_PLAINTEXT, "INSUFFICIENT_STORAGE: Receiver storage full")
+                    }
+                    partFile.inputStream().use { input ->
+                        FileOutputStream(outFile).use { output ->
+                            val buffer = ByteArray(RemoteFileAndStreamServer.IO_BUFFER_BYTES)
+                            while (true) {
+                                val n = input.read(buffer)
+                                if (n <= 0) break
+                                sha256Digest.update(buffer, 0, n)
+                                output.write(buffer, 0, n)
+                                bytesWritten += n
+                            }
                         }
                     }
+                } finally {
+                    runCatching { partFile.delete() }
                 }
             } else {
+                if (resumeOffset > 0L && (!outFile.exists() || outFile.length() < resumeOffset)) {
+                    return newFixedLengthResponse(
+                        Response.Status.BAD_REQUEST,
+                        MIME_PLAINTEXT,
+                        "INVALID_RESUME_OFFSET: Target file does not contain requested resume offset"
+                    )
+                }
                 RandomAccessFile(outFile, "rw").use { raf ->
-                    if (resumeOffset > 0L && outFile.exists() && outFile.length() >= resumeOffset) {
+                    if (resumeOffset > 0L) {
                         raf.seek(0L)
                         val prefixBuf = ByteArray(RemoteFileAndStreamServer.IO_BUFFER_BYTES)
                         var prefixRemaining = resumeOffset
@@ -1102,10 +1155,16 @@ class AuthenticatedNanoHttpServer(
                         val maxToRead = if (remaining > 0L) minOf(buffer.size.toLong(), remaining).toInt() else buffer.size
                         val n = session.inputStream.read(buffer, 0, maxToRead)
                         if (n <= 0) break
+                        if (contentLength <= 0L && (bytesWritten + n) > maxWritableBytes) {
+                            throw IOException("ENOSPC: Upload exceeded available storage reserve")
+                        }
                         sha256Digest.update(buffer, 0, n)
                         raf.write(buffer, 0, n)
                         bytesWritten += n
                         if (remaining > 0L) remaining -= n
+                    }
+                    if (resumeOffset > 0L) {
+                        raf.setLength(resumeOffset + bytesWritten)
                     }
                 }
             }
@@ -1139,7 +1198,9 @@ class AuthenticatedNanoHttpServer(
                 computedSha256Hex.toByteArray(StandardCharsets.UTF_8)
             )
             if (!matches) {
-                runCatching { outFile.delete() }
+                if (!existedBeforeResume) {
+                    runCatching { outFile.delete() }
+                }
                 return newFixedLengthResponse(
                     Response.Status.BAD_REQUEST,
                     MIME_PLAINTEXT,

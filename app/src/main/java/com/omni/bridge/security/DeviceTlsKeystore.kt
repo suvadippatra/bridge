@@ -109,7 +109,10 @@ class DeviceTlsKeystore(
     }
 
     fun beginPairingWindow(durationMs: Long = DEFAULT_PAIRING_WINDOW_MS) {
-        pairingWindowExpiresAtMs = System.currentTimeMillis() + durationMs.coerceAtLeast(0L)
+        val candidateExpiry = System.currentTimeMillis() + durationMs.coerceAtLeast(0L)
+        if (candidateExpiry > pairingWindowExpiresAtMs) {
+            pairingWindowExpiresAtMs = candidateExpiry
+        }
     }
 
     fun endPairingWindow() {
@@ -128,15 +131,27 @@ class DeviceTlsKeystore(
      * Builds a mutual TLS `SSLContext` directly backed by the non-exportable AndroidKeyStore
      * private key via [AndroidKeyStoreKeyManager], paired with [PinnedDeviceTrustManager].
      *
-     * Outside active QR/SPAKE2 pairing windows, [strictPinning] defaults to `true`.
+     * Outside active pairing windows, [strictPinningProvider] evaluates dynamically on each
+     * handshake so long-lived server sockets never get stuck with a stale boolean snapshot.
+     * When [allowUnpinnedPreAuthInbound] is true, unpinned valid self-signed peers may complete
+     * TLS ONLY into the transport's quarantined pre-auth state (pairing packets only) — pinned
+     * peer fingerprint mismatches are still rejected unconditionally as MITM attempts.
      */
     fun buildMutualTlsContext(
         expectedPeerId: String? = null,
-        strictPinning: Boolean = !isPairingWindowActive()
+        strictPinning: Boolean? = null,
+        strictPinningProvider: (() -> Boolean)? = null,
+        allowUnpinnedPreAuthInbound: Boolean = false
     ): SSLContext? {
         ensureIdentityReady()
         val cert = cachedCert ?: return null
         val priv = cachedPrivateKey ?: return null
+        val effectiveStrictProvider: () -> Boolean = strictPinningProvider
+            ?: if (strictPinning != null) {
+                { strictPinning }
+            } else {
+                { !isPairingWindowActive() }
+            }
         return runCatching {
             val km = AndroidKeyStoreKeyManager(
                 alias = KEY_ALIAS,
@@ -146,7 +161,9 @@ class DeviceTlsKeystore(
             val tm = PinnedDeviceTrustManager(
                 keystore = this,
                 expectedPeerId = expectedPeerId?.trim()?.takeIf { it.isNotEmpty() },
-                strictPinning = strictPinning
+                strictPinning = strictPinning ?: !isPairingWindowActive(),
+                strictPinningProvider = effectiveStrictProvider,
+                allowUnpinnedPreAuthInbound = allowUnpinnedPreAuthInbound
             )
             SSLContext.getInstance("TLS").apply {
                 init(arrayOf(km), arrayOf(tm), SecureRandom())
@@ -168,11 +185,12 @@ class DeviceTlsKeystore(
         val cleanFp = observedFingerprintSha256.trim().lowercase(Locale.US)
         if (cleanId.isEmpty() || cleanFp.length < 16) return false
 
-        val existing = pinnedMap[cleanId]
-        if (existing != null) {
+        val existingKey = findPinnedKey(cleanId)
+        val existing = existingKey?.let { pinnedMap[it] }
+        if (existing != null && existingKey != null) {
             if (existing.certFingerprintSha256.equals(cleanFp, ignoreCase = true)) {
                 if (securityVersion > existing.securityVersion) {
-                    pinnedMap[cleanId] = existing.copy(securityVersion = securityVersion)
+                    pinnedMap[existingKey] = existing.copy(securityVersion = securityVersion)
                     persistPinnedRecords()
                     publishState()
                 }
@@ -180,7 +198,7 @@ class DeviceTlsKeystore(
             }
             _state.update {
                 it.copy(
-                    mitmAlertPeerId = cleanId,
+                    mitmAlertPeerId = existingKey,
                     mitmAlertPeerName = peerName.ifBlank { existing.peerName },
                     mitmAlertExpectedFp = existing.certFingerprintSha256,
                     mitmAlertObservedFp = cleanFp
@@ -202,8 +220,15 @@ class DeviceTlsKeystore(
         return true
     }
 
+    private fun findPinnedKey(peerId: String): String? {
+        val cleanId = peerId.trim()
+        if (cleanId.isEmpty()) return null
+        if (pinnedMap.containsKey(cleanId)) return cleanId
+        return pinnedMap.keys.firstOrNull { it.equals(cleanId, ignoreCase = true) }
+    }
+
     fun getPeerSecurityVersion(peerId: String): Int {
-        pinnedMap[peerId]?.let { return it.securityVersion }
+        findPinnedKey(peerId)?.let { pinnedMap[it] }?.let { return it.securityVersion }
         return peerSecurityVersionProvider?.invoke(peerId) ?: SECURITY_VERSION_V2
     }
 
@@ -211,35 +236,41 @@ class DeviceTlsKeystore(
         getPeerSecurityVersion(peerId) == SECURITY_VERSION_LEGACY_V1
 
     fun setPeerSecurityVersion(peerId: String, securityVersion: Int) {
-        val current = pinnedMap[peerId] ?: return
+        val key = findPinnedKey(peerId) ?: return
+        val current = pinnedMap[key] ?: return
         if (current.securityVersion != securityVersion) {
-            pinnedMap[peerId] = current.copy(securityVersion = securityVersion)
+            pinnedMap[key] = current.copy(securityVersion = securityVersion)
             persistPinnedRecords()
             publishState()
         }
     }
 
     fun markPeerManuallyVerified(peerId: String, verified: Boolean) {
-        val current = pinnedMap[peerId] ?: return
-        pinnedMap[peerId] = current.copy(isManuallyVerified = verified)
+        val key = findPinnedKey(peerId) ?: return
+        val current = pinnedMap[key] ?: return
+        pinnedMap[key] = current.copy(isManuallyVerified = verified)
         persistPinnedRecords()
         publishState()
     }
 
     fun acceptChangedPeerKey(peerId: String, peerName: String, newFingerprintSha256: String) {
+        val cleanId = peerId.trim()
+        val cleanFp = newFingerprintSha256.trim().lowercase(Locale.US)
+        if (cleanId.isEmpty() || cleanFp.length < 16) return
+        val targetKey = findPinnedKey(cleanId) ?: cleanId
         val record = PinnedPeerSecurityRecord(
-            peerId = peerId,
-            peerName = peerName.ifBlank { peerId },
-            certFingerprintSha256 = newFingerprintSha256.trim().lowercase(Locale.US),
+            peerId = targetKey,
+            peerName = peerName.ifBlank { targetKey },
+            certFingerprintSha256 = cleanFp,
             isManuallyVerified = false
         )
-        pinnedMap[peerId] = record
+        pinnedMap[targetKey] = record
         persistPinnedRecords()
         _state.update {
             it.copy(
                 pinnedPeers = pinnedMap.toMap(),
-                mitmAlertPeerId = if (it.mitmAlertPeerId == peerId) null else it.mitmAlertPeerId,
-                mitmAlertPeerName = if (it.mitmAlertPeerId == peerId) null else it.mitmAlertPeerName
+                mitmAlertPeerId = if (it.mitmAlertPeerId?.equals(cleanId, ignoreCase = true) == true) null else it.mitmAlertPeerId,
+                mitmAlertPeerName = if (it.mitmAlertPeerId?.equals(cleanId, ignoreCase = true) == true) null else it.mitmAlertPeerName
             )
         }
     }
@@ -255,7 +286,7 @@ class DeviceTlsKeystore(
         }
     }
 
-    fun getPinnedRecord(peerId: String): PinnedPeerSecurityRecord? = pinnedMap[peerId]
+    fun getPinnedRecord(peerId: String): PinnedPeerSecurityRecord? = findPinnedKey(peerId)?.let { pinnedMap[it] }
 
     fun removePinnedPeer(peerId: String) {
         val cleanId = peerId.trim()
@@ -508,19 +539,21 @@ class DeviceTlsKeystore(
     class PinnedDeviceTrustManager(
         private val keystore: DeviceTlsKeystore,
         private val expectedPeerId: String? = null,
-        private val strictPinning: Boolean = true
+        private val strictPinning: Boolean = true,
+        private val strictPinningProvider: (() -> Boolean)? = null,
+        private val allowUnpinnedPreAuthInbound: Boolean = false
     ) : X509TrustManager {
         override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
-            verifyLeaf(chain)
+            verifyLeaf(chain, isClientAuth = true)
         }
 
         override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
-            verifyLeaf(chain)
+            verifyLeaf(chain, isClientAuth = false)
         }
 
         override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
 
-        private fun verifyLeaf(chain: Array<out X509Certificate>?) {
+        private fun verifyLeaf(chain: Array<out X509Certificate>?, isClientAuth: Boolean) {
             val leaf = chain?.firstOrNull()
                 ?: throw CertificateException("Empty peer certificate chain")
 
@@ -557,6 +590,7 @@ class DeviceTlsKeystore(
             val fp = sha256Hex(leaf.encoded)
             val extractedCn = extractCommonName(leaf)
             val pinnedPeers = keystore.state.value.pinnedPeers
+            val effectiveStrict = strictPinningProvider?.invoke() ?: strictPinning
 
             // 3. Expected peer ID pinning check (strongest binding)
             if (!expectedPeerId.isNullOrBlank()) {
@@ -569,7 +603,7 @@ class DeviceTlsKeystore(
                     return
                 }
                 val isLegacyV1 = keystore.peerSecurityVersionProvider?.invoke(expectedPeerId) == SECURITY_VERSION_LEGACY_V1
-                if (strictPinning && !isLegacyV1) {
+                if (effectiveStrict && !isLegacyV1) {
                     throw CertificateException("Untrusted unpinned peer $expectedPeerId")
                 }
                 val pinVersion = if (isLegacyV1) {
@@ -606,11 +640,17 @@ class DeviceTlsKeystore(
                 throw CertificateException("MITM certificate key change detected for ${pinnedByIdentity.peerId}")
             }
 
-            if (strictPinning) {
+            // Allow unpinned inbound peers ONLY into quarantined pre-auth state (pairing packets only).
+            // Do NOT pin here — TransportPairingAndQrCoordinator pins after user Accept or valid HMAC.
+            if (isClientAuth && allowUnpinnedPreAuthInbound) {
+                return
+            }
+
+            if (effectiveStrict) {
                 throw CertificateException("Unpinned peer certificate rejected: ${fp.take(16)}")
             }
 
-            // 5. TOFU-pin valid peer with unique device CN on first connection
+            // 5. TOFU-pin valid peer with unique device CN on first connection inside active pairing window
             if (extractedCn.isNotBlank() && !extractedCn.equals(LEGACY_GENERIC_CN, ignoreCase = true)) {
                 keystore.verifyOrPinPeerFingerprint(extractedCn, extractedCn, fp)
             }

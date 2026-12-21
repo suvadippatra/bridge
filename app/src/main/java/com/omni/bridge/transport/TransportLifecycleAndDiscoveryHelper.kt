@@ -197,45 +197,53 @@ internal class TransportLifecycleAndDiscoveryHelper(
     }
 
     fun setRole(hubMode: Boolean) {
-        val effectiveRole = if (hubMode) TopologyMode.HOST else TopologyMode.RECEIVER
+        val discoveryRole = router.settingsStore.resolveDiscoveryRoleFilter()
         val preferBtOnly = router.settingsStore.connectionPriority.value == ConnectionPriority.BLUETOOTH_LOW_POWER
         router.scope.launch(Dispatchers.IO) {
             if (!preferBtOnly) {
                 if (router.lanTransport.isRunning) {
-                    router.lanTransport.updateRoleFilter(hubMode, effectiveRole)
+                    router.lanTransport.updateRoleFilter(hubMode, discoveryRole)
                 } else {
-                    router.lanTransport.start(hubMode, effectiveRole)
+                    router.lanTransport.start(hubMode, discoveryRole)
                 }
                 router.wifiDirectTransport.start()
-                router.wifiDirectTransport.registerDnsSdRoleService(router.localDeviceId, router.localDeviceName, effectiveRole)
+                router.wifiDirectTransport.registerDnsSdRoleService(router.localDeviceId, router.localDeviceName, discoveryRole)
             } else {
                 router.wifiDirectTransport.stop()
                 if (router.lanTransport.isRunning) {
-                    router.lanTransport.updateRoleFilter(hubMode, effectiveRole)
+                    router.lanTransport.updateRoleFilter(hubMode, discoveryRole)
                 }
             }
             if (router.bluetoothTransport.isBluetoothEnabled()) {
                 router.bleRoleBeaconManager.startAdvertisingRole(
                     localDeviceId = router.localDeviceId,
                     localDeviceName = router.localDeviceName,
-                    role = effectiveRole,
+                    role = discoveryRole,
                     isTablet = router.settingsStore.deviceFormFactor.value == DeviceFormFactor.TABLET
                 )
             }
         }
         router.healthAndPowerHelper.invalidateCapabilitiesCache()
         router._health.value = router._health.value.copy(isHubRole = hubMode)
-        router.refreshHealthInternal(if (hubMode) "Switched to Host role" else "Switched to Receiver role")
+        router.refreshHealthInternal("Discovery role: ${discoveryRole.label}")
     }
 
     fun connectLanPeer(peer: DiscoveredLanPeer) {
         router.clearPeerForgotten(peer.deviceId)
         router.clearDormantStoppedPeer(peer.deviceId)
-        router._connectingPeerId.value = peer.deviceId.ifBlank { peer.host }
-        router.scheduleConnectingPeerWatchdogInternal(peer.deviceId.ifBlank { peer.host })
+        val targetKey = peer.deviceId.ifBlank { peer.host }
+        router._connectingPeerId.value = targetKey
+        router.setConnectAttemptStage(
+            targetKey = targetKey,
+            stage = ConnectAttemptStage.CONNECTING,
+            detail = "Connecting over Wi-Fi (${peer.host})",
+            targetName = peer.deviceName,
+            transportLabel = "Wi-Fi"
+        )
+        router.scheduleConnectingPeerWatchdogInternal(targetKey, timeoutMs = 25_000L)
         router.scope.launch(Dispatchers.IO) {
             if (!router.lanTransport.isRunning) {
-                router.lanTransport.start(router._health.value.isHubRole, router.settingsStore.topologyMode.value)
+                router.lanTransport.start(router._health.value.isHubRole, router.settingsStore.resolveDiscoveryRoleFilter())
             }
             router.ensureFileServerStarted()
             router.lanTransport.connectToHost(peer.host, peer.tcpPort, expectedPeerId = peer.deviceId)
@@ -332,27 +340,25 @@ internal class TransportLifecycleAndDiscoveryHelper(
 
     fun startBtDiscoveryScan(forceActiveClassicInquiry: Boolean = false): Boolean {
         router.isScanningActive = true
-        val effectiveRole = if (router._health.value.isHubRole) TopologyMode.HOST else TopologyMode.RECEIVER
+        val discoveryRole = router.settingsStore.resolveDiscoveryRoleFilter()
         router.scope.launch(Dispatchers.IO) {
             router.bluetoothTransport.start()
             router.bleRoleBeaconManager.startAdvertisingRole(
                 localDeviceId = router.localDeviceId,
                 localDeviceName = router.localDeviceName,
-                role = effectiveRole,
+                role = discoveryRole,
                 isTablet = router.settingsStore.deviceFormFactor.value == DeviceFormFactor.TABLET
             )
             router.bleRoleBeaconManager.startRoleFilteredScan()
-            val started = router.bluetoothTransport.startDiscoveryScan()
+            val started = if (forceActiveClassicInquiry) {
+                router.bluetoothTransport.clearAndRescanDiscovery(forceClassicInquiry = true)
+            } else {
+                router.bluetoothTransport.startDiscoveryScan()
+            }
+            router.discoveryArbiter.markRefreshed()
             router.refreshHealthInternal(
-                if (started) {
-                    if (effectiveRole == TopologyMode.HOST) {
-                        "Host advertising & scanning nearby Bluetooth Receivers..."
-                    } else {
-                        "Searching nearby Bluetooth Hosts..."
-                    }
-                } else {
-                    "BLE discovery scan active"
-                }
+                if (started) "Searching nearby Bluetooth devices (${discoveryRole.label})..."
+                else "BLE discovery scan active (${discoveryRole.label})"
             )
         }
         return true
@@ -363,21 +369,56 @@ internal class TransportLifecycleAndDiscoveryHelper(
         if (router.pendingOutboundPairIntents.isEmpty()) {
             router._connectingPeerId.value = null
         }
-        val effectiveRole = if (router._health.value.isHubRole) TopologyMode.HOST else TopologyMode.RECEIVER
+        val discoveryRole = router.settingsStore.resolveDiscoveryRoleFilter()
         router.scope.launch(Dispatchers.IO) {
             if (!router.lanTransport.isRunning) {
-                router.lanTransport.start(router._health.value.isHubRole, effectiveRole)
+                router.lanTransport.start(router._health.value.isHubRole, discoveryRole)
             } else {
-                router.lanTransport.updateRoleFilter(router._health.value.isHubRole, effectiveRole)
+                router.lanTransport.updateRoleFilter(router._health.value.isHubRole, discoveryRole)
             }
             router.ensureFileServerStarted()
-            router.lanTransport.refreshDiscoveryNow()
+            router.lanTransport.clearAndRescanNow()
             router.wifiDirectTransport.start()
-            router.wifiDirectTransport.registerDnsSdRoleService(router.localDeviceId, router.localDeviceName, effectiveRole)
-            router.wifiDirectTransport.discoverPeers()
-            router.refreshHealthInternal("Searching Wi-Fi & Wi-Fi Direct for Bridge peers...")
+            router.wifiDirectTransport.registerDnsSdRoleService(router.localDeviceId, router.localDeviceName, discoveryRole)
+            router.wifiDirectTransport.clearAndDiscoverPeers()
+            router.discoveryArbiter.markRefreshed()
+            router.refreshHealthInternal("Refreshing Wi-Fi & Wi-Fi Direct devices...")
         }
         return true
+    }
+
+    fun refreshNearbyDevices(mode: QrTransportMode? = null): Boolean {
+        return when (mode) {
+            QrTransportMode.BLUETOOTH -> startBtDiscoveryScan(forceActiveClassicInquiry = true)
+            QrTransportMode.WIFI -> startWifiDiscoveryScan()
+            null -> {
+                startBtDiscoveryScan(forceActiveClassicInquiry = true)
+                startWifiDiscoveryScan()
+                router.tempNearbyEngine.clearAndRefreshDiscovery()
+                true
+            }
+        }
+    }
+
+    fun cancelActiveConnectAttempt() {
+        val current = router._connectAttempt.value
+        val target = router._connectingPeerId.value ?: current?.peerKey
+        router.bluetoothTransport.cancelConnectAttempt(target)
+        router.qrPairingManager.releaseClientWifiDirectCallback()
+        if (current == null || current.sessionKind == ConnectSessionKind.QUICK_SHARE) {
+            router.tempNearbyEngine.leaveGuestSession()
+        }
+        router.removePendingOutboundPairIntentInternal(target, target, target)
+        router._connectingPeerId.value = null
+        router.activePendingPairing = null
+        if (current != null) {
+            router._connectAttempt.value = current.copy(
+                stage = ConnectAttemptStage.CANCELLED,
+                detail = "Cancelled",
+                errorReason = null
+            )
+        }
+        router.refreshHealthInternal("Connection attempt cancelled")
     }
 
     fun stopBtDiscoveryScan() {
@@ -398,7 +439,14 @@ internal class TransportLifecycleAndDiscoveryHelper(
         if (normalized.isNotBlank()) {
             if (router._connectingPeerId.value == null) {
                 router._connectingPeerId.value = normalized
-                router.scheduleConnectingPeerWatchdogInternal(normalized)
+                router.setConnectAttemptStage(
+                    targetKey = normalized,
+                    stage = ConnectAttemptStage.CONNECTING,
+                    detail = "Dialing Bluetooth...",
+                    targetName = router.settingsStore.findSavedPeerByIdOrMac(null, normalized)?.customName ?: normalized,
+                    transportLabel = "Bluetooth"
+                )
+                router.scheduleConnectingPeerWatchdogInternal(normalized, timeoutMs = 30_000L)
             }
             if (!router.pendingOutboundPairIntents.containsKey(normalized)) {
                 val saved = router.settingsStore.findSavedPeerByIdOrMac(null, normalized)
@@ -548,8 +596,8 @@ internal class TransportLifecycleAndDiscoveryHelper(
     }
 
     fun connectToWifiP2pPeer(deviceAddress: String, groupOwnerIntent: Int) {
-        val effectiveRole = if (router._health.value.isHubRole) TopologyMode.HOST else TopologyMode.RECEIVER
-        if (!router.lanTransport.isRunning) router.lanTransport.start(router._health.value.isHubRole, effectiveRole)
+        val discoveryRole = router.settingsStore.resolveDiscoveryRoleFilter()
+        if (!router.lanTransport.isRunning) router.lanTransport.start(router._health.value.isHubRole, discoveryRole)
         router.wifiDirectTransport.start()
         router.wifiDirectTransport.connectToWifiP2pPeer(deviceAddress, groupOwnerIntent)
     }
@@ -557,7 +605,14 @@ internal class TransportLifecycleAndDiscoveryHelper(
     fun initiateWifiDirectPairing(peer: WifiDirectPeerInfo) {
         val targetId = peer.peerDeviceId.ifBlank { peer.deviceAddress }
         router._connectingPeerId.value = targetId
-        router.scheduleConnectingPeerWatchdogInternal(targetId, timeoutMs = 28_000L)
+        router.setConnectAttemptStage(
+            targetKey = targetId,
+            stage = ConnectAttemptStage.JOINING_LINK,
+            detail = "Connecting Wi-Fi Direct to ${peer.deviceName}",
+            targetName = peer.deviceName,
+            transportLabel = "Wi-Fi Direct"
+        )
+        router.scheduleConnectingPeerWatchdogInternal(targetId, timeoutMs = 35_000L)
         val saved = router.settingsStore.getSavedPeer(targetId)
         val sessionId = "p2p-pair-${System.currentTimeMillis()}"
         val initiatorNonce = WifiDirectQrPairingManager.generateSessionAuthToken(8)

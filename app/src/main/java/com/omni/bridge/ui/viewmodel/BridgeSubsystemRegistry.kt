@@ -330,6 +330,10 @@ class BridgeSubsystemRegistry(
             }
         }
         launch { router.connectingPeerId.collect { id -> uiState.update { it.copy(isConnectingPeerId = id) } } }
+        launch { router.connectAttempt.collect { attempt -> uiState.update { it.copy(connectAttempt = attempt) } } }
+        launch { router.discoveryHealth.collect { dh -> uiState.update { it.copy(discoveryHealth = dh) } } }
+        launch { router.settingsStore.showAllDiscoveryRoles.collect { all -> uiState.update { it.copy(showAllDiscoveryRoles = all) } } }
+        launch { router.settingsStore.defaultAccessPermissions.collect { perms -> uiState.update { it.copy(defaultAccessPermissions = perms) } } }
         launch { router.health.collect { h -> uiState.update { it.copy(transportHealth = h, isBridgeServiceActive = h.isStarted) } } }
         launch { router.packets.collect { pkt -> onHandleIncomingPacket(pkt) } }
         launch { router.personalDataSyncManager.state.collect { p -> uiState.update { it.copy(personalData = p) } } }

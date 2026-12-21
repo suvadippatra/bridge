@@ -21,6 +21,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -48,10 +49,12 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.omni.bridge.ConnectAttemptState
 import com.omni.bridge.R
 import com.omni.bridge.transport.DiscoveredTempBroadcast
 import com.omni.bridge.transport.TempBroadcastKind
 import com.omni.bridge.transport.TempNearbyUiState
+import com.omni.bridge.ui.modals.ConnectAttemptProgressBanner
 
 /**
  * Compact battery-safe opt-in Nearby Temp Broadcast & Receive pill bar.
@@ -67,6 +70,10 @@ fun TempNearbyControlStrip(
     onJoinBroadcast: (DiscoveredTempBroadcast, String) -> String?,
     onLeaveGuestSession: () -> Unit,
     filterKinds: Set<TempBroadcastKind>? = null,
+    connectAttempt: ConnectAttemptState? = null,
+    onRefresh: (() -> Unit)? = null,
+    onCancelConnect: () -> Unit = onLeaveGuestSession,
+    onDismissConnectBanner: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var showSetupDialog by remember { mutableStateOf(false) }
@@ -196,7 +203,33 @@ fun TempNearbyControlStrip(
                     )
                 }
             }
+            if (onRefresh != null && state.isReceiving) {
+                IconButton(
+                    onClick = onRefresh,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("temp_nearby_refresh_button")
+                ) {
+                    if (state.isJoiningDirectGroup) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = "Refresh nearby broadcasts"
+                        )
+                    }
+                }
+            }
         }
+
+        ConnectAttemptProgressBanner(
+            attempt = connectAttempt,
+            onCancel = onCancelConnect,
+            onDismiss = onDismissConnectBanner
+        )
 
         // Active Temp Guest Session pill
         val guest = state.activeGuestSession
@@ -470,7 +503,7 @@ private fun TempBroadcastSetupDialog(
                                         Text(kind.label, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                                     }
                                 },
-                                modifier = Modifier.weight(1f).height(44.dp)
+                                modifier = Modifier.weight(1f).height(48.dp)
                             )
                         }
                     }
@@ -487,7 +520,7 @@ private fun TempBroadcastSetupDialog(
                                         Text(kind.label, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                                     }
                                 },
-                                modifier = Modifier.weight(1f).height(44.dp)
+                                modifier = Modifier.weight(1f).height(48.dp)
                             )
                         }
                     }
@@ -499,7 +532,7 @@ private fun TempBroadcastSetupDialog(
                                 Text(TempBroadcastKind.CAST_STREAM.label, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                             }
                         },
-                        modifier = Modifier.fillMaxWidth().height(44.dp)
+                        modifier = Modifier.fillMaxWidth().height(48.dp)
                     )
                 }
 

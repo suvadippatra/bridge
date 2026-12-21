@@ -111,6 +111,31 @@ class BridgeSettingsAndAudioFacade(
         uiState.update { it.copy(topologyMode = mode, isHubRole = isHub) }
     }
 
+    fun setShowAllDiscoveryRoles(enabled: Boolean) {
+        val router = registry.activeRouter()
+        if (router != null) {
+            router.setShowAllDiscoveryRoles(enabled)
+        } else {
+            settingsStore.setShowAllDiscoveryRoles(enabled)
+        }
+        uiState.update { it.copy(showAllDiscoveryRoles = enabled) }
+    }
+
+    fun setDefaultAccessPermissions(permissions: com.omni.bridge.PeerAccessPermissions) {
+        settingsStore.setDefaultAccessPermissions(permissions)
+        uiState.update { it.copy(defaultAccessPermissions = permissions) }
+    }
+
+    fun setPeerAccessPermissions(deviceId: String, permissions: com.omni.bridge.PeerAccessPermissions) {
+        val router = registry.activeRouter()
+        if (router != null) {
+            router.setPeerAccessPermissions(deviceId, permissions)
+        } else {
+            settingsStore.updatePeerAccessPermissions(deviceId, permissions)
+        }
+        uiState.update { it.copy(savedPeers = settingsStore.savedPeers.value) }
+    }
+
     fun setConnectionPriority(priority: ConnectionPriority) {
         settingsStore.setConnectionPriority(priority)
         uiState.update { it.copy(connectionPriority = priority) }

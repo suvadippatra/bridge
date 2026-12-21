@@ -276,6 +276,8 @@ fun PrimaryTabSettingsHost(
             }
         },
         onClearSavedDevices = { viewModel.clearAllSavedDevices() },
-        onShutDownApp = { viewModel.shutDownAppCompletely() }
+        onShutDownApp = { viewModel.shutDownAppCompletely() },
+        onShowAllDiscoveryRolesChange = { enabled -> viewModel.setShowAllDiscoveryRoles(enabled) },
+        onDefaultAccessPermissionsChange = { perms -> viewModel.setDefaultAccessPermissions(perms) }
     )
 }

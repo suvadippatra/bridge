@@ -38,6 +38,9 @@ import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLContext
 
@@ -74,7 +77,9 @@ class RemoteScreenWebSocketServer(
 
     private val authenticatedClients = Collections.newSetFromMap(ConcurrentHashMap<WebSocket, Boolean>())
     private val connectionChallenges = ConcurrentHashMap<WebSocket, String>()
+    private val unauthOpenedAtMs = ConcurrentHashMap<WebSocket, Long>()
     private val failedAuthByIp = ConcurrentHashMap<String, IpAuthRateState>()
+    private var authSweepExecutor: ScheduledExecutorService? = null
 
     private data class IpAuthRateState(
         var failedCount: Int = 0,
@@ -158,6 +163,7 @@ class RemoteScreenWebSocketServer(
             _state.update { it.copy(isHosting = false, statusMessage = "Failed to bind port $WS_PORT") }
             return false
         }
+        startAuthSweepScheduler()
 
         runCatching {
             val http = WebClientHttpServer(
@@ -204,7 +210,7 @@ class RemoteScreenWebSocketServer(
             }
         }
 
-        val webUrl = "$httpScheme://$hostIp:$HTTP_WEBCLIENT_PORT"
+        val webUrl = "$httpScheme://$hostIp:$HTTP_WEBCLIENT_PORT/#token=$activeWebClientToken"
         val wsUrl = "$wsScheme://$hostIp:$WS_PORT"
         _state.value = RemoteScreenHostUiState(
             isHosting = true,
@@ -227,8 +233,11 @@ class RemoteScreenWebSocketServer(
         stopPlaybackAudioCapture()
         videoEncoder?.stop()
         videoEncoder = null
+        authSweepExecutor?.shutdownNow()
+        authSweepExecutor = null
         authenticatedClients.clear()
         connectionChallenges.clear()
+        unauthOpenedAtMs.clear()
         failedAuthByIp.clear()
         runCatching { wsServer?.stop(300) }
         wsServer = null
@@ -380,8 +389,46 @@ class RemoteScreenWebSocketServer(
         }
     }
 
+    private fun startAuthSweepScheduler() {
+        authSweepExecutor?.shutdownNow()
+        val exec = Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "RemoteScreenWs-AuthSweep").apply { isDaemon = true }
+        }
+        authSweepExecutor = exec
+        exec.scheduleAtFixedRate({
+            val now = System.currentTimeMillis()
+            unauthOpenedAtMs.entries.toList().forEach { (conn, openedAt) ->
+                if (authenticatedClients.contains(conn) || !conn.isOpen) {
+                    unauthOpenedAtMs.remove(conn)
+                } else if ((now - openedAt) > UNAUTH_WS_TIMEOUT_MS) {
+                    unauthOpenedAtMs.remove(conn)
+                    connectionChallenges.remove(conn)
+                    runCatching { conn.close(4408, "Authentication timeout") }
+                }
+            }
+            pruneExpiredFailedAuth(now)
+        }, 5L, 5L, TimeUnit.SECONDS)
+    }
+
+    private fun pruneExpiredFailedAuth(now: Long) {
+        failedAuthByIp.entries.removeIf { (_, st) ->
+            synchronized(st) {
+                st.lockedUntilMs <= now && (now - st.windowStartMs) > AUTH_WINDOW_MS
+            }
+        }
+        if (failedAuthByIp.size > MAX_TRACKED_IPS) {
+            failedAuthByIp.entries
+                .sortedBy { it.value.windowStartMs }
+                .take(failedAuthByIp.size - MAX_TRACKED_IPS)
+                .forEach { failedAuthByIp.remove(it.key) }
+        }
+    }
+
     private fun recordFailedAuth(ip: String): Long {
         val now = System.currentTimeMillis()
+        if (failedAuthByIp.size >= MAX_TRACKED_IPS) {
+            pruneExpiredFailedAuth(now)
+        }
         val state = failedAuthByIp.computeIfAbsent(ip) { IpAuthRateState(0, now, 0L) }
         synchronized(state) {
             if (now - state.windowStartMs > AUTH_WINDOW_MS) {
@@ -409,6 +456,7 @@ class RemoteScreenWebSocketServer(
         override fun onOpen(conn: WebSocket, handshake: ClientHandshake) {
             val challengeHex = PairingChallengeAuth.generateChallengeNonceHex(16)
             connectionChallenges[conn] = challengeHex
+            unauthOpenedAtMs[conn] = System.currentTimeMillis()
             val welcome = JSONObject().apply {
                 put("type", "hello")
                 put("requiresAuth", true)
@@ -427,6 +475,7 @@ class RemoteScreenWebSocketServer(
         override fun onClose(conn: WebSocket, code: Int, reason: String, remote: Boolean) {
             authenticatedClients.remove(conn)
             connectionChallenges.remove(conn)
+            unauthOpenedAtMs.remove(conn)
             clipboardManager?.abortFileDropsForOwner(connOwnerKey(conn))
             _state.update { it.copy(connectedClients = authenticatedClients.size) }
         }
@@ -582,6 +631,7 @@ class RemoteScreenWebSocketServer(
             if (verified) {
                 clearFailedAuth(remoteIp)
                 connectionChallenges.remove(conn)
+                unauthOpenedAtMs.remove(conn)
                 authenticatedClients.add(conn)
                 _state.update { it.copy(connectedClients = authenticatedClients.size) }
                 val privacyPaused = BankingAppPauseGuard.isPaused.value
@@ -640,6 +690,7 @@ class RemoteScreenWebSocketServer(
             if (conn != null) {
                 authenticatedClients.remove(conn)
                 connectionChallenges.remove(conn)
+                unauthOpenedAtMs.remove(conn)
                 clipboardManager?.abortFileDropsForOwner(connOwnerKey(conn))
                 _state.update { it.copy(connectedClients = authenticatedClients.size) }
             }
@@ -663,9 +714,14 @@ class RemoteScreenWebSocketServer(
                 wsScheme = wsScheme,
                 width = widthProvider(),
                 height = heightProvider(),
-                webClientToken = webClientTokenProvider()
+                webClientToken = ""
             )
-            return newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", html)
+            return newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", html).apply {
+                addHeader("Content-Security-Policy", "default-src 'self' 'unsafe-inline' wss: ws:; frame-ancestors 'none'")
+                addHeader("X-Frame-Options", "DENY")
+                addHeader("X-Content-Type-Options", "nosniff")
+                addHeader("Cache-Control", "no-store")
+            }
         }
     }
 
@@ -675,6 +731,8 @@ class RemoteScreenWebSocketServer(
         private const val MAX_AUTH_FAILURES = 5
         private const val AUTH_WINDOW_MS = 120_000L
         private const val AUTH_LOCKOUT_MS = 60_000L
+        private const val UNAUTH_WS_TIMEOUT_MS = 30_000L
+        private const val MAX_TRACKED_IPS = 256
 
         const val WS_PORT = 8765
         const val HTTP_WEBCLIENT_PORT = 8766
@@ -799,7 +857,11 @@ const statusEl = document.getElementById('status');
 const privacyOverlay = document.getElementById('privacyOverlay');
 const muteBtn = document.getElementById('muteBtn');
 const browserClientId = 'webclient-' + Math.random().toString(36).slice(2, 12);
-const webClientToken = '$webClientToken';
+const hashParams = new URLSearchParams(window.location.hash ? window.location.hash.slice(1) : '');
+const webClientToken = hashParams.get('token') || '$webClientToken';
+if (hashParams.has('token') && window.history && window.history.replaceState) {
+  window.history.replaceState(null, '', window.location.pathname + window.location.search);
+}
 let ws = null, decoder = null, spsPps = null, dragging = false, ts = 0;
 let audioCtx = null, audioMuted = false, nextAudioTime = 0;
 
@@ -967,6 +1029,7 @@ function initDecoder() {
 function connect() {
   const code = document.getElementById('code').value.trim().toUpperCase();
   if (!code) { setStatus('Enter pairing code'); return; }
+  if (!webClientToken) { setStatus('Open full QR/copied link (missing #token=)'); return; }
   const host = window.location.hostname || '127.0.0.1';
   ws = new WebSocket('$wsScheme://' + host + ':$wsPort');
   ws.binaryType = 'arraybuffer';

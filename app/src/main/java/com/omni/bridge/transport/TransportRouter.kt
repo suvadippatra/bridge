@@ -52,8 +52,23 @@ class TransportRouter(
 
     val signalMonitor: HeartbeatAndSignalMonitor = HeartbeatAndSignalMonitor(context.applicationContext)
     val hardwareTelemetryProvider: RealHardwareTelemetryProvider = RealHardwareTelemetryProvider(context.applicationContext)
-    val internetProxyServer: com.omni.bridge.network.InternetShareProxyServer =
-        com.omni.bridge.network.InternetShareProxyServer(context.applicationContext)
+    val internetProxyServer: com.omni.bridge.network.InternetShareProxyServer by lazy {
+        com.omni.bridge.network.InternetShareProxyServer(
+            context = context.applicationContext,
+            authorizedClientIpValidator = { rawIp ->
+                val norm = com.omni.bridge.transport.CanonicalPeerResolver.normalizeClientIp(rawIp)
+                norm == "127.0.0.1" || norm == "::1" ||
+                    lanTransport.connectedRemoteIps().any {
+                        com.omni.bridge.transport.CanonicalPeerResolver.normalizeClientIp(it) == norm
+                    } ||
+                    settingsStore.savedPeers.value.any {
+                        !it.lastIp.isNullOrBlank() &&
+                            com.omni.bridge.transport.CanonicalPeerResolver.normalizeClientIp(it.lastIp) == norm
+                    }
+            },
+            requiredAuthToken = qrPairingManager.getOrCreateSessionAuthToken()
+        )
+    }
     val notificationFilterManager: AppNotificationFilterManager =
         AppNotificationFilterManager(context.applicationContext, settingsStore)
     val powerTaskGateMonitor: com.omni.bridge.power.PowerTaskGateMonitor =
@@ -127,8 +142,16 @@ class TransportRouter(
     private val _peers = MutableStateFlow<List<PeerDeviceState>>(emptyList())
     val peers: StateFlow<List<PeerDeviceState>> = _peers.asStateFlow()
 
+    val discoveryArbiter: UnifiedDiscoveryArbiter = UnifiedDiscoveryArbiter()
+    val canonicalPeerResolver: CanonicalPeerResolver = CanonicalPeerResolver()
+
     internal val _connectingPeerId = MutableStateFlow<String?>(null)
     val connectingPeerId: StateFlow<String?> = _connectingPeerId.asStateFlow()
+
+    internal val _connectAttempt = MutableStateFlow<ConnectAttemptState?>(null)
+    val connectAttempt: StateFlow<ConnectAttemptState?> = _connectAttempt.asStateFlow()
+
+    val discoveryHealth: StateFlow<DiscoveryHealthStatus> = discoveryArbiter.health
 
     private val _packets = MutableSharedFlow<ControlPacket>(replay = 0, extraBufferCapacity = 64)
     val packets: SharedFlow<ControlPacket> = _packets.asSharedFlow()
@@ -169,7 +192,9 @@ class TransportRouter(
     internal val wifiDirectTransport: WifiDirectTransport = subsystemFactory.createWifiDirectTransport()
     val qrPairingManager: WifiDirectQrPairingManager = WifiDirectQrPairingManager(
         context = context.applicationContext,
-        wifiDirectTransport = wifiDirectTransport
+        wifiDirectTransport = wifiDirectTransport,
+        discoveryArbiter = discoveryArbiter,
+        deviceTlsKeystore = deviceTlsKeystore
     )
     val bluetoothTransport: BluetoothRfcommTransport = subsystemFactory.createBluetoothTransport()
 
@@ -244,6 +269,82 @@ class TransportRouter(
         lifecycleHelper.startBtDiscoveryScan(forceActiveClassicInquiry)
 
     fun startWifiDiscoveryScan(): Boolean = lifecycleHelper.startWifiDiscoveryScan()
+
+    fun refreshNearbyDevices(mode: QrTransportMode? = null): Boolean =
+        lifecycleHelper.refreshNearbyDevices(mode)
+
+    fun cancelActiveConnectAttempt() = lifecycleHelper.cancelActiveConnectAttempt()
+
+    fun dismissConnectAttemptBanner() {
+        val current = _connectAttempt.value
+        if (current != null && !current.isActive) {
+            _connectAttempt.value = null
+        }
+    }
+
+    fun setPeerAccessPermissions(deviceId: String, permissions: PeerAccessPermissions) {
+        if (deviceId.isBlank()) return
+        settingsStore.updatePeerAccessPermissions(deviceId, permissions)
+        peerMap.computeIfPresent(deviceId) { _, existing ->
+            existing.copy(accessPermissions = permissions)
+        }
+        publishPeersInternal()
+        if (lanTransport.hasPeer(deviceId) || bluetoothTransport.hasPeer(deviceId)) {
+            sendPacket(
+                ControlPacket.HeartbeatPacket(
+                    state = getLocalPeerSnapshot().copy(accessPermissions = permissions),
+                    sentAtEpochMs = System.currentTimeMillis()
+                ),
+                targetDeviceId = deviceId
+            )
+        }
+    }
+
+    fun setShowAllDiscoveryRoles(enabled: Boolean) {
+        settingsStore.setShowAllDiscoveryRoles(enabled)
+        val filterRole = settingsStore.resolveDiscoveryRoleFilter()
+        if (lanTransport.isRunning) {
+            lanTransport.updateRoleFilter(_health.value.isHubRole, filterRole)
+        }
+    }
+
+    fun isPermissionAllowedForPeer(peerId: String?, permission: PeerAccessPermission): Boolean =
+        settingsStore.isPermissionAllowedForPeer(peerId, permission)
+
+    internal fun setConnectAttemptStage(
+        targetKey: String,
+        stage: ConnectAttemptStage,
+        detail: String,
+        errorReason: String? = null,
+        sessionKind: ConnectSessionKind = ConnectSessionKind.PERMANENT_PAIR,
+        targetName: String = targetKey,
+        transportLabel: String = ""
+    ) {
+        val now = System.currentTimeMillis()
+        val current = _connectAttempt.value
+        val sameAttempt = current != null && current.peerKey.equals(targetKey, ignoreCase = true) && current.isActive
+        val mappedTransport = when {
+            transportLabel.contains("Direct", ignoreCase = true) -> TransportType.WIFI_DIRECT
+            transportLabel.contains("Hotspot", ignoreCase = true) -> TransportType.HOTSPOT_AP
+            transportLabel.contains("BLE", ignoreCase = true) -> TransportType.BLE_GATT
+            transportLabel.contains("Bluetooth", ignoreCase = true) || transportLabel.contains("BT", ignoreCase = true) -> TransportType.BLUETOOTH_RFCOMM
+            transportLabel.contains("Wi-Fi", ignoreCase = true) || transportLabel.contains("LAN", ignoreCase = true) -> TransportType.LAN_MDNS
+            sameAttempt -> current?.transport ?: TransportType.NONE
+            else -> TransportType.NONE
+        }
+        val startedAt = if (sameAttempt && current != null) current.startedAtMs else now
+        _connectAttempt.value = ConnectAttemptState(
+            peerKey = targetKey,
+            peerName = targetName.ifBlank { current?.peerName ?: targetKey },
+            transport = mappedTransport,
+            sessionKind = if (sameAttempt && current != null && sessionKind == ConnectSessionKind.PERMANENT_PAIR) current.sessionKind else sessionKind,
+            stage = stage,
+            detail = detail,
+            errorReason = errorReason,
+            startedAtMs = startedAt,
+            stageStartedAtMs = now
+        )
+    }
 
     fun stopBtDiscoveryScan() = lifecycleHelper.stopBtDiscoveryScan()
 
