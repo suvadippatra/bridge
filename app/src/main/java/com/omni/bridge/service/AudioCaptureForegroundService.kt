@@ -39,6 +39,12 @@ class AudioCaptureForegroundService : Service() {
             }
             foregroundReady = CompletableDeferred()
             if (fromNotification) {
+                com.omni.bridge.diagnostics.BugReportRecorder.record(
+                    level = com.omni.bridge.diagnostics.BugReportLevel.ACTIVITY,
+                    category = com.omni.bridge.diagnostics.BugReportCategory.AUDIO_CAST,
+                    feature = "AudioCaptureForegroundService",
+                    summary = "Audio capture stopped from notification"
+                )
                 runCatching {
                     val audio = com.omni.bridge.HybridTransportService.activeRouter?.audioEngine
                     audio?.stopSystemAudioCapture()
@@ -81,6 +87,13 @@ class AudioCaptureForegroundService : Service() {
             }.getOrDefault(false)
         }
         if (!startedOk) {
+            com.omni.bridge.diagnostics.BugReportRecorder.record(
+                level = com.omni.bridge.diagnostics.BugReportLevel.ERROR,
+                category = com.omni.bridge.diagnostics.BugReportCategory.AUDIO_CAST,
+                feature = "AudioCaptureForegroundService",
+                summary = "Audio capture foreground service failed to start",
+                detail = "mode=$captureMode sdk=${Build.VERSION.SDK_INT}"
+            )
             _isCapturing.value = false
             _isForegroundReady.value = false
             if (!foregroundReady.isCompleted) {
@@ -89,6 +102,13 @@ class AudioCaptureForegroundService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        com.omni.bridge.diagnostics.BugReportRecorder.record(
+            level = com.omni.bridge.diagnostics.BugReportLevel.BACKGROUND,
+            category = com.omni.bridge.diagnostics.BugReportCategory.AUDIO_CAST,
+            feature = "AudioCaptureForegroundService",
+            summary = "Audio capture foreground service started",
+            detail = "mode=$captureMode"
+        )
         _isCapturing.value = true
         _isForegroundReady.value = true
         if (!foregroundReady.isCompleted) {

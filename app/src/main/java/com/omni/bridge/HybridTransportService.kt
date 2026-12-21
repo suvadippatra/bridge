@@ -111,6 +111,13 @@ class HybridTransportService : Service() {
             }
             val backpackMode = intent?.getBooleanExtra(EXTRA_BACKPACK_MODE, false) ?: false
             router.start(hubMode = hubMode, backpackMode = backpackMode)
+            com.omni.bridge.diagnostics.BugReportRecorder.record(
+                level = com.omni.bridge.diagnostics.BugReportLevel.BACKGROUND,
+                category = com.omni.bridge.diagnostics.BugReportCategory.CONNECTION,
+                feature = "HybridTransportService",
+                summary = "Transport service started",
+                detail = "role=${if (hubMode) "HUB" else "SECONDARY"} backpack=$backpackMode"
+            )
             _isServiceRunning.value = true
             observeRouterForNotification()
             observeStudioGroupForBackgroundNotifications()
@@ -141,6 +148,12 @@ class HybridTransportService : Service() {
 
         when (action) {
             ACTION_STOP -> {
+                com.omni.bridge.diagnostics.BugReportRecorder.record(
+                    level = com.omni.bridge.diagnostics.BugReportLevel.BACKGROUND,
+                    category = com.omni.bridge.diagnostics.BugReportCategory.CONNECTION,
+                    feature = "HybridTransportService",
+                    summary = "Transport service stopped by user"
+                )
                 stopTransportEngine()
                 if (isInForeground) {
                     stopForeground(STOP_FOREGROUND_REMOVE)
@@ -396,6 +409,12 @@ class HybridTransportService : Service() {
     }
 
     override fun onDestroy() {
+        com.omni.bridge.diagnostics.BugReportRecorder.record(
+            level = com.omni.bridge.diagnostics.BugReportLevel.BACKGROUND,
+            category = com.omni.bridge.diagnostics.BugReportCategory.SYSTEM,
+            feature = "HybridTransportService",
+            summary = "Transport service destroyed"
+        )
         stopTransportEngine()
         if (activeRouter === router) {
             activeRouter = null

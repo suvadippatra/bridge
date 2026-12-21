@@ -21,7 +21,6 @@ class UnifiedDiscoveryArbiter {
 
     private val activeNetworkLeases = ConcurrentHashMap.newKeySet<String>()
     private val bleAdvertiserPausedForQuickShare = AtomicBoolean(false)
-    private val activeConnectRadioLease = AtomicBoolean(false)
 
     @Volatile
     private var pauseBridgeBleCallback: (() -> Unit)? = null
@@ -54,12 +53,6 @@ class UnifiedDiscoveryArbiter {
             runCatching { resumeBridgeBleCallback?.invoke() }
         }
     }
-
-    fun setConnectRadioLease(active: Boolean) {
-        activeConnectRadioLease.set(active)
-    }
-
-    fun isConnectRadioLeaseActive(): Boolean = activeConnectRadioLease.get()
 
     fun acquireNetworkBindingLease(leaseId: String) {
         if (leaseId.isNotBlank()) activeNetworkLeases.add(leaseId)

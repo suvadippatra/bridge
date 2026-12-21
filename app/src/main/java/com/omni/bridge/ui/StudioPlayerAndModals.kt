@@ -195,9 +195,7 @@ fun SynchronizedTopMediaPlayerDeck(
 
                 IconButton(
                     onClick = onStopAndClose,
-                    modifier = Modifier
-                        .size(40.dp)
-                        .testTag("close_studio_player_button")
+                    modifier = Modifier.testTag("close_studio_player_button")
                 ) {
                     Icon(
                         imageVector = Icons.Default.Close,

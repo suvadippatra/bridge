@@ -18,6 +18,16 @@ internal class TransportLifecycleAndDiscoveryHelper(
     fun start(hubMode: Boolean, backpackMode: Boolean) {
         router.isDestroyed = false
         router.isBackpackMode = backpackMode
+        val sensitiveTerms = buildList {
+            add(router.localDeviceId)
+            add(router.localDeviceName)
+            router.settingsStore.savedPeers.value.forEach { rec ->
+                add(rec.deviceId)
+                rec.customName?.let { add(it) }
+                rec.savedHotspotSsid?.let { add(it) }
+            }
+        }
+        com.omni.bridge.diagnostics.BugReportRedactor.registerSensitiveTerms(sensitiveTerms)
         val priority = router.settingsStore.connectionPriority.value
         val btLowPowerOnlyOnStartup = priority == ConnectionPriority.BLUETOOTH_LOW_POWER
 

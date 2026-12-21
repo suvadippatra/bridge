@@ -75,6 +75,18 @@ class ActivityLogStore(context: Context) {
             val updated = (listOf(entry) + prev).take(MAX_LOG_ENTRIES)
             _entries.value = updated
             persistLocked(updated)
+            val bugCat = when (resolvedCat) {
+                ActivityLogCategory.CALLS -> com.omni.bridge.diagnostics.BugReportCategory.CALLS_SMS
+                ActivityLogCategory.FILES -> com.omni.bridge.diagnostics.BugReportCategory.FILE_TRANSFER
+                ActivityLogCategory.HEALS, ActivityLogCategory.ALL -> com.omni.bridge.diagnostics.BugReportCategory.CONNECTION
+            }
+            com.omni.bridge.diagnostics.BugReportRecorder.record(
+                level = if (isError) com.omni.bridge.diagnostics.BugReportLevel.ERROR else com.omni.bridge.diagnostics.BugReportLevel.ACTIVITY,
+                category = bugCat,
+                feature = "ActivityLog",
+                summary = if (resolvedCat == ActivityLogCategory.CALLS) "Call event processed" else cleanTitle,
+                detail = if (resolvedCat == ActivityLogCategory.CALLS) "" else detail.trim()
+            )
         }
     }
 

@@ -91,6 +91,21 @@ object AppErrorReporter {
         _activeBanner.value = event
         _recentErrors.value = (listOf(event) + _recentErrors.value).take(25)
         _events.tryEmit(event)
+        val mappedCat = when (category) {
+            AppErrorCategory.TRANSPORT -> com.omni.bridge.diagnostics.BugReportCategory.CONNECTION
+            AppErrorCategory.FILE_TRANSFER -> com.omni.bridge.diagnostics.BugReportCategory.FILE_TRANSFER
+            AppErrorCategory.PERMISSIONS -> com.omni.bridge.diagnostics.BugReportCategory.SYSTEM
+            AppErrorCategory.AUDIO_STREAM -> com.omni.bridge.diagnostics.BugReportCategory.AUDIO_CAST
+            AppErrorCategory.TELECOM -> com.omni.bridge.diagnostics.BugReportCategory.CALLS_SMS
+            AppErrorCategory.SYSTEM -> com.omni.bridge.diagnostics.BugReportCategory.SYSTEM
+        }
+        com.omni.bridge.diagnostics.BugReportRecorder.record(
+            level = if (isWarningOnly) com.omni.bridge.diagnostics.BugReportLevel.WARNING else com.omni.bridge.diagnostics.BugReportLevel.ERROR,
+            category = mappedCat,
+            feature = category.label,
+            summary = cleanTitle,
+            detail = if (category == AppErrorCategory.TELECOM) "" else cleanDetail
+        )
         Log.w(TAG, "[${category.label}] $cleanTitle: $cleanDetail")
     }
 

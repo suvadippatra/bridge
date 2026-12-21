@@ -20,8 +20,19 @@ class BridgeApplication : Application() {
 
     private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    val usbTransferCoordinator: com.omni.bridge.usb.UsbTransferCoordinator by lazy {
+        com.omni.bridge.usb.UsbTransferCoordinator(applicationContext)
+    }
+
     override fun onCreate() {
         super.onCreate()
+        com.omni.bridge.diagnostics.BugReportRecorder.init(this)
+        com.omni.bridge.diagnostics.BugReportRecorder.record(
+            level = com.omni.bridge.diagnostics.BugReportLevel.BACKGROUND,
+            category = com.omni.bridge.diagnostics.BugReportCategory.SYSTEM,
+            feature = "BridgeApplication",
+            summary = "App process started"
+        )
         installGlobalCrashShield()
         ensureBackgroundTransportServiceIfConfigured()
     }
@@ -61,6 +72,7 @@ class BridgeApplication : Application() {
         val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             try {
+                com.omni.bridge.diagnostics.BugReportRecorder.recordCrash(thread.name, throwable)
                 AppErrorReporter.reportException(
                     category = AppErrorCategory.SYSTEM,
                     userTitle = "Internal Error Intercepted",
@@ -107,6 +119,7 @@ class BridgeApplication : Application() {
             try {
                 Looper.loop()
             } catch (nextThrowable: Throwable) {
+                com.omni.bridge.diagnostics.BugReportRecorder.recordCrash(mainThread.name, nextThrowable)
                 AppErrorReporter.reportException(
                     category = AppErrorCategory.SYSTEM,
                     userTitle = "UI Action Recovered",

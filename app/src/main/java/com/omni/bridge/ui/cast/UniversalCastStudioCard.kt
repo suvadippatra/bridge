@@ -436,9 +436,7 @@ fun UniversalCastStudioCard(
                                 )
                                 IconButton(
                                     onClick = onStartDiscovery,
-                                    modifier = Modifier
-                                        .size(40.dp)
-                                        .testTag("cast_refresh_receivers_button")
+                                    modifier = Modifier.testTag("cast_refresh_receivers_button")
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.Refresh,

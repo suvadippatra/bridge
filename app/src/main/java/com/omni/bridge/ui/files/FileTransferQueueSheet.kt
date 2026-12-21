@@ -372,8 +372,7 @@ fun FileTransferQueueCard(
                                     }
                                 }
                                 IconButton(
-                                    onClick = { onCancelTransfer(item.transferId) },
-                                    modifier = Modifier.size(32.dp)
+                                    onClick = { onCancelTransfer(item.transferId) }
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.Close,

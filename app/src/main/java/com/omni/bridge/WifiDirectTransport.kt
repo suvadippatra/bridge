@@ -298,7 +298,6 @@ class WifiDirectTransport(
         directSsid: String,
         directPassphrase: String,
         passcodeRequired: Boolean,
-        passcodeHash: String,
         httpPort: Int,
         audioUdpPort: Int,
         mediaTitle: String = "",

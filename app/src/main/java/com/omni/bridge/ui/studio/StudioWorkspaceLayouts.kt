@@ -442,8 +442,7 @@ private fun StudioStatusMessageBanner(
                 modifier = Modifier.weight(1f)
             )
             IconButton(
-                onClick = onDismiss,
-                modifier = Modifier.size(32.dp)
+                onClick = onDismiss
             ) {
                 Icon(
                     imageVector = Icons.Default.Close,

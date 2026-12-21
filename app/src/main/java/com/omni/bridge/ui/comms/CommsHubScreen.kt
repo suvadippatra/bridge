@@ -213,9 +213,7 @@ fun CommsHubScreen(
                             }
                             IconButton(
                                 onClick = { otpBannerDismissed = true },
-                                modifier = Modifier
-                                    .size(28.dp)
-                                    .testTag("dismiss_otp_button")
+                                modifier = Modifier.testTag("dismiss_otp_button")
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Close,
@@ -269,9 +267,7 @@ fun CommsHubScreen(
                                 localDismissedNotice = true
                                 onDismissCapabilityNotice()
                             },
-                            modifier = Modifier
-                                .size(28.dp)
-                                .testTag("dismiss_comms_capability_notice")
+                            modifier = Modifier.testTag("dismiss_comms_capability_notice")
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Close,

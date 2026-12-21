@@ -1,0 +1,156 @@
+package com.omni.bridge
+
+import com.omni.bridge.diagnostics.BugReportCategory
+import com.omni.bridge.diagnostics.BugReportLevel
+import com.omni.bridge.diagnostics.BugReportRecorder
+import com.omni.bridge.diagnostics.BugReportRedactor
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class BugReportRecorderTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    @After
+    fun tearDown() {
+        BugReportRedactor.clearSensitiveTermsForTesting()
+    }
+
+    @Test
+    fun `BugReportRedactor strips phone numbers, emails, tokens, secrets, PEM keys, and MAC mid-bytes`() {
+        val raw = """
+            Call from +1 555-234-5678 or 9876543210, contactName="Alice Doe", email=alice@example.com
+            notify bob@example.org
+            https://192.168.1.10:8766/#token=superSecretToken123&session=ok
+            Bearer myAccessToken98765 password=topSecretValue
+            peerMac=AA:BB:CC:DD:EE:FF hex=0123456789abcdef0123456789abcdef
+            -----BEGIN PRIVATE KEY-----
+            MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw
+            -----END PRIVATE KEY-----
+        """.trimIndent()
+
+        val scrubbed = BugReportRedactor.redact(raw, maxLength = 2000)
+        assertFalse(scrubbed.contains("555-234-5678"))
+        assertFalse(scrubbed.contains("9876543210"))
+        assertFalse(scrubbed.contains("Alice Doe"))
+        assertFalse(scrubbed.contains("alice@example.com"))
+        assertFalse(scrubbed.contains("bob@example.org"))
+        assertFalse(scrubbed.contains("superSecretToken123"))
+        assertFalse(scrubbed.contains("myAccessToken98765"))
+        assertFalse(scrubbed.contains("topSecretValue"))
+        assertFalse(scrubbed.contains("CC:DD:EE"))
+        assertFalse(scrubbed.contains("0123456789abcdef0123456789abcdef"))
+        assertFalse(scrubbed.contains("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw"))
+        assertTrue(scrubbed.contains("[PHONE]"))
+        assertTrue(scrubbed.contains("[EMAIL]"))
+        assertTrue(scrubbed.contains("[REDACTED]"))
+        assertTrue(scrubbed.contains("AA:BB:**:**:**:FF"))
+        assertTrue(scrubbed.contains("[SECRET_HEX]"))
+        assertTrue(scrubbed.contains("[PRIVATE_KEY_REDACTED]"))
+    }
+
+    @Test
+    fun `BugReportRedactor strips IPs, URLs, file paths, JWTs, Base64 secrets, OTPs, and dynamic peer terms`() {
+        BugReportRedactor.registerSensitiveTerms(listOf("Pixel9Office", "DIRECT-XY-BridgeHub", "node-9988aabb"))
+
+        val raw = """
+            Connected Pixel9Office on DIRECT-XY-BridgeHub (node-9988aabb) at 192.168.49.1:45455 and fe80::1ff:fe23:4567:890a%wlan0
+            OTP: 482910 pairing code 654321 ssid="HomeMesh5G" peerName="JohnPhone" fileName="TaxReturn2026.pdf"
+            uri=content://com.android.externalstorage.documents/document/primary%3ADownload%2Fsecret.pdf
+            saved=/storage/emulated/0/Download/Bridge/PassportScan.jpg
+            endpoint=https://10.0.0.25:8443/drop/session-abc
+            jwt=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c
+            blob=QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=
+        """.trimIndent()
+
+        val scrubbed = BugReportRedactor.redact(raw, maxLength = 2500)
+        assertFalse(scrubbed.contains("Pixel9Office"))
+        assertFalse(scrubbed.contains("DIRECT-XY-BridgeHub"))
+        assertFalse(scrubbed.contains("node-9988aabb"))
+        assertFalse(scrubbed.contains("192.168.49.1"))
+        assertFalse(scrubbed.contains("fe80::1ff:fe23:4567:890a"))
+        assertFalse(scrubbed.contains("482910"))
+        assertFalse(scrubbed.contains("654321"))
+        assertFalse(scrubbed.contains("HomeMesh5G"))
+        assertFalse(scrubbed.contains("JohnPhone"))
+        assertFalse(scrubbed.contains("TaxReturn2026.pdf"))
+        assertFalse(scrubbed.contains("secret.pdf"))
+        assertFalse(scrubbed.contains("PassportScan.jpg"))
+        assertFalse(scrubbed.contains("10.0.0.25"))
+        assertFalse(scrubbed.contains("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"))
+        assertFalse(scrubbed.contains("QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo="))
+
+        assertTrue(scrubbed.contains("[PRIVATE_VALUE]"))
+        assertTrue(scrubbed.contains("[IP]"))
+        assertTrue(scrubbed.contains("[IPv6]"))
+        assertTrue(scrubbed.contains("[CODE]"))
+        assertTrue(scrubbed.contains("[REDACTED]"))
+        assertTrue(scrubbed.contains("[PATH]"))
+        assertTrue(scrubbed.contains("[URL_REDACTED]"))
+        assertTrue(scrubbed.contains("[JWT_REDACTED]"))
+        assertTrue(scrubbed.contains("[SECRET_B64]"))
+    }
+
+    @Test
+    fun `BugReportRecorder persists crashes and manual reports, omits hardware model, and re-redacts dynamic terms on export`() {
+        val dir = tempFolder.newFolder("diag")
+        BugReportRecorder.initForTesting(dir, appVersion = "2.4.0", androidSdk = 35)
+        BugReportRecorder.clearAll()
+        BugReportRecorder.setRecordingEnabled(false)
+
+        // Normal activity ignored when recording is disabled
+        BugReportRecorder.record(
+            level = BugReportLevel.ACTIVITY,
+            category = BugReportCategory.UI,
+            summary = "Ignored activity"
+        )
+        assertEquals(0, BugReportRecorder.entries.value.size)
+
+        // Manual user report is always persisted and redacted
+        val saved = BugReportRecorder.addManualReport(
+            category = BugReportCategory.PAIRING,
+            feature = "QR Pairing",
+            summary = "PIN did not appear for LateRegisteredPeer",
+            description = "Called +91 98765 43210 with token=abc12345 from /storage/emulated/0/DCIM/photo.png"
+        )
+        assertTrue(saved)
+
+        // Uncaught crash is always persisted synchronously with redacted stack trace
+        BugReportRecorder.recordCrash(
+            threadName = "main",
+            throwable = IllegalStateException("Auth failed for user@example.com password=hunter2")
+        )
+
+        // Reload from disk into a fresh state
+        BugReportRecorder.initForTesting(dir, appVersion = "2.4.0", androidSdk = 35)
+        val reloaded = BugReportRecorder.entries.value
+        assertEquals(2, reloaded.size)
+        assertEquals(BugReportLevel.CRASH, reloaded[0].level)
+        assertFalse(reloaded[0].detail.contains("user@example.com"))
+        assertFalse(reloaded[0].stackTrace.contains("hunter2"))
+        assertEquals(BugReportLevel.MANUAL, reloaded[1].level)
+        assertFalse(reloaded[1].detail.contains("98765 43210"))
+        assertFalse(reloaded[1].detail.contains("abc12345"))
+        assertFalse(reloaded[1].detail.contains("photo.png"))
+
+        // Register a peer name *after* recording and verify export retroactively scrubs it
+        BugReportRedactor.registerSensitiveTerms(listOf("LateRegisteredPeer"))
+
+        val exported = BugReportRecorder.exportFormattedReport()
+        assertTrue(exported.contains("Bridge Diagnostic Bug Report"))
+        assertTrue(exported.contains("Android API: 35 | App: 2.4.0"))
+        assertFalse(exported.contains("Device:"))
+        assertFalse(exported.contains("LateRegisteredPeer"))
+        assertTrue(exported.contains("[PRIVATE_VALUE]"))
+        assertTrue(exported.contains("Crash: IllegalStateException"))
+
+        BugReportRecorder.setRecordingEnabled(true)
+        BugReportRecorder.clearAll()
+    }
+}

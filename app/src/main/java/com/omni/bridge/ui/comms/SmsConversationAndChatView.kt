@@ -535,9 +535,7 @@ fun DrillDownSmsChatThreadView(
                     }
                     IconButton(
                         onClick = { dismissedThreadOtp = true },
-                        modifier = Modifier
-                            .size(28.dp)
-                            .testTag("dismiss_thread_otp_button")
+                        modifier = Modifier.testTag("dismiss_thread_otp_button")
                     ) {
                         Icon(
                             imageVector = Icons.Default.Close,

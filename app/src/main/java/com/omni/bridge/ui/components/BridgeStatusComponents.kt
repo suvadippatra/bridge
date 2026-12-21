@@ -455,8 +455,7 @@ fun CasualConnectionMonitorPill(
                     }
                     if (onDismissSwitchBanner != null) {
                         IconButton(
-                            onClick = onDismissSwitchBanner,
-                            modifier = Modifier.size(28.dp)
+                            onClick = onDismissSwitchBanner
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,

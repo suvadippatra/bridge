@@ -72,6 +72,7 @@ import com.omni.bridge.ui.files.RemoteMediaFullscreenPlayer
 import com.omni.bridge.ui.files.SelectedFileDownloadAndProgressCard
 import com.omni.bridge.ui.files.TransferStatusPill
 import com.omni.bridge.ui.files.UnifiedFilterAndFolderStrip
+import com.omni.bridge.ui.files.UsbWiredTransferCard
 import kotlinx.coroutines.delay
 
 @Composable
@@ -401,6 +402,9 @@ fun FileExplorerScreen(
                         )
                     }
                 }
+                item(key = "usb_wired_transfer_card") {
+                    UsbWiredTransferCard()
+                }
             }
 
             // 6. Loading or Empty State
@@ -573,6 +577,7 @@ fun FileExplorerScreen(
                     } else if (!hasPreviewOrStream) {
                         TransferStatusPill(activeCount = activeTransferCount)
                     }
+                    UsbWiredTransferCard()
                 }
             }
         )
@@ -665,6 +670,11 @@ private fun OfflineFilesView(
                 }
             }
         }
+        item(key = "offline_usb_wired_transfer_card") {
+            Box(modifier = Modifier.widthIn(max = 520.dp)) {
+                UsbWiredTransferCard()
+            }
+        }
         item {
             AnimatedVisibility(
                 visible = showTransfersCard,
@@ -744,8 +754,7 @@ private fun FilesContextualActionBanner(
                     Text(actionLabel, maxLines = 1, softWrap = false)
                 }
                 IconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier.size(32.dp)
+                    onClick = onDismiss
                 ) {
                     Icon(
                         imageVector = Icons.Default.Close,

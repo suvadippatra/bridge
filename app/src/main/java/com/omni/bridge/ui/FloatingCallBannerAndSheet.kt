@@ -875,9 +875,7 @@ fun FloatingIncomingSmsPopupBanner(
                         }
                         IconButton(
                             onClick = onDismiss,
-                            modifier = Modifier
-                                .size(32.dp)
-                                .testTag("floating_sms_popup_dismiss_button")
+                            modifier = Modifier.testTag("floating_sms_popup_dismiss_button")
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Close,

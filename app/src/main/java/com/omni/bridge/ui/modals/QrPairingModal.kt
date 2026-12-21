@@ -638,9 +638,7 @@ private fun ScanMinimalQrTabContent(
                 ) {
                     IconButton(
                         onClick = onRotateCameraPreview,
-                        modifier = Modifier
-                            .size(40.dp)
-                            .testTag("qr_rotate_camera_button")
+                        modifier = Modifier.testTag("qr_rotate_camera_button")
                     ) {
                         Icon(
                             painter = painterResource(R.drawable.ic_rotate_right),

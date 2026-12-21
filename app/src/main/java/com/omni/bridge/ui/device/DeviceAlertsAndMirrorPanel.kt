@@ -357,9 +357,7 @@ fun GatheredDeviceNotificationsView(
                                     }
                                     IconButton(
                                         onClick = { onDismiss(notif.notifKey) },
-                                        modifier = Modifier
-                                            .size(28.dp)
-                                            .testTag("notif_dismiss_${notif.notifKey}")
+                                        modifier = Modifier.testTag("notif_dismiss_${notif.notifKey}")
                                     ) {
                                         Icon(
                                             imageVector = Icons.Default.Close,

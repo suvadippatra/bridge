@@ -234,9 +234,7 @@ fun UnifiedFilterAndFolderStrip(
                     )
                     IconButton(
                         onClick = onToggleGridView,
-                        modifier = Modifier
-                            .size(36.dp)
-                            .testTag("files_view_mode_toggle")
+                        modifier = Modifier.testTag("files_view_mode_toggle")
                     ) {
                         Icon(
                             painter = if (isGridView) painterResource(R.drawable.ic_view_list) else painterResource(R.drawable.ic_grid_view),
@@ -577,9 +575,7 @@ fun FileGridEntryCard(
                 if (!entry.isDirectory) {
                     IconButton(
                         onClick = if (isStreamableMedia) onPlayMedia else onDownloadDirect,
-                        modifier = Modifier
-                            .size(32.dp)
-                            .testTag("grid_action_file_${entry.name}")
+                        modifier = Modifier.testTag("grid_action_file_${entry.name}")
                     ) {
                         Icon(
                             painter = if (isStreamableMedia) rememberVectorPainter(Icons.Default.PlayArrow) else painterResource(R.drawable.ic_download),

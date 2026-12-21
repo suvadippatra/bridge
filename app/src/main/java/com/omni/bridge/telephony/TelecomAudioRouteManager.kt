@@ -38,6 +38,13 @@ class TelecomAudioRouteManager(private val context: Context) {
             }
         } catch (t: Throwable) {
             Log.w(TAG, "BT HFP sink probe failed: ${t.message}")
+            com.omni.bridge.diagnostics.BugReportRecorder.record(
+                level = com.omni.bridge.diagnostics.BugReportLevel.WARNING,
+                category = com.omni.bridge.diagnostics.BugReportCategory.CALLS_SMS,
+                feature = "TelecomAudioRouteManager",
+                summary = "BT HFP sink probe failed",
+                detail = "exception=${t.javaClass.simpleName}"
+            )
             false
         }
     }
@@ -63,7 +70,16 @@ class TelecomAudioRouteManager(private val context: Context) {
                 AudioRouteTarget.AUTO -> CallAudioState.ROUTE_BLUETOOTH or CallAudioState.ROUTE_WIRED_OR_EARPIECE
             }
             runCatching { inCallService.setAudioRoute(routeMask) }
-                .onFailure { Log.w(TAG, "InCallService.setAudioRoute failed: ${it.message}") }
+                .onFailure {
+                    Log.w(TAG, "InCallService.setAudioRoute failed: ${it.message}")
+                    com.omni.bridge.diagnostics.BugReportRecorder.record(
+                        level = com.omni.bridge.diagnostics.BugReportLevel.WARNING,
+                        category = com.omni.bridge.diagnostics.BugReportCategory.CALLS_SMS,
+                        feature = "TelecomAudioRouteManager",
+                        summary = "InCallService setAudioRoute failed",
+                        detail = "target=${target.name} exception=${it.javaClass.simpleName}"
+                    )
+                }
         }
 
         val am = audioManager ?: return
@@ -81,7 +97,16 @@ class TelecomAudioRouteManager(private val context: Context) {
                     }
                 }
             }
-        }.onFailure { Log.w(TAG, "applyRoute($target) failed: ${it.message}") }
+        }.onFailure {
+            Log.w(TAG, "applyRoute($target) failed: ${it.message}")
+            com.omni.bridge.diagnostics.BugReportRecorder.record(
+                level = com.omni.bridge.diagnostics.BugReportLevel.WARNING,
+                category = com.omni.bridge.diagnostics.BugReportCategory.CALLS_SMS,
+                feature = "TelecomAudioRouteManager",
+                summary = "Call audio route apply failed",
+                detail = "target=${target.name} exception=${it.javaClass.simpleName}"
+            )
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -89,7 +114,16 @@ class TelecomAudioRouteManager(private val context: Context) {
         val am = audioManager ?: return
         runCatching {
             routeToSpeaker(am)
-        }.onFailure { Log.w(TAG, "routeForAcousticRelay failed: ${it.message}") }
+        }.onFailure {
+            Log.w(TAG, "routeForAcousticRelay failed: ${it.message}")
+            com.omni.bridge.diagnostics.BugReportRecorder.record(
+                level = com.omni.bridge.diagnostics.BugReportLevel.WARNING,
+                category = com.omni.bridge.diagnostics.BugReportCategory.CALLS_SMS,
+                feature = "TelecomAudioRouteManager",
+                summary = "Acoustic relay speaker route failed",
+                detail = "exception=${it.javaClass.simpleName}"
+            )
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -105,7 +139,16 @@ class TelecomAudioRouteManager(private val context: Context) {
                     am.isBluetoothScoOn = false
                 }
             }
-        }.onFailure { Log.w(TAG, "releaseRouteOverrides failed: ${it.message}") }
+        }.onFailure {
+            Log.w(TAG, "releaseRouteOverrides failed: ${it.message}")
+            com.omni.bridge.diagnostics.BugReportRecorder.record(
+                level = com.omni.bridge.diagnostics.BugReportLevel.WARNING,
+                category = com.omni.bridge.diagnostics.BugReportCategory.CALLS_SMS,
+                feature = "TelecomAudioRouteManager",
+                summary = "Call audio route release failed",
+                detail = "exception=${it.javaClass.simpleName}"
+            )
+        }
     }
 
     @Suppress("DEPRECATION")

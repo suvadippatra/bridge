@@ -258,6 +258,12 @@ class MainActivity : ComponentActivity() {
         }
 
         val action = intent.action
+        if (action == android.hardware.usb.UsbManager.ACTION_USB_ACCESSORY_ATTACHED ||
+            action == android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED
+        ) {
+            (applicationContext as? BridgeApplication)?.usbTransferCoordinator?.refreshRole(intent)
+            return
+        }
         val singleUri = if (action == Intent.ACTION_SEND) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)

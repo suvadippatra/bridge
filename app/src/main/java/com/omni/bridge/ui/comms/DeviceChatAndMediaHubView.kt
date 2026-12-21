@@ -329,8 +329,7 @@ fun DeviceChatAndMediaHubView(
                         modifier = Modifier.weight(1f)
                     )
                     IconButton(
-                        onClick = onDismissStatusBanner,
-                        modifier = Modifier.size(28.dp)
+                        onClick = onDismissStatusBanner
                     ) {
                         Icon(Icons.Default.Close, contentDescription = "Dismiss", modifier = Modifier.size(16.dp))
                     }
@@ -673,8 +672,7 @@ private fun DeviceChatBubbleCard(
                             modifier = Modifier.padding(8.dp)
                         ) {
                             FilledTonalIconButton(
-                                onClick = onTogglePlayAudio,
-                                modifier = Modifier.size(38.dp)
+                                onClick = onTogglePlayAudio
                             ) {
                                 Icon(
                                     painter = if (isPlayingAudio) painterResource(R.drawable.ic_pause) else rememberVectorPainter(Icons.Default.PlayArrow),

@@ -1388,7 +1388,6 @@ class TempNearbyBroadcastEngine(
             directSsid = ssid,
             directPassphrase = passphrase,
             passcodeRequired = locked,
-            passcodeHash = "",
             httpPort = RemoteFileAndStreamServer.HTTP_PORT,
             audioUdpPort = MultiSpeakerAudioEngine.UDP_AUDIO_PORT,
             mediaTitle = title,

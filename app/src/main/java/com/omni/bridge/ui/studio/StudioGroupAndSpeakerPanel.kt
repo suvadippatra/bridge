@@ -195,9 +195,7 @@ fun OngoingGroupsSearchResultsSection(
                                 if (isHostedByMe) {
                                     IconButton(
                                         onClick = { onRenameGroupClick(group) },
-                                        modifier = Modifier
-                                            .size(28.dp)
-                                            .testTag("rename_group_button")
+                                        modifier = Modifier.testTag("rename_group_button")
                                     ) {
                                         Icon(
                                             imageVector = Icons.Default.Edit,

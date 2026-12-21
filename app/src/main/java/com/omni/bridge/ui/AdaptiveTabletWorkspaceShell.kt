@@ -474,9 +474,7 @@ private fun LinkToWindowsDeviceHeaderCard(
                 ) {
                     IconButton(
                         onClick = onRefreshDataSync,
-                        modifier = Modifier
-                            .size(34.dp)
-                            .testTag("ltw_refresh_sync_button")
+                        modifier = Modifier.testTag("ltw_refresh_sync_button")
                     ) {
                         Icon(
                             imageVector = Icons.Default.Refresh,
@@ -736,8 +734,7 @@ private fun MirroredNotificationsFeed(
                     exit = fadeOut() + shrinkHorizontally()
                 ) {
                     IconButton(
-                        onClick = onRefresh,
-                        modifier = Modifier.size(28.dp)
+                        onClick = onRefresh
                     ) {
                         Icon(
                             imageVector = Icons.Default.Refresh,
@@ -829,8 +826,7 @@ private fun MirroredNotificationsFeed(
                                     }
                                 }
                                 IconButton(
-                                    onClick = { onDismiss(notif.notifKey) },
-                                    modifier = Modifier.size(24.dp)
+                                    onClick = { onDismiss(notif.notifKey) }
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.Close,

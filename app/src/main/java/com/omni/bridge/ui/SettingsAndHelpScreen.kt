@@ -93,6 +93,7 @@ private enum class PixelSettingsSubPage(val title: String) {
     PRO_ADVANCED("Pro & Advanced Settings"),
     NOTIFICATION_APP_FILTER("App Notification Filter"),
     DEVELOPER_DIAGNOSTICS("Developer Diagnostics"),
+    BUG_REPORTS("Bug Reports"),
     POWER_MODULES("Power Modules & Battery Gate")
 }
 
@@ -207,6 +208,14 @@ fun SettingsAndHelpScreen(
                 )
             }
         }
+        return
+    }
+
+    if (!isExpanded && activeSubPage == PixelSettingsSubPage.BUG_REPORTS) {
+        BugReportSubPage(
+            showHeader = true,
+            onBack = { activeSubPage = PixelSettingsSubPage.PRO_ADVANCED }
+        )
         return
     }
 
@@ -329,6 +338,7 @@ fun SettingsAndHelpScreen(
                         developerDiagnosticsEnabled = uiState.developerDiagnosticsEnabled,
                         onDeveloperDiagnosticsChange = onDeveloperDiagnosticsChange,
                         onOpenDeveloperDiagnostics = { activeSubPage = PixelSettingsSubPage.DEVELOPER_DIAGNOSTICS },
+                        onOpenBugReports = { activeSubPage = PixelSettingsSubPage.BUG_REPORTS },
                         ftpServerState = uiState.clipboardQuickShare.ftpServerState,
                         onToggleFtpServer = onToggleFtpServer,
                         isProxyRunning = uiState.localNode.isHotspotOrProxySharingActive,
@@ -364,6 +374,13 @@ fun SettingsAndHelpScreen(
                     isExpanded = isExpanded,
                     onSelectKind = onSelectPacketKind,
                     onConnectByIp = onConnectByIp
+                )
+            }
+
+            PixelSettingsSubPage.BUG_REPORTS -> {
+                BugReportSubPage(
+                    showHeader = !isExpanded,
+                    onBack = { activeSubPage = PixelSettingsSubPage.PRO_ADVANCED }
                 )
             }
 
@@ -420,6 +437,7 @@ fun SettingsAndHelpScreen(
         }
         BackHandler(
             enabled = tabletDetailPage == PixelSettingsSubPage.DEVELOPER_DIAGNOSTICS ||
+                tabletDetailPage == PixelSettingsSubPage.BUG_REPORTS ||
                 tabletDetailPage == PixelSettingsSubPage.POWER_MODULES
         ) {
             activeSubPage = PixelSettingsSubPage.PRO_ADVANCED
@@ -506,32 +524,28 @@ fun SettingsAndHelpScreen(
 
             VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-            LazyColumn(
-                modifier = Modifier
-                    .weight(0.55f)
-                    .fillMaxSize()
-                    .testTag("settings_tablet_detail_pane"),
-                contentPadding = PaddingValues(horizontal = 24.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                item {
+            if (tabletDetailPage == PixelSettingsSubPage.BUG_REPORTS) {
+                Column(
+                    modifier = Modifier
+                        .weight(0.55f)
+                        .fillMaxSize()
+                        .padding(horizontal = 24.dp, vertical = 14.dp)
+                        .testTag("settings_tablet_detail_pane"),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        if (tabletDetailPage == PixelSettingsSubPage.DEVELOPER_DIAGNOSTICS ||
-                            tabletDetailPage == PixelSettingsSubPage.POWER_MODULES
+                        IconButton(
+                            onClick = { activeSubPage = PixelSettingsSubPage.PRO_ADVANCED },
+                            modifier = Modifier.testTag("tablet_detail_back_button")
                         ) {
-                            IconButton(
-                                onClick = { activeSubPage = PixelSettingsSubPage.PRO_ADVANCED },
-                                modifier = Modifier.testTag("tablet_detail_back_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                    contentDescription = "Back to Pro & Advanced Settings"
-                                )
-                            }
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = "Back to Pro & Advanced Settings"
+                            )
                         }
                         Text(
                             text = tabletDetailPage.title,
@@ -539,9 +553,51 @@ fun SettingsAndHelpScreen(
                             fontWeight = FontWeight.Bold
                         )
                     }
+                    Box(modifier = Modifier.weight(1f)) {
+                        BugReportSubPage(
+                            showHeader = false,
+                            onBack = { activeSubPage = PixelSettingsSubPage.PRO_ADVANCED }
+                        )
+                    }
                 }
-                item {
-                    SubPageDetailContent(page = tabletDetailPage)
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .weight(0.55f)
+                        .fillMaxSize()
+                        .testTag("settings_tablet_detail_pane"),
+                    contentPadding = PaddingValues(horizontal = 24.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (tabletDetailPage == PixelSettingsSubPage.DEVELOPER_DIAGNOSTICS ||
+                                tabletDetailPage == PixelSettingsSubPage.POWER_MODULES
+                            ) {
+                                IconButton(
+                                    onClick = { activeSubPage = PixelSettingsSubPage.PRO_ADVANCED },
+                                    modifier = Modifier.testTag("tablet_detail_back_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                        contentDescription = "Back to Pro & Advanced Settings"
+                                    )
+                                }
+                            }
+                            Text(
+                                text = tabletDetailPage.title,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                    item {
+                        SubPageDetailContent(page = tabletDetailPage)
+                    }
                 }
             }
         }

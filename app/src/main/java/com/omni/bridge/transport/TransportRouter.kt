@@ -332,12 +332,45 @@ class TransportRouter(
             sameAttempt -> current?.transport ?: TransportType.NONE
             else -> TransportType.NONE
         }
+        if (targetName.isNotBlank() || targetKey.isNotBlank()) {
+            com.omni.bridge.diagnostics.BugReportRedactor.registerSensitiveTerms(
+                listOf(targetKey, targetName)
+            )
+        }
+        val effectiveSessionKind = if (sameAttempt && current != null && sessionKind == ConnectSessionKind.PERMANENT_PAIR) {
+            current.sessionKind
+        } else {
+            sessionKind
+        }
+        if (stage == ConnectAttemptStage.CONNECTED ||
+            stage == ConnectAttemptStage.FAILED ||
+            stage == ConnectAttemptStage.CANCELLED
+        ) {
+            val isPairing = effectiveSessionKind == ConnectSessionKind.PERMANENT_PAIR
+            com.omni.bridge.diagnostics.BugReportRecorder.record(
+                level = when (stage) {
+                    ConnectAttemptStage.FAILED -> com.omni.bridge.diagnostics.BugReportLevel.WARNING
+                    else -> com.omni.bridge.diagnostics.BugReportLevel.BACKGROUND
+                },
+                category = if (isPairing) {
+                    com.omni.bridge.diagnostics.BugReportCategory.PAIRING
+                } else {
+                    com.omni.bridge.diagnostics.BugReportCategory.CONNECTION
+                },
+                feature = "TransportRouter",
+                summary = "Connect ${stage.name} via ${mappedTransport.name}",
+                detail = listOfNotNull(
+                    detail.takeIf { it.isNotBlank() },
+                    errorReason?.takeIf { it.isNotBlank() }?.let { "reason=$it" }
+                ).joinToString(" | ")
+            )
+        }
         val startedAt = if (sameAttempt && current != null) current.startedAtMs else now
         _connectAttempt.value = ConnectAttemptState(
             peerKey = targetKey,
             peerName = targetName.ifBlank { current?.peerName ?: targetKey },
             transport = mappedTransport,
-            sessionKind = if (sameAttempt && current != null && sessionKind == ConnectSessionKind.PERMANENT_PAIR) current.sessionKind else sessionKind,
+            sessionKind = effectiveSessionKind,
             stage = stage,
             detail = detail,
             errorReason = errorReason,

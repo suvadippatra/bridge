@@ -13,8 +13,11 @@
         <exclude domain="sharedpref" path="bridge_device_chat_hub.xml"/>
         <exclude domain="sharedpref" path="bridge_file_transfer_queue.xml"/>
         <exclude domain="sharedpref" path="bridge_activity_log.xml"/>
+        <exclude domain="sharedpref" path="bridge_bug_report_prefs.xml"/>
         <exclude domain="sharedpref" path="bridge_prefs.xml"/>
         <exclude domain="sharedpref" path="bridge_settings.xml"/>
+        <exclude domain="file" path="diagnostics"/>
+        <exclude domain="file" path="diagnostics/bug_report_log.jsonl"/>
     </cloud-backup>
     <device-transfer>
         <exclude domain="sharedpref" path="bridge_mtls_trust_store.xml"/>
@@ -29,7 +32,10 @@
         <exclude domain="sharedpref" path="bridge_device_chat_hub.xml"/>
         <exclude domain="sharedpref" path="bridge_file_transfer_queue.xml"/>
         <exclude domain="sharedpref" path="bridge_activity_log.xml"/>
+        <exclude domain="sharedpref" path="bridge_bug_report_prefs.xml"/>
         <exclude domain="sharedpref" path="bridge_prefs.xml"/>
         <exclude domain="sharedpref" path="bridge_settings.xml"/>
+        <exclude domain="file" path="diagnostics"/>
+        <exclude domain="file" path="diagnostics/bug_report_log.jsonl"/>
     </device-transfer>
 </data-extraction-rules>

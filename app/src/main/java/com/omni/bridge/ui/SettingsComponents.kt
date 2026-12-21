@@ -218,9 +218,7 @@ fun HeadphoneRoutingCategoryCard(
                 )
                 IconButton(
                     onClick = onRefreshHeadphones,
-                    modifier = Modifier
-                        .size(32.dp)
-                        .testTag("refresh_headphones_button")
+                    modifier = Modifier.testTag("refresh_headphones_button")
                 ) {
                     Icon(Icons.Filled.Refresh, contentDescription = "Refresh headsets", modifier = Modifier.size(18.dp))
                 }
@@ -1093,6 +1091,7 @@ fun ProAdvancedSettingsCard(
     developerDiagnosticsEnabled: Boolean = false,
     onDeveloperDiagnosticsChange: (Boolean) -> Unit = {},
     onOpenDeveloperDiagnostics: () -> Unit = {},
+    onOpenBugReports: () -> Unit = {},
     ftpServerState: StandaloneFtpServerState = StandaloneFtpServerState(),
     onToggleFtpServer: (() -> Unit)? = null,
     isProxyRunning: Boolean = false,
@@ -1228,10 +1227,9 @@ fun ProAdvancedSettingsCard(
                             modifier = Modifier.testTag("pro_host_ftps_switch")
                         )
                     } else {
-                        AssistChip(
-                            onClick = {},
-                            shape = RoundedCornerShape(999.dp),
-                            label = { Text(if (ftpServerState.isRunning) "Active" else "Standby") }
+                        SettingsStatusBadge(
+                            text = if (ftpServerState.isRunning) "Active" else "Standby",
+                            isActive = ftpServerState.isRunning
                         )
                     }
                 }
@@ -1269,10 +1267,9 @@ fun ProAdvancedSettingsCard(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    AssistChip(
-                        onClick = {},
-                        shape = RoundedCornerShape(999.dp),
-                        label = { Text(if (isProxyRunning) "Active" else "Auto") }
+                    SettingsStatusBadge(
+                        text = if (isProxyRunning) "Active" else "Auto",
+                        isActive = isProxyRunning
                     )
                 }
 
@@ -1305,10 +1302,9 @@ fun ProAdvancedSettingsCard(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    AssistChip(
-                        onClick = {},
-                        shape = RoundedCornerShape(999.dp),
-                        label = { Text(if (isMailRelayActive) "Active" else "Ready") }
+                    SettingsStatusBadge(
+                        text = if (isMailRelayActive) "Active" else "Ready",
+                        isActive = isMailRelayActive
                     )
                 }
             }
@@ -1428,9 +1424,39 @@ fun ProAdvancedSettingsCard(
                     FilledTonalButton(
                         onClick = onOpenDeveloperDiagnostics,
                         shape = RoundedCornerShape(999.dp),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        modifier = Modifier.heightIn(min = 48.dp)
                     ) {
                         Text("Inspect", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable { onOpenBugReports() }
+                        .padding(vertical = 4.dp)
+                        .testTag("open_bug_reports_button"),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Bug Reports & Crash Logs",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    FilledTonalButton(
+                        onClick = onOpenBugReports,
+                        shape = RoundedCornerShape(999.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) {
+                        Text("Open", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -1493,6 +1519,35 @@ fun VoiceAnnouncementSettingsCard(
                 switchTestTag = "auto_read_incoming_sms_aloud_switch"
             )
         }
+    }
+}
+
+@Composable
+private fun SettingsStatusBadge(
+    text: String,
+    isActive: Boolean
+) {
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = if (isActive) {
+            MaterialTheme.colorScheme.primaryContainer
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerHighest
+        }
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.Medium,
+            color = if (isActive) {
+                MaterialTheme.colorScheme.onPrimaryContainer
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+        )
     }
 }
 
