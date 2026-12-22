@@ -24,9 +24,21 @@ class BridgeInCallService : InCallService() {
     override fun onCreate() {
         super.onCreate()
         activeInstance = this
+        com.omni.bridge.diagnostics.BugReportRecorder.record(
+            level = com.omni.bridge.diagnostics.BugReportLevel.BACKGROUND,
+            category = com.omni.bridge.diagnostics.BugReportCategory.CALLS_SMS,
+            feature = "BridgeInCallService",
+            summary = "Telecom InCallService bound by OS"
+        )
     }
 
     override fun onDestroy() {
+        com.omni.bridge.diagnostics.BugReportRecorder.record(
+            level = com.omni.bridge.diagnostics.BugReportLevel.BACKGROUND,
+            category = com.omni.bridge.diagnostics.BugReportCategory.CALLS_SMS,
+            feature = "BridgeInCallService",
+            summary = "Telecom InCallService unbound"
+        )
         if (activeInstance === this) {
             activeInstance = null
         }
@@ -51,6 +63,13 @@ class BridgeInCallService : InCallService() {
         @Suppress("DEPRECATION")
         super.onCallAudioStateChanged(audioState)
         _latestCallAudioState.value = audioState
+        com.omni.bridge.diagnostics.BugReportRecorder.record(
+            level = com.omni.bridge.diagnostics.BugReportLevel.BACKGROUND,
+            category = com.omni.bridge.diagnostics.BugReportCategory.AUDIO_CAST,
+            feature = "BridgeInCallService",
+            summary = "Call audio route updated",
+            detail = "route=${audioState.route} supported=${audioState.supportedRouteMask} muted=${audioState.isMuted}"
+        )
         val primary = selectPrimaryCall() ?: currentPrimaryCall
         if (primary != null) {
             emitCallSnapshot(primary, primary.details?.state ?: Call.STATE_ACTIVE)
@@ -86,6 +105,14 @@ class BridgeInCallService : InCallService() {
         call.registerCallback(callback)
         val primary = selectPrimaryCall() ?: call
         currentPrimaryCall = primary
+        val callStateCode = call.details?.state ?: -1
+        com.omni.bridge.diagnostics.BugReportRecorder.record(
+            level = com.omni.bridge.diagnostics.BugReportLevel.ACTIVITY,
+            category = com.omni.bridge.diagnostics.BugReportCategory.CALLS_SMS,
+            feature = "BridgeInCallService",
+            summary = "Telecom call added",
+            detail = "state=$callStateCode activeCount=${activeCalls.size}"
+        )
         emitCallSnapshot(primary, primary.details?.state ?: Call.STATE_ACTIVE)
     }
 
@@ -96,6 +123,13 @@ class BridgeInCallService : InCallService() {
         }
         callback?.let { runCatching { call.unregisterCallback(it) } }
         activeCalls.remove(call)
+        com.omni.bridge.diagnostics.BugReportRecorder.record(
+            level = com.omni.bridge.diagnostics.BugReportLevel.ACTIVITY,
+            category = com.omni.bridge.diagnostics.BugReportCategory.CALLS_SMS,
+            feature = "BridgeInCallService",
+            summary = "Telecom call removed",
+            detail = "remainingCount=${activeCalls.size}"
+        )
         val removedCallId = getOrCreateCallId(call)
         synchronized(callRegistryLock) {
             callIds.remove(call)

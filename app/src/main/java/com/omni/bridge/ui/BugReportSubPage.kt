@@ -31,7 +31,9 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Share
@@ -53,6 +55,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -74,6 +77,7 @@ import com.omni.bridge.diagnostics.BugReportLevel
 import com.omni.bridge.diagnostics.BugReportRecorder
 import com.omni.bridge.ui.components.SafeSubpageHeader
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -89,10 +93,12 @@ fun BugReportSubPage(
 
     val entries by BugReportRecorder.entries.collectAsStateWithLifecycle()
     val isRecording by BugReportRecorder.isRecordingEnabled.collectAsStateWithLifecycle()
+    val scope = rememberCoroutineScope()
 
     var selectedLevel by rememberSaveable { mutableStateOf<String>("ALL") }
     var showAddDialog by rememberSaveable { mutableStateOf(false) }
     var noticeText by rememberSaveable { mutableStateOf<String?>(null) }
+    var isExporting by remember { mutableStateOf(false) }
 
     val activeFilter = remember(selectedLevel) {
         if (selectedLevel == "ALL") null else runCatching { BugReportLevel.valueOf(selectedLevel) }.getOrNull()
@@ -134,10 +140,20 @@ fun BugReportSubPage(
                     actions = {
                         IconButton(
                             onClick = {
-                                val text = BugReportRecorder.exportFormattedReport(activeFilter).take(200_000)
-                                clipboardManager.setText(AnnotatedString(text))
-                                noticeText = "Copied redacted report"
+                                if (!isExporting) {
+                                    isExporting = true
+                                    scope.launch {
+                                        try {
+                                            val text = BugReportRecorder.exportFormattedReportAsync(activeFilter).take(200_000)
+                                            clipboardManager.setText(AnnotatedString(text))
+                                            noticeText = "Copied redacted report"
+                                        } finally {
+                                            isExporting = false
+                                        }
+                                    }
+                                }
                             },
+                            enabled = !isExporting,
                             modifier = Modifier.testTag("bug_report_copy_button")
                         ) {
                             Icon(
@@ -147,8 +163,18 @@ fun BugReportSubPage(
                         }
                         IconButton(
                             onClick = {
-                                shareBugReportFile(context, activeFilter)
+                                if (!isExporting) {
+                                    isExporting = true
+                                    scope.launch {
+                                        try {
+                                            shareBugReportFileAsync(context, activeFilter)
+                                        } finally {
+                                            isExporting = false
+                                        }
+                                    }
+                                }
                             },
+                            enabled = !isExporting,
                             modifier = Modifier.testTag("bug_report_share_button")
                         ) {
                             Icon(
@@ -223,10 +249,20 @@ fun BugReportSubPage(
                     if (!showHeader) {
                         FilledTonalButton(
                             onClick = {
-                                val text = BugReportRecorder.exportFormattedReport(activeFilter).take(200_000)
-                                clipboardManager.setText(AnnotatedString(text))
-                                noticeText = "Copied redacted report"
+                                if (!isExporting) {
+                                    isExporting = true
+                                    scope.launch {
+                                        try {
+                                            val text = BugReportRecorder.exportFormattedReportAsync(activeFilter).take(200_000)
+                                            clipboardManager.setText(AnnotatedString(text))
+                                            noticeText = "Copied redacted report"
+                                        } finally {
+                                            isExporting = false
+                                        }
+                                    }
+                                }
                             },
+                            enabled = !isExporting,
                             modifier = Modifier
                                 .heightIn(min = 48.dp)
                                 .testTag("bug_report_copy_inline_button")
@@ -235,8 +271,18 @@ fun BugReportSubPage(
                         }
                         FilledTonalButton(
                             onClick = {
-                                shareBugReportFile(context, activeFilter)
+                                if (!isExporting) {
+                                    isExporting = true
+                                    scope.launch {
+                                        try {
+                                            shareBugReportFileAsync(context, activeFilter)
+                                        } finally {
+                                            isExporting = false
+                                        }
+                                    }
+                                }
                             },
+                            enabled = !isExporting,
                             modifier = Modifier
                                 .heightIn(min = 48.dp)
                                 .testTag("bug_report_share_inline_button")
@@ -468,7 +514,10 @@ private fun AddManualBugReportDialog(
         onDismissRequest = onDismiss,
         title = { Text("Add Bug Report") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     items(BugReportCategory.entries, key = { it.name }) { cat ->
                         FilterChip(
@@ -531,8 +580,8 @@ private fun AddManualBugReportDialog(
     )
 }
 
-private fun shareBugReportFile(context: Context, filterLevel: BugReportLevel?) {
-    val file = BugReportRecorder.exportReportToCacheFile(context, filterLevel)
+private suspend fun shareBugReportFileAsync(context: Context, filterLevel: BugReportLevel?) {
+    val file = BugReportRecorder.exportReportToCacheFileAsync(context, filterLevel)
     val shareIntent = if (file != null) {
         runCatching {
             val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
@@ -548,7 +597,10 @@ private fun shareBugReportFile(context: Context, filterLevel: BugReportLevel?) {
     } ?: Intent(Intent.ACTION_SEND).apply {
         type = "text/plain"
         putExtra(Intent.EXTRA_SUBJECT, "Bridge Diagnostic Report")
-        putExtra(Intent.EXTRA_TEXT, BugReportRecorder.exportFormattedReport(filterLevel).take(120_000))
+        putExtra(
+            Intent.EXTRA_TEXT,
+            BugReportRecorder.exportFormattedReportAsync(filterLevel).take(120_000)
+        )
     }
     runCatching {
         context.startActivity(Intent.createChooser(shareIntent, "Share Bug Report"))

@@ -4,6 +4,7 @@ import com.omni.bridge.diagnostics.BugReportCategory
 import com.omni.bridge.diagnostics.BugReportLevel
 import com.omni.bridge.diagnostics.BugReportRecorder
 import com.omni.bridge.diagnostics.BugReportRedactor
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -98,7 +99,69 @@ class BugReportRecorderTest {
     }
 
     @Test
-    fun `BugReportRecorder persists crashes and manual reports, omits hardware model, and re-redacts dynamic terms on export`() {
+    fun `BugReportRedactor preserves generic words, word boundaries, and large USB telemetry counts while redacting real PII`() {
+        BugReportRedactor.registerSensitiveTerms(
+            listOf("Device", "Phone", "Tablet", "Hotspot", "Android", "123456", "John", "Pixel9Pro")
+        )
+
+        val raw = """
+            Android Device Phone Tablet Hotspot connected to pixel9pro (version 123456)
+            Johnson updated bytes=10737418240 total=21474836480 elapsedMs=12000000000 and 10737418240 bytes
+            John called from 9876543210 tel=9123456789 callerNo=9988776655
+        """.trimIndent()
+
+        val scrubbed = BugReportRedactor.redact(raw, maxLength = 2000)
+        assertTrue(scrubbed.contains("Android Device Phone Tablet Hotspot"))
+        assertTrue(scrubbed.contains("version 123456"))
+        assertTrue("Word boundary must protect Johnson", scrubbed.contains("Johnson updated"))
+        assertTrue(scrubbed.contains("bytes=10737418240"))
+        assertTrue(scrubbed.contains("total=21474836480"))
+        assertTrue(scrubbed.contains("elapsedMs=12000000000"))
+        assertTrue(scrubbed.contains("10737418240 bytes"))
+
+        assertFalse("Case-insensitive peer name must be scrubbed", scrubbed.contains("pixel9pro"))
+        assertFalse("Exact dynamic name John must be scrubbed", scrubbed.contains("John called"))
+        assertFalse(scrubbed.contains("9876543210"))
+        assertFalse(scrubbed.contains("9123456789"))
+        assertFalse(scrubbed.contains("9988776655"))
+        assertTrue(scrubbed.contains("[PHONE]"))
+    }
+
+    @Test
+    fun `BugReportRedactor preserves hardware diagnostic codes and strips accidental PII in radio or OS errors`() {
+        BugReportRedactor.registerSensitiveTerms(listOf("MyOfficePixel"))
+        val raw = """
+            Bluetooth control socket connected via BLE_L2CAP(psm=135,try=1) | bleRpa=false
+            Wi-Fi Direct peer connect failed | code=2 desc=Wi-Fi Direct busy peer=MyOfficePixel ip=192.168.49.1 mac=AA:BB:CC:DD:EE:FF
+            Call audio route updated | route=8 supported=15 muted=false
+            granted=2 denied=CAMERA,NEARBY_WIFI_DEVICES
+        """.trimIndent()
+
+        val scrubbed = BugReportRedactor.redact(raw, maxLength = 2000)
+        assertTrue(scrubbed.contains("BLE_L2CAP(psm=135,try=1)"))
+        assertTrue(scrubbed.contains("code=2"))
+        assertTrue(scrubbed.contains("route=8 supported=15 muted=false"))
+        assertTrue(scrubbed.contains("granted=2 denied=CAMERA,NEARBY_WIFI_DEVICES"))
+        assertFalse(scrubbed.contains("MyOfficePixel"))
+        assertFalse(scrubbed.contains("192.168.49.1"))
+        assertFalse(scrubbed.contains("CC:DD:EE"))
+        assertTrue(scrubbed.contains("[IP]"))
+        assertTrue(scrubbed.contains("AA:BB:**:**:**:FF"))
+    }
+
+    @Test
+    fun `BugReportRedactor caps dynamic terms at 128 without unbounded retention`() {
+        val terms = (1..150).map { "PeerDeviceName_$it" }
+        BugReportRedactor.registerSensitiveTerms(terms)
+
+        val sample = "old=PeerDeviceName_1 new=PeerDeviceName_150"
+        val scrubbed = BugReportRedactor.redact(sample, maxLength = 500)
+        assertTrue("Oldest evicted term beyond 128 cap should not remain retained", scrubbed.contains("PeerDeviceName_1"))
+        assertFalse("Most recent term must remain actively redacted", scrubbed.contains("PeerDeviceName_150"))
+    }
+
+    @Test
+    fun `BugReportRecorder persists crashes and manual reports, omits hardware model, and re-redacts dynamic terms on async export`() = runBlocking {
         val dir = tempFolder.newFolder("diag")
         BugReportRecorder.initForTesting(dir, appVersion = "2.4.0", androidSdk = 35)
         BugReportRecorder.clearAll()
@@ -142,7 +205,7 @@ class BugReportRecorderTest {
         // Register a peer name *after* recording and verify export retroactively scrubs it
         BugReportRedactor.registerSensitiveTerms(listOf("LateRegisteredPeer"))
 
-        val exported = BugReportRecorder.exportFormattedReport()
+        val exported = BugReportRecorder.exportFormattedReportAsync()
         assertTrue(exported.contains("Bridge Diagnostic Bug Report"))
         assertTrue(exported.contains("Android API: 35 | App: 2.4.0"))
         assertFalse(exported.contains("Device:"))

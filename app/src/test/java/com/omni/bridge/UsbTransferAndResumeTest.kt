@@ -1,6 +1,7 @@
 package com.omni.bridge
 
 import android.content.Context
+import android.content.Intent
 import androidx.test.core.app.ApplicationProvider
 import com.omni.bridge.security.LinkCipherSuite
 import com.omni.bridge.security.LinkRole
@@ -8,12 +9,16 @@ import com.omni.bridge.security.LinkSeal
 import com.omni.bridge.usb.InsufficientStorageException
 import com.omni.bridge.usb.Usb20GbTransferEngine
 import com.omni.bridge.usb.UsbOneSecondSpeedMonitor
+import com.omni.bridge.usb.UsbTransferCoordinator
 import com.omni.bridge.usb.WiredUsbLink
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -236,5 +241,40 @@ class UsbTransferAndResumeTest {
         assertEquals(50.0, snap2.averageMbPerSec, 0.01)
         assertEquals(100_000_000L, snap2.bytesTransferred)
         assertEquals(0L, snap2.etaSeconds)
+    }
+
+    @Test
+    @Suppress("DEPRECATION")
+    fun `UsbTransferCoordinator refreshRole clears charge-only error when data cable recovers`() = runBlocking {
+        val usbChargeOnly = Intent("android.hardware.usb.action.USB_STATE").apply {
+            putExtra("connected", true)
+            putExtra("configured", false)
+        }
+        context.sendStickyBroadcast(usbChargeOnly)
+
+        val coordinator = UsbTransferCoordinator(context)
+        try {
+            coordinator.refreshRole()
+            val chargeOnlyState = withTimeout(5_000L) {
+                coordinator.state.first { it.isChargeOnlyCable }
+            }
+            assertEquals("Charge-only cable detected", chargeOnlyState.errorMessage)
+
+            val usbDataConfigured = Intent("android.hardware.usb.action.USB_STATE").apply {
+                putExtra("connected", true)
+                putExtra("configured", true)
+            }
+            context.sendStickyBroadcast(usbDataConfigured)
+
+            coordinator.refreshRole()
+            val recoveredState = withTimeout(5_000L) {
+                coordinator.state.first { !it.isChargeOnlyCable }
+            }
+            assertNull(recoveredState.errorMessage)
+            context.removeStickyBroadcast(usbDataConfigured)
+        } finally {
+            context.removeStickyBroadcast(usbChargeOnly)
+            coordinator.cancelActive()
+        }
     }
 }

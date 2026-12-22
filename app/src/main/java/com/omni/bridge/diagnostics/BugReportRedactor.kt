@@ -2,7 +2,7 @@ package com.omni.bridge.diagnostics
 
 import java.io.PrintWriter
 import java.io.StringWriter
-import java.util.concurrent.CopyOnWriteArraySet
+import java.util.Locale
 
 /**
  * Strips personal information, contacts, phone numbers, SMS content, emails,
@@ -11,7 +11,29 @@ import java.util.concurrent.CopyOnWriteArraySet
  */
 object BugReportRedactor {
 
-    private val dynamicSensitiveTerms = CopyOnWriteArraySet<String>()
+    private const val MAX_DYNAMIC_TERMS = 128
+    private const val MAX_FIELD_LENGTH = 600
+    private const val MAX_STACK_LENGTH = 2_400
+
+    private val NON_SENSITIVE_GENERIC_WORDS = setOf(
+        "bridge", "device", "phone", "tablet", "mobile", "android", "speaker", "speakers",
+        "hotspot", "router", "nearby", "unknown", "connected", "disconnected", "connecting",
+        "error", "warning", "default", "secondary", "primary", "backup", "media", "audio",
+        "video", "bluetooth", "wifi", "wi-fi", "direct", "none", "null", "local", "server",
+        "client", "system", "transfer", "files", "file", "calls", "call", "pairing", "paired",
+        "host", "receiver", "usb", "ncm", "aoa"
+    )
+
+    private val TELEMETRY_NUMERIC_KEYS = setOf(
+        "bytes", "bytestransferred", "total", "totalbytes", "size", "offset",
+        "resumedfrom", "elapsedms", "durationms", "timestampms", "versioncode", "tx", "rx"
+    )
+
+    private val dynamicTermsLock = Any()
+    private val dynamicTermEntries = LinkedHashMap<String, Pair<String, Regex>>()
+
+    @Volatile
+    private var cachedDynamicMatchers: List<Regex> = emptyList()
 
     private val PEM_BLOCK_REGEX = Regex(
         """-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----""",
@@ -47,7 +69,7 @@ object BugReportRedactor {
     )
 
     private val KEY_VALUE_SECRET_REGEX = Regex(
-        """\b(password|passphrase|passwd|pwd|token|sessionAuthToken|activeWebClientToken|pairwiseSecret(?:Hex)?|groupKey|secret|api[_-]?key|authorization|hmac|otp|pin|verification[_-]?code|wifiPassphrase|hotspotPassword|private[_-]?key|phone(?:Number)?|mobile|mob(?:ile)?_?no|contact(?:Name)?|caller(?:Name|Id|Number)?|sender(?:Number|Name)?|recipient|sms(?:Body|Text)?|msgBody|email|ssid|bssid|wifiSsid|directSsid|savedHotspotSsid|peerName|deviceName|customName|displayName|fileName|targetNcmHost|senderIp|peerIp|ipAddress|hostIp)\s*([=:])\s*("[^"]*"|'[^']*'|[^\s,;}\]]+)""",
+        """\b(password|passphrase|passwd|pwd|token|sessionAuthToken|activeWebClientToken|pairwiseSecret(?:Hex)?|groupKey|secret|api[_-]?key|authorization|hmac|otp|pin|verification[_-]?code|wifiPassphrase|hotspotPassword|private[_-]?key|phone(?:Number)?|tel(?:ephone)?|mobile|mob(?:ile)?_?no|contact(?:Name)?|caller(?:Name|Id|Number|No)?|sender(?:Number|Name)?|recipient|sms(?:Body|Text)?|msgBody|email|ssid|bssid|wifiSsid|directSsid|savedHotspotSsid|peerName|deviceName|customName|displayName|fileName|targetNcmHost|senderIp|peerIp|ipAddress|hostIp)\s*([=:])\s*("[^"]*"|'[^']*'|[^\s,;}\]]+)""",
         setOf(RegexOption.IGNORE_CASE)
     )
 
@@ -61,15 +83,15 @@ object BugReportRedactor {
     )
 
     // Matches international/local phone numbers (+1 555-123-4567, (987) 654-3210, 9876543210)
-    // without colliding with short IDs, ports, byte counts, or HH:mm:ss timestamps.
+    // while preserving explicit telemetry counters (e.g. bytes=10737418240, elapsedMs=1200000000).
     private val PHONE_PLUS_REGEX = Regex(
         """\+\d[\d\s().-]{6,}\d"""
     )
     private val PHONE_GROUPED_REGEX = Regex(
         """(?<!\w)(?:\(\d{2,4}\)\s?|\d{2,4}[-\s])\d{3,4}[-\s]\d{3,4}(?!\w)"""
     )
-    private val PHONE_PLAIN_10_TO_15_REGEX = Regex(
-        """(?<![A-Za-z0-9._:-])\d{10,15}(?![A-Za-z0-9._:-])"""
+    private val PHONE_PLAIN_10_TO_15_WITH_KEY_REGEX = Regex(
+        """(?:(\b[A-Za-z0-9_]+)(\s*=\s*))?(?<![A-Za-z0-9._:-])(\d{10,15})(?![A-Za-z0-9._:-])(\s*(?:bytes?|ms)\b)?"""
     )
 
     private val MAC_ADDRESS_REGEX = Regex(
@@ -92,20 +114,45 @@ object BugReportRedactor {
         """(?<![A-Za-z0-9._/])[A-Za-z0-9+/_-]{24,}={1,2}(?![A-Za-z0-9])"""
     )
 
-    private const val MAX_FIELD_LENGTH = 600
-    private const val MAX_STACK_LENGTH = 2_400
-
     fun registerSensitiveTerms(terms: Collection<String>) {
-        terms.forEach { term ->
-            val clean = term.trim()
-            if (clean.length >= 4 && !clean.equals("Bridge", ignoreCase = true)) {
-                dynamicSensitiveTerms.add(clean)
+        synchronized(dynamicTermsLock) {
+            var changed = false
+            terms.forEach { rawTerm ->
+                val clean = rawTerm.trim()
+                val lower = clean.lowercase(Locale.US)
+                val hasLetter = clean.any { it.isLetter() }
+                if (clean.length < 4 || !hasLetter || lower in NON_SENSITIVE_GENERIC_WORDS) {
+                    return@forEach
+                }
+                if (dynamicTermEntries.containsKey(lower)) {
+                    return@forEach
+                }
+                if (dynamicTermEntries.size >= MAX_DYNAMIC_TERMS) {
+                    val oldestKey = dynamicTermEntries.keys.firstOrNull()
+                    if (oldestKey != null) {
+                        dynamicTermEntries.remove(oldestKey)
+                    }
+                }
+                val matcher = Regex(
+                    """(?<![A-Za-z0-9])${Regex.escape(clean)}(?![A-Za-z0-9])""",
+                    setOf(RegexOption.IGNORE_CASE)
+                )
+                dynamicTermEntries[lower] = clean to matcher
+                changed = true
+            }
+            if (changed) {
+                cachedDynamicMatchers = dynamicTermEntries.values
+                    .sortedByDescending { it.first.length }
+                    .map { it.second }
             }
         }
     }
 
     fun clearSensitiveTermsForTesting() {
-        dynamicSensitiveTerms.clear()
+        synchronized(dynamicTermsLock) {
+            dynamicTermEntries.clear()
+            cachedDynamicMatchers = emptyList()
+        }
     }
 
     fun redact(raw: String, maxLength: Int = MAX_FIELD_LENGTH): String {
@@ -123,18 +170,28 @@ object BugReportRedactor {
         out = EMAIL_REGEX.replace(out, "[EMAIL]")
         out = PHONE_PLUS_REGEX.replace(out, "[PHONE]")
         out = PHONE_GROUPED_REGEX.replace(out, "[PHONE]")
-        out = PHONE_PLAIN_10_TO_15_REGEX.replace(out, "[PHONE]")
+        out = PHONE_PLAIN_10_TO_15_WITH_KEY_REGEX.replace(out) { match ->
+            val key = match.groupValues[1]
+            val eq = match.groupValues[2]
+            val unitSuffix = match.groupValues[4]
+            if ((key.isNotEmpty() && key.lowercase(Locale.US) in TELEMETRY_NUMERIC_KEYS) ||
+                unitSuffix.isNotBlank()
+            ) {
+                match.value
+            } else {
+                "$key$eq[PHONE]$unitSuffix"
+            }
+        }
         out = MAC_ADDRESS_REGEX.replace(out) { "${it.groupValues[1]}:**:**:**:${it.groupValues[2]}" }
         out = IPV4_REGEX.replace(out, "[IP]")
         out = IPV6_REGEX.replace(out, "[IPv6]")
         out = LONG_HEX_SECRET_REGEX.replace(out, "[SECRET_HEX]")
         out = BASE64_SECRET_REGEX.replace(out, "[SECRET_B64]")
 
-        if (dynamicSensitiveTerms.isNotEmpty()) {
-            dynamicSensitiveTerms.sortedByDescending { it.length }.forEach { term ->
-                if (out.contains(term, ignoreCase = true)) {
-                    out = out.replace(term, "[PRIVATE_VALUE]", ignoreCase = true)
-                }
+        val matchers = cachedDynamicMatchers
+        if (matchers.isNotEmpty()) {
+            matchers.forEach { matcher ->
+                out = matcher.replace(out, "[PRIVATE_VALUE]")
             }
         }
         return if (out.length > maxLength) out.take(maxLength) + "…" else out

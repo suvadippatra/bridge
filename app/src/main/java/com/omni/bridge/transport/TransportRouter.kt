@@ -322,14 +322,14 @@ class TransportRouter(
     ) {
         val now = System.currentTimeMillis()
         val current = _connectAttempt.value
-        val sameAttempt = current != null && current.peerKey.equals(targetKey, ignoreCase = true) && current.isActive
+        val activeCurrent = current?.takeIf { it.peerKey.equals(targetKey, ignoreCase = true) && it.isActive }
         val mappedTransport = when {
             transportLabel.contains("Direct", ignoreCase = true) -> TransportType.WIFI_DIRECT
             transportLabel.contains("Hotspot", ignoreCase = true) -> TransportType.HOTSPOT_AP
             transportLabel.contains("BLE", ignoreCase = true) -> TransportType.BLE_GATT
             transportLabel.contains("Bluetooth", ignoreCase = true) || transportLabel.contains("BT", ignoreCase = true) -> TransportType.BLUETOOTH_RFCOMM
             transportLabel.contains("Wi-Fi", ignoreCase = true) || transportLabel.contains("LAN", ignoreCase = true) -> TransportType.LAN_MDNS
-            sameAttempt -> current?.transport ?: TransportType.NONE
+            activeCurrent != null -> activeCurrent.transport
             else -> TransportType.NONE
         }
         if (targetName.isNotBlank() || targetKey.isNotBlank()) {
@@ -337,8 +337,8 @@ class TransportRouter(
                 listOf(targetKey, targetName)
             )
         }
-        val effectiveSessionKind = if (sameAttempt && current != null && sessionKind == ConnectSessionKind.PERMANENT_PAIR) {
-            current.sessionKind
+        val effectiveSessionKind = if (activeCurrent != null && sessionKind == ConnectSessionKind.PERMANENT_PAIR) {
+            activeCurrent.sessionKind
         } else {
             sessionKind
         }
@@ -365,10 +365,10 @@ class TransportRouter(
                 ).joinToString(" | ")
             )
         }
-        val startedAt = if (sameAttempt && current != null) current.startedAtMs else now
+        val startedAt = activeCurrent?.startedAtMs ?: now
         _connectAttempt.value = ConnectAttemptState(
             peerKey = targetKey,
-            peerName = targetName.ifBlank { current?.peerName ?: targetKey },
+            peerName = targetName.ifBlank { activeCurrent?.peerName ?: targetKey },
             transport = mappedTransport,
             sessionKind = effectiveSessionKind,
             stage = stage,

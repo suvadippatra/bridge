@@ -63,6 +63,12 @@ class CallNotificationListener : NotificationListenerService() {
         super.onListenerConnected()
         activeInstance = this
         _isConnected.value = true
+        com.omni.bridge.diagnostics.BugReportRecorder.record(
+            level = com.omni.bridge.diagnostics.BugReportLevel.BACKGROUND,
+            category = com.omni.bridge.diagnostics.BugReportCategory.CALLS_SMS,
+            feature = "CallNotificationListener",
+            summary = "NotificationListener bound by OS"
+        )
         HybridTransportService.activeRouter?.replayActiveNotificationsToPeer("")
     }
 
@@ -71,6 +77,12 @@ class CallNotificationListener : NotificationListenerService() {
             activeInstance = null
         }
         _isConnected.value = false
+        com.omni.bridge.diagnostics.BugReportRecorder.record(
+            level = com.omni.bridge.diagnostics.BugReportLevel.WARNING,
+            category = com.omni.bridge.diagnostics.BugReportCategory.CALLS_SMS,
+            feature = "CallNotificationListener",
+            summary = "NotificationListener unbound by OS"
+        )
         super.onListenerDisconnected()
     }
 

@@ -971,6 +971,7 @@ class BluetoothRfcommTransport(
                     val bleHandle = liveDeviceHandles[bleMac] ?: liveDeviceHandles[mac] ?: device
                     isBleOnlyRpa = entry?.isBleRpaOnly == true
 
+                    var connectedViaStage = "none"
                     // Stage 0: BLE Insecure L2CAP CoC (Android 10+ <-> Android 10+) using live ScanResult.device handle
                     if (knownL2capPsm > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         onConnectStageChanged(mac, "Trying BLE L2CAP link")
@@ -984,7 +985,10 @@ class BluetoothRfcommTransport(
                                 timeoutMs = 4_500L,
                                 trackingMac = mac
                             )
-                            if (sock != null) break
+                            if (sock != null) {
+                                connectedViaStage = "BLE_L2CAP(psm=$latestPsm,try=$attempt)"
+                                break
+                            }
                             if (attempt == 1) kotlinx.coroutines.delay(350L)
                         }
                     }
@@ -994,6 +998,11 @@ class BluetoothRfcommTransport(
                         it.isNotEmpty() && !it.startsWith("Bridge ", ignoreCase = true) && !isRawMacAddress(it)
                     }.orEmpty()
                     val peerDeviceId = entry?.peerDeviceId?.trim().orEmpty()
+                    if (peerFriendlyName.isNotEmpty() || peerDeviceId.isNotEmpty()) {
+                        com.omni.bridge.diagnostics.BugReportRedactor.registerSensitiveTerms(
+                            listOf(peerFriendlyName, peerDeviceId)
+                        )
+                    }
                     var classicMac = entry?.classicMacAddress?.takeIf { it.isNotBlank() }
                         ?: if (!isBleOnlyRpa) mac else ""
                     if (classicMac.isBlank()) {
@@ -1051,6 +1060,7 @@ class BluetoothRfcommTransport(
                                 timeoutMs = 4_000L,
                                 trackingMac = mac
                             )
+                            if (sock != null) connectedViaStage = "ClassicInsecureRFCOMM"
 
                             if (sock == null && hasConnectPermission()) {
                                 onConnectStageChanged(mac, "Refreshing Bluetooth SDP")
@@ -1061,19 +1071,30 @@ class BluetoothRfcommTransport(
                                     timeoutMs = 3_500L,
                                     trackingMac = mac
                                 )
+                                if (sock != null) connectedViaStage = "ClassicRFCOMM_AfterSDP"
                             }
 
                             if (sock == null) {
                                 onConnectStageChanged(mac, "Trying secure RFCOMM")
-                                sock = tryConnectSocketWithTimeout(
+                                val secSock = tryConnectSocketWithTimeout(
                                     createSocket = { classicHandle.createRfcommSocketToServiceRecord(SECURE_CONTROL_UUID) },
                                     timeoutMs = 3_000L,
                                     trackingMac = mac
-                                ) ?: tryConnectSocketWithTimeout(
-                                    createSocket = { classicHandle.createRfcommSocketToServiceRecord(CONTROL_UUID) },
-                                    timeoutMs = 2_500L,
-                                    trackingMac = mac
                                 )
+                                if (secSock != null) {
+                                    sock = secSock
+                                    connectedViaStage = "ClassicSecureUUID"
+                                } else {
+                                    val secFallbackSock = tryConnectSocketWithTimeout(
+                                        createSocket = { classicHandle.createRfcommSocketToServiceRecord(CONTROL_UUID) },
+                                        timeoutMs = 2_500L,
+                                        trackingMac = mac
+                                    )
+                                    if (secFallbackSock != null) {
+                                        sock = secFallbackSock
+                                        connectedViaStage = "ClassicSecureCtrlUUID"
+                                    }
+                                }
                             }
 
                             if (sock == null) {
@@ -1085,7 +1106,10 @@ class BluetoothRfcommTransport(
                                         timeoutMs = 1_800L,
                                         trackingMac = mac
                                     )
-                                    if (sock != null) break
+                                    if (sock != null) {
+                                        connectedViaStage = "ReflectionRFCOMM(ch=$rfcommChannel)"
+                                        break
+                                    }
                                 }
                             }
 
@@ -1095,9 +1119,25 @@ class BluetoothRfcommTransport(
                                 if (initiated) {
                                     onConnectStageChanged(mac, "Waiting for Bluetooth bond prompt")
                                     Log.d(TAG, "Initiated Bluetooth bonding for unbonded peer $classicMac")
+                                    com.omni.bridge.diagnostics.BugReportRecorder.record(
+                                        level = com.omni.bridge.diagnostics.BugReportLevel.BACKGROUND,
+                                        category = com.omni.bridge.diagnostics.BugReportCategory.PAIRING,
+                                        feature = "BluetoothRfcommTransport",
+                                        summary = "Initiated Classic Bluetooth bond prompt",
+                                        detail = "bleRpa=$isBleOnlyRpa"
+                                    )
                                 }
                             }
                         }
+                    }
+                    if (sock != null) {
+                        com.omni.bridge.diagnostics.BugReportRecorder.record(
+                            level = com.omni.bridge.diagnostics.BugReportLevel.BACKGROUND,
+                            category = com.omni.bridge.diagnostics.BugReportCategory.CONNECTION,
+                            feature = "BluetoothRfcommTransport",
+                            summary = "Bluetooth control socket connected via $connectedViaStage",
+                            detail = "psm=$knownL2capPsm bleRpa=$isBleOnlyRpa"
+                        )
                     }
                     sock
                 }
@@ -1119,6 +1159,13 @@ class BluetoothRfcommTransport(
                         } else {
                             "Bluetooth connection timed out — ensure Bridge is open and visible on peer"
                         }
+                        com.omni.bridge.diagnostics.BugReportRecorder.record(
+                            level = com.omni.bridge.diagnostics.BugReportLevel.WARNING,
+                            category = com.omni.bridge.diagnostics.BugReportCategory.CONNECTION,
+                            feature = "BluetoothRfcommTransport",
+                            summary = "Bluetooth control connect failed or timed out",
+                            detail = "l2capPsm=$knownL2capPsm classicKnown=${resolvedClassicMac.isNotBlank()} bleRpa=$isBleOnlyRpa reason=${reason.take(90)}"
+                        )
                         onSocketConnectFailed(mac, reason)
                     }
                 }
@@ -1142,6 +1189,13 @@ class BluetoothRfcommTransport(
                         }
                     }.onFailure { e ->
                         Log.d(TAG, "BT Audio connect skipped for $mac: ${e.message}")
+                        com.omni.bridge.diagnostics.BugReportRecorder.record(
+                            level = com.omni.bridge.diagnostics.BugReportLevel.WARNING,
+                            category = com.omni.bridge.diagnostics.BugReportCategory.AUDIO_CAST,
+                            feature = "BluetoothRfcommTransport",
+                            summary = "Bluetooth audio RFCOMM channel skipped",
+                            detail = "${e.javaClass.simpleName}: ${e.message.orEmpty()}"
+                        )
                     }
                 }
             } finally {

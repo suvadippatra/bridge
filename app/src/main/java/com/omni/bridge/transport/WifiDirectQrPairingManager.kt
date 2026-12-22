@@ -390,12 +390,25 @@ class WifiDirectQrPairingManager(
                             override fun onFailure(rAuto: Int) {
                                 val msg = "Wi-Fi Direct join failed (code=$rAuto)"
                                 _lastScanStatus.value = msg
+                                com.omni.bridge.diagnostics.BugReportRecorder.record(
+                                    level = com.omni.bridge.diagnostics.BugReportLevel.WARNING,
+                                    category = com.omni.bridge.diagnostics.BugReportCategory.PAIRING,
+                                    feature = "WifiDirectQrPairing",
+                                    summary = "QR Wi-Fi Direct fallback join failed",
+                                    detail = "code=$rAuto"
+                                )
                                 mainHandler.post { onFailed(msg) }
                             }
                         })
                     } else {
                         val msg = "Wi-Fi Direct unavailable on this device"
                         _lastScanStatus.value = msg
+                        com.omni.bridge.diagnostics.BugReportRecorder.record(
+                            level = com.omni.bridge.diagnostics.BugReportLevel.WARNING,
+                            category = com.omni.bridge.diagnostics.BugReportCategory.PAIRING,
+                            feature = "WifiDirectQrPairing",
+                            summary = "Wi-Fi Direct manager/channel unavailable during QR join"
+                        )
                         mainHandler.post { onFailed(msg) }
                     }
                 }
@@ -430,12 +443,26 @@ class WifiDirectQrPairingManager(
                                 override fun onFailure(rAuto: Int) {
                                     val msg = "Wi-Fi Direct join failed (code=$rAuto)"
                                     _lastScanStatus.value = msg
+                                    com.omni.bridge.diagnostics.BugReportRecorder.record(
+                                        level = com.omni.bridge.diagnostics.BugReportLevel.WARNING,
+                                        category = com.omni.bridge.diagnostics.BugReportCategory.PAIRING,
+                                        feature = "WifiDirectQrPairing",
+                                        summary = "QR Wi-Fi Direct join failed after AUTO retry",
+                                        detail = "primaryCode=$rPrimary autoCode=$rAuto"
+                                    )
                                     mainHandler.post { onFailed(msg) }
                                 }
                             })
                         } else {
                             val msg = "Wi-Fi Direct join failed (code=$rPrimary)"
                             _lastScanStatus.value = msg
+                            com.omni.bridge.diagnostics.BugReportRecorder.record(
+                                level = com.omni.bridge.diagnostics.BugReportLevel.WARNING,
+                                category = com.omni.bridge.diagnostics.BugReportCategory.PAIRING,
+                                feature = "WifiDirectQrPairing",
+                                summary = "QR Wi-Fi Direct join failed",
+                                detail = "code=$rPrimary"
+                            )
                             mainHandler.post { onFailed(msg) }
                         }
                     }
@@ -757,11 +784,29 @@ class WifiDirectQrPairingManager(
             cameraManager.openCamera(cameraId, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) { cameraDevice = camera; startCaptureSession(camera, textureView, reader, handler) }
                 override fun onDisconnected(camera: CameraDevice) { runCatching { camera.close() }; stopCameraQrScanner() }
-                override fun onError(camera: CameraDevice, error: Int) { runCatching { camera.close() }; _lastScanStatus.value = "Camera error ($error)"; stopCameraQrScanner() }
+                override fun onError(camera: CameraDevice, error: Int) {
+                    runCatching { camera.close() }
+                    _lastScanStatus.value = "Camera error ($error)"
+                    com.omni.bridge.diagnostics.BugReportRecorder.record(
+                        level = com.omni.bridge.diagnostics.BugReportLevel.ERROR,
+                        category = com.omni.bridge.diagnostics.BugReportCategory.PAIRING,
+                        feature = "WifiDirectQrPairing.camera",
+                        summary = "QR camera device error",
+                        detail = "errorCode=$error"
+                    )
+                    stopCameraQrScanner()
+                }
             }, handler)
             true
         }.getOrElse { e ->
             Log.w(TAG, "Unable to open camera for QR scan: ${e.message}")
+            com.omni.bridge.diagnostics.BugReportRecorder.record(
+                level = com.omni.bridge.diagnostics.BugReportLevel.ERROR,
+                category = com.omni.bridge.diagnostics.BugReportCategory.PAIRING,
+                feature = "WifiDirectQrPairing.camera",
+                summary = "Unable to open QR camera",
+                detail = "${e.javaClass.simpleName}: ${e.message.orEmpty()}"
+            )
             stopCameraQrScanner()
             false
         }
@@ -792,7 +837,15 @@ class WifiDirectQrPairingManager(
             @Suppress("DEPRECATION")
             camera.createCaptureSession(targets, object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(session: CameraCaptureSession) { captureSession = session; runCatching { session.setRepeatingRequest(reqBuilder.build(), null, handler) } }
-                override fun onConfigureFailed(session: CameraCaptureSession) { _lastScanStatus.value = "Camera preview configuration failed" }
+                override fun onConfigureFailed(session: CameraCaptureSession) {
+                    _lastScanStatus.value = "Camera preview configuration failed"
+                    com.omni.bridge.diagnostics.BugReportRecorder.record(
+                        level = com.omni.bridge.diagnostics.BugReportLevel.WARNING,
+                        category = com.omni.bridge.diagnostics.BugReportCategory.PAIRING,
+                        feature = "WifiDirectQrPairing.camera",
+                        summary = "QR camera preview configuration failed"
+                    )
+                }
             }, handler)
         }
     }

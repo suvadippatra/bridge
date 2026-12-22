@@ -128,7 +128,16 @@ fun PermissionOnboardingScreen(
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) {
+    ) { grants ->
+        val denied = grants.filterValues { !it }.keys.map { it.substringAfterLast('.') }
+        val grantedCount = grants.count { it.value }
+        com.omni.bridge.diagnostics.BugReportRecorder.record(
+            level = if (denied.isEmpty()) com.omni.bridge.diagnostics.BugReportLevel.ACTIVITY else com.omni.bridge.diagnostics.BugReportLevel.WARNING,
+            category = com.omni.bridge.diagnostics.BugReportCategory.SYSTEM,
+            feature = "PermissionOnboarding",
+            summary = if (denied.isEmpty()) "All $grantedCount requested permissions granted" else "Runtime permission prompt completed with denials",
+            detail = if (denied.isEmpty()) "" else "granted=$grantedCount denied=${denied.joinToString(",")}"
+        )
         refreshTick++
         onPermissionsUpdated()
         advanceOrFinish()
@@ -629,7 +638,18 @@ fun PreConnectPermissionSheet(
     val context = LocalContext.current
     val runtimeLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) { onRecheckRequirements() }
+    ) { grants ->
+        val denied = grants.filterValues { !it }.keys.map { it.substringAfterLast('.') }
+        val grantedCount = grants.count { it.value }
+        com.omni.bridge.diagnostics.BugReportRecorder.record(
+            level = if (denied.isEmpty()) com.omni.bridge.diagnostics.BugReportLevel.ACTIVITY else com.omni.bridge.diagnostics.BugReportLevel.WARNING,
+            category = com.omni.bridge.diagnostics.BugReportCategory.SYSTEM,
+            feature = "PreConnectPermissionSheet",
+            summary = if (denied.isEmpty()) "Pre-connect permissions granted ($grantedCount)" else "Pre-connect permissions partially denied",
+            detail = if (denied.isEmpty()) "" else "granted=$grantedCount denied=${denied.joinToString(",")}"
+        )
+        onRecheckRequirements()
+    }
     val activityLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { onRecheckRequirements() }

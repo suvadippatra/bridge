@@ -6,10 +6,12 @@ import android.os.Build
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -18,6 +20,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.Executors
 
 enum class BugReportLevel(val label: String) {
     ACTIVITY("Activity"),
@@ -58,7 +61,8 @@ data class BugReportEntry(
  * Privacy-safe, persistent local bug report and diagnostic activity recorder.
  * Stores a bounded JSONL ring buffer in internal app storage (`filesDir/diagnostics/`).
  * All entries pass through [BugReportRedactor] before entering memory or disk and again on export.
- * Disk hydration runs asynchronously off the main thread while crashes flush synchronously.
+ * Disk hydration and normal log writes run asynchronously on a dedicated single-thread IO executor,
+ * while uncaught crashes flush synchronously before process termination.
  */
 object BugReportRecorder {
 
@@ -70,7 +74,10 @@ object BugReportRecorder {
     private const val MAX_ENTRIES = 500
     private const val BURST_DEDUP_MS = 2_000L
 
-    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val persistenceDispatcher = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "BugReportPersistence").apply { isDaemon = true }
+    }.asCoroutineDispatcher()
+    private val ioScope = CoroutineScope(SupervisorJob() + persistenceDispatcher)
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -78,6 +85,7 @@ object BugReportRecorder {
     }
 
     private val lock = Any()
+    private val fileIoLock = Any()
 
     @Volatile
     private var logFile: File? = null
@@ -94,6 +102,9 @@ object BugReportRecorder {
     @Volatile
     private var clearedGeneration: Long = 0L
 
+    @Volatile
+    private var isTestingMode: Boolean = false
+
     private val _entries = MutableStateFlow<List<BugReportEntry>>(emptyList())
     val entries: StateFlow<List<BugReportEntry>> = _entries.asStateFlow()
 
@@ -109,6 +120,7 @@ object BugReportRecorder {
         val file = File(dir, FILE_NAME)
         val genAtInit: Long
         synchronized(lock) {
+            isTestingMode = false
             prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             _isRecordingEnabled.value = prefs?.getBoolean(KEY_RECORDING_ENABLED, true) ?: true
             cachedAppVersion = versionName
@@ -118,10 +130,10 @@ object BugReportRecorder {
             genAtInit = clearedGeneration
         }
         ioScope.launch {
-            val loadedFromDisk = loadFromFile(file)
+            val loadedFromDisk = synchronized(fileIoLock) { loadFromFile(file) }
             if (loadedFromDisk.isEmpty()) return@launch
-            synchronized(lock) {
-                if (clearedGeneration != genAtInit || logFile != file) return@synchronized
+            val cappedToRewrite: List<BugReportEntry>? = synchronized(lock) {
+                if (clearedGeneration != genAtInit || logFile != file) return@synchronized null
                 val inMemory = _entries.value
                 val knownIds = HashSet<String>(inMemory.size + loadedFromDisk.size)
                 val merged = ArrayList<BugReportEntry>(MAX_ENTRIES)
@@ -136,8 +148,13 @@ object BugReportRecorder {
                 merged.sortByDescending { it.timestampMs }
                 val capped = merged.take(MAX_ENTRIES)
                 _entries.value = capped
-                if (inMemory.isNotEmpty()) {
-                    rewriteFileLocked(capped)
+                if (inMemory.isNotEmpty()) capped else null
+            }
+            if (cappedToRewrite != null) {
+                synchronized(fileIoLock) {
+                    if (clearedGeneration == genAtInit && logFile == file) {
+                        rewriteFileLocked(file, cappedToRewrite)
+                    }
                 }
             }
         }
@@ -151,15 +168,17 @@ object BugReportRecorder {
         appVersion: String = "test",
         androidSdk: Int = 34
     ) {
+        if (!directory.exists()) runCatching { directory.mkdirs() }
+        val file = File(directory, FILE_NAME)
+        val loaded = synchronized(fileIoLock) { loadFromFile(file) }
         synchronized(lock) {
+            isTestingMode = true
             prefs = null
             _isRecordingEnabled.value = true
             cachedAppVersion = appVersion
             cachedAndroidSdk = androidSdk
-            if (!directory.exists()) runCatching { directory.mkdirs() }
-            val file = File(directory, FILE_NAME)
             logFile = file
-            _entries.value = loadFromFile(file)
+            _entries.value = loaded
         }
     }
 
@@ -188,6 +207,13 @@ object BugReportRecorder {
         val safeStack = if (stackTrace.isBlank()) "" else BugReportRedactor.redact(stackTrace, 2_400)
         val now = System.currentTimeMillis()
 
+        val entry: BugReportEntry
+        val updated: List<BugReportEntry>
+        val needsRewrite: Boolean
+        val targetFile: File?
+        val genAtWrite: Long
+        val syncWrite: Boolean
+
         synchronized(lock) {
             val current = _entries.value
             if (!alwaysRecord) {
@@ -203,7 +229,7 @@ object BugReportRecorder {
                 }
             }
 
-            val entry = BugReportEntry(
+            entry = BugReportEntry(
                 id = "br-${now}-${UUID.randomUUID().toString().take(6)}",
                 timestampMs = now,
                 level = level,
@@ -216,12 +242,35 @@ object BugReportRecorder {
                 androidSdk = cachedAndroidSdk
             )
 
-            val updated = (listOf(entry) + current).take(MAX_ENTRIES)
+            updated = (listOf(entry) + current).take(MAX_ENTRIES)
             _entries.value = updated
-            if (updated.size < current.size + 1 || updated.size == MAX_ENTRIES) {
-                rewriteFileLocked(updated)
-            } else {
-                appendEntryLocked(entry)
+            needsRewrite = updated.size < current.size + 1 || updated.size == MAX_ENTRIES
+            targetFile = logFile
+            genAtWrite = clearedGeneration
+            syncWrite = isTestingMode || level == BugReportLevel.CRASH
+            if (!syncWrite && targetFile != null) {
+                val rewriteSnapshot = if (needsRewrite) updated else null
+                ioScope.launch {
+                    synchronized(fileIoLock) {
+                        if (genAtWrite != clearedGeneration || logFile != targetFile) return@synchronized
+                        if (rewriteSnapshot != null) {
+                            rewriteFileLocked(targetFile, rewriteSnapshot)
+                        } else {
+                            appendEntryLocked(targetFile, entry)
+                        }
+                    }
+                }
+            }
+        }
+
+        if (syncWrite && targetFile != null) {
+            synchronized(fileIoLock) {
+                if (genAtWrite != clearedGeneration || logFile != targetFile) return@synchronized
+                if (needsRewrite) {
+                    rewriteFileLocked(targetFile, updated)
+                } else {
+                    appendEntryLocked(targetFile, entry)
+                }
             }
         }
     }
@@ -261,12 +310,24 @@ object BugReportRecorder {
     }
 
     fun clearAll() {
+        val targetFile: File?
+        val syncClear: Boolean
         synchronized(lock) {
             clearedGeneration++
             _entries.value = emptyList()
-            logFile?.let { file ->
-                runCatching {
-                    if (file.exists()) file.writeText("")
+            targetFile = logFile
+            syncClear = isTestingMode
+        }
+        if (targetFile != null) {
+            if (syncClear) {
+                synchronized(fileIoLock) {
+                    clearFileLocked(targetFile)
+                }
+            } else {
+                ioScope.launch {
+                    synchronized(fileIoLock) {
+                        clearFileLocked(targetFile)
+                    }
                 }
             }
         }
@@ -308,6 +369,11 @@ object BugReportRecorder {
         return sb.toString()
     }
 
+    suspend fun exportFormattedReportAsync(filterLevel: BugReportLevel? = null): String =
+        withContext(Dispatchers.IO) {
+            exportFormattedReport(filterLevel)
+        }
+
     fun exportReportToCacheFile(context: Context, filterLevel: BugReportLevel? = null): File? {
         return runCatching {
             val dir = File(context.cacheDir, EXPORT_DIR_NAME).apply {
@@ -321,6 +387,11 @@ object BugReportRecorder {
             outFile
         }.getOrNull()
     }
+
+    suspend fun exportReportToCacheFileAsync(context: Context, filterLevel: BugReportLevel? = null): File? =
+        withContext(Dispatchers.IO) {
+            exportReportToCacheFile(context, filterLevel)
+        }
 
     private fun loadFromFile(file: File): List<BugReportEntry> {
         if (!file.exists()) return emptyList()
@@ -337,8 +408,7 @@ object BugReportRecorder {
         }.getOrDefault(emptyList())
     }
 
-    private fun appendEntryLocked(entry: BugReportEntry) {
-        val file = logFile ?: return
+    private fun appendEntryLocked(file: File, entry: BugReportEntry) {
         runCatching {
             file.parentFile?.let { if (!it.exists()) it.mkdirs() }
             val line = json.encodeToString(entry) + "\n"
@@ -346,8 +416,7 @@ object BugReportRecorder {
         }
     }
 
-    private fun rewriteFileLocked(newestFirst: List<BugReportEntry>) {
-        val file = logFile ?: return
+    private fun rewriteFileLocked(file: File, newestFirst: List<BugReportEntry>) {
         runCatching {
             file.parentFile?.let { if (!it.exists()) it.mkdirs() }
             val tmp = File(file.parentFile, "$FILE_NAME.tmp")
@@ -361,6 +430,12 @@ object BugReportRecorder {
                 tmp.copyTo(file, overwrite = true)
                 tmp.delete()
             }
+        }
+    }
+
+    private fun clearFileLocked(file: File) {
+        runCatching {
+            if (file.exists()) file.writeText("")
         }
     }
 }

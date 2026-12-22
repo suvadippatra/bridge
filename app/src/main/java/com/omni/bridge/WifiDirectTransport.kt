@@ -102,6 +102,12 @@ class WifiDirectTransport(
                     )
                     val enabled = state == WifiP2pManager.WIFI_P2P_STATE_ENABLED
                     _status.value = _status.value.copy(isP2pEnabled = enabled)
+                    com.omni.bridge.diagnostics.BugReportRecorder.record(
+                        level = if (enabled) com.omni.bridge.diagnostics.BugReportLevel.BACKGROUND else com.omni.bridge.diagnostics.BugReportLevel.WARNING,
+                        category = com.omni.bridge.diagnostics.BugReportCategory.CONNECTION,
+                        feature = "WifiDirectTransport",
+                        summary = if (enabled) "Wi-Fi P2P hardware enabled" else "Wi-Fi P2P hardware disabled"
+                    )
                 }
 
                 WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> {
@@ -228,6 +234,13 @@ class WifiDirectTransport(
                 isGroupFormed = true,
                 isGroupOwner = info.isGroupOwner,
                 groupOwnerIp = ownerIp
+            )
+            com.omni.bridge.diagnostics.BugReportRecorder.record(
+                level = com.omni.bridge.diagnostics.BugReportLevel.BACKGROUND,
+                category = com.omni.bridge.diagnostics.BugReportCategory.CONNECTION,
+                feature = "WifiDirectTransport",
+                summary = "Wi-Fi Direct group formed",
+                detail = "isGroupOwner=${info.isGroupOwner}"
             )
             onGroupReady(info.isGroupOwner, ownerIp)
         }
@@ -402,6 +415,13 @@ class WifiDirectTransport(
 
                         override fun onFailure(reason: Int) {
                             Log.w(TAG, "createGroup failed: reason=$reason; falling back to discoverPeers")
+                            com.omni.bridge.diagnostics.BugReportRecorder.record(
+                                level = com.omni.bridge.diagnostics.BugReportLevel.WARNING,
+                                category = com.omni.bridge.diagnostics.BugReportCategory.CONNECTION,
+                                feature = "WifiDirectTransport",
+                                summary = "Wi-Fi Direct legacy createGroup failed",
+                                detail = "code=$reason desc=${describeP2pFailure(reason)}"
+                            )
                             discoverPeers(onResult)
                         }
                     })
@@ -423,6 +443,13 @@ class WifiDirectTransport(
 
                             override fun onFailure(reason: Int) {
                                 Log.d(TAG, "createGroup 2.4GHz failed ($reason) — falling back to AUTO band")
+                                com.omni.bridge.diagnostics.BugReportRecorder.record(
+                                    level = com.omni.bridge.diagnostics.BugReportLevel.BACKGROUND,
+                                    category = com.omni.bridge.diagnostics.BugReportCategory.CONNECTION,
+                                    feature = "WifiDirectTransport",
+                                    summary = "Wi-Fi Direct 2.4GHz createGroup fallback to AUTO",
+                                    detail = "code=$reason"
+                                )
                                 val configAuto = runCatching {
                                     WifiP2pConfig.Builder()
                                         .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_AUTO)
@@ -436,6 +463,13 @@ class WifiDirectTransport(
                                         }
 
                                         override fun onFailure(rAuto: Int) {
+                                            com.omni.bridge.diagnostics.BugReportRecorder.record(
+                                                level = com.omni.bridge.diagnostics.BugReportLevel.WARNING,
+                                                category = com.omni.bridge.diagnostics.BugReportCategory.CONNECTION,
+                                                feature = "WifiDirectTransport",
+                                                summary = "Wi-Fi Direct AUTO createGroup fallback to legacy",
+                                                detail = "code=$rAuto"
+                                            )
                                             startLegacyGroup()
                                         }
                                     })
@@ -678,6 +712,13 @@ class WifiDirectTransport(
             override fun onFailure(reason: Int) {
                 Log.w(TAG, "discoverPeers failed: reason=$reason")
                 discoveryArbiter?.updateWifiDirectError(describeP2pFailure(reason))
+                com.omni.bridge.diagnostics.BugReportRecorder.record(
+                    level = com.omni.bridge.diagnostics.BugReportLevel.WARNING,
+                    category = com.omni.bridge.diagnostics.BugReportCategory.CONNECTION,
+                    feature = "WifiDirectTransport",
+                    summary = "Wi-Fi Direct discoverPeers failed",
+                    detail = "code=$reason desc=${describeP2pFailure(reason)}"
+                )
                 runCatching { mgr.discoverServices(ch, null) }
                 onResult(false)
             }
@@ -720,12 +761,26 @@ class WifiDirectTransport(
         mgr.connect(ch, config, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
                 Log.d(TAG, "WifiP2pManager.connect initiated to $cleanAddress (intent=${config.groupOwnerIntent})")
+                com.omni.bridge.diagnostics.BugReportRecorder.record(
+                    level = com.omni.bridge.diagnostics.BugReportLevel.BACKGROUND,
+                    category = com.omni.bridge.diagnostics.BugReportCategory.CONNECTION,
+                    feature = "WifiDirectTransport",
+                    summary = "Wi-Fi Direct peer connect initiated",
+                    detail = "goIntent=${config.groupOwnerIntent}"
+                )
                 onResult(true)
             }
 
             override fun onFailure(reason: Int) {
                 clearConnectingState()
                 Log.w(TAG, "connectToWifiP2pPeer($cleanAddress) failed: reason=$reason")
+                com.omni.bridge.diagnostics.BugReportRecorder.record(
+                    level = com.omni.bridge.diagnostics.BugReportLevel.WARNING,
+                    category = com.omni.bridge.diagnostics.BugReportCategory.CONNECTION,
+                    feature = "WifiDirectTransport",
+                    summary = "Wi-Fi Direct peer connect failed",
+                    detail = "code=$reason desc=${describeP2pFailure(reason)}"
+                )
                 onResult(false)
             }
         })

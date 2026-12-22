@@ -105,10 +105,10 @@ class UsbTransferCoordinator(
                     ethernetAddresses = detection.ethernetAddresses,
                     endpointLabel = endpoint,
                     isChargeOnlyCable = detection.isChargeOnlyCable,
-                    errorMessage = if (detection.isChargeOnlyCable) {
-                        "Charge-only cable detected"
-                    } else {
-                        it.errorMessage
+                    errorMessage = when {
+                        detection.isChargeOnlyCable -> CHARGE_ONLY_ERROR_MESSAGE
+                        it.errorMessage == CHARGE_ONLY_ERROR_MESSAGE -> null
+                        else -> it.errorMessage
                     }
                 )
             }
@@ -645,6 +645,7 @@ class UsbTransferCoordinator(
         const val DEFAULT_NCM_PORT = 45460
         private const val ACTION_USB_PERMISSION = "com.omni.bridge.USB_PERMISSION"
         private const val USB_STAGE_DIR = "usb_stage"
+        private const val CHARGE_ONLY_ERROR_MESSAGE = "Charge-only cable detected"
         private const val USB_PERMISSION_REQ_CODE = 45461
         private const val USB_PERMISSION_TIMEOUT_MS = 25_000L
         private const val AOA_REENUMERATION_TIMEOUT_MS = 8_000L
