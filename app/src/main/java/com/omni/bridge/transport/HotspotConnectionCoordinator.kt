@@ -87,8 +87,16 @@ class HotspotConnectionCoordinator(
                 }
 
                 val isHub = healthStateReader().isHubRole
+                val staApConcurrent = isStaApConcurrencySupported()
                 if (!targetPeerKey.isNullOrBlank()) {
                     val sent = requestRemoteHotspotOverBtAction(targetPeerKey, true, preferredBand)
+                    com.omni.bridge.diagnostics.BugReportRecorder.record(
+                        level = if (sent) com.omni.bridge.diagnostics.BugReportLevel.BACKGROUND else com.omni.bridge.diagnostics.BugReportLevel.WARNING,
+                        category = com.omni.bridge.diagnostics.BugReportCategory.CONNECTION,
+                        feature = "HotspotConnectionCoordinator",
+                        summary = "Remote hotspot wake requested for peer",
+                        detail = "hub=$isHub band=${preferredBand.label} staAp=$staApConcurrent btSent=$sent proxy=${internetProxyServer.isRunning}"
+                    )
                     val localIp = lanTransport.getPrimaryLocalIpv4() ?: "192.168.43.1"
                     sendPacketAction(
                         ControlPacket.HotspotStatusPacket(
@@ -112,12 +120,26 @@ class HotspotConnectionCoordinator(
                         onClientJoined?.invoke()
                     }
                 } else if (isHub) {
+                    com.omni.bridge.diagnostics.BugReportRecorder.record(
+                        level = com.omni.bridge.diagnostics.BugReportLevel.BACKGROUND,
+                        category = com.omni.bridge.diagnostics.BugReportCategory.CONNECTION,
+                        feature = "HotspotConnectionCoordinator",
+                        summary = "Hub activating system/local hotspot",
+                        detail = "band=${preferredBand.label} staAp=$staApConcurrent"
+                    )
                     hotspotWakeController.startSystemTetheredHotspot(preferredBand)
                     if (!requireClientJoin) {
                         onClientJoined?.invoke()
                     }
                 } else {
                     val sent = requestRemoteHotspotOverBtAction(null, true, preferredBand)
+                    com.omni.bridge.diagnostics.BugReportRecorder.record(
+                        level = com.omni.bridge.diagnostics.BugReportLevel.BACKGROUND,
+                        category = com.omni.bridge.diagnostics.BugReportCategory.CONNECTION,
+                        feature = "HotspotConnectionCoordinator",
+                        summary = "Receiver broadcast hotspot wake request",
+                        detail = "band=${preferredBand.label} staAp=$staApConcurrent btSent=$sent"
+                    )
                     if (!sent) {
                         sendPacketAction(
                             ControlPacket.HotspotWakeCommand(enableHotspot = true, preferredBand = preferredBand),

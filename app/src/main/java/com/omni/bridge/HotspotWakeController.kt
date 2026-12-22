@@ -74,6 +74,13 @@ class HotspotWakeController(
 
         if (command.enableHotspot) {
             val preferredSsid = command.preferredSsid
+            com.omni.bridge.diagnostics.BugReportRecorder.record(
+                level = com.omni.bridge.diagnostics.BugReportLevel.BACKGROUND,
+                category = com.omni.bridge.diagnostics.BugReportCategory.CONNECTION,
+                feature = "HotspotWakeController",
+                summary = "Received remote hotspot wake command",
+                detail = "band=${targetBand.label} hasSsid=${!preferredSsid.isNullOrBlank()}"
+            )
             if (!preferredSsid.isNullOrBlank()) {
                 val effectivePass = command.preferredPassphrase?.takeIf { it.isNotBlank() }
                     ?: savedPassphraseForHost?.takeIf { it.isNotBlank() }
@@ -156,6 +163,12 @@ class HotspotWakeController(
                 hotspotPasswordDenialReason = denialReason,
                 statusNote = denialReason
             )
+            com.omni.bridge.diagnostics.BugReportRecorder.record(
+                level = com.omni.bridge.diagnostics.BugReportLevel.WARNING,
+                category = com.omni.bridge.diagnostics.BugReportCategory.CONNECTION,
+                feature = "HotspotWakeController",
+                summary = "Hotspot password request denied by host"
+            )
         }
     }
 
@@ -199,10 +212,24 @@ class HotspotWakeController(
                 passphrase = sysPass,
                 statusNote = "System Hotspot active ($sysSsid · ${preferredBand.label} · Internet Shared)"
             )
+            com.omni.bridge.diagnostics.BugReportRecorder.record(
+                level = com.omni.bridge.diagnostics.BugReportLevel.ACTIVITY,
+                category = com.omni.bridge.diagnostics.BugReportCategory.CONNECTION,
+                feature = "HotspotWakeController",
+                summary = "System tethered hotspot activated",
+                detail = "band=${preferredBand.label} qsTile=$triggeredQuickSettingsTile"
+            )
             onHotspotActive(sysSsid, sysPass)
             return
         }
 
+        com.omni.bridge.diagnostics.BugReportRecorder.record(
+            level = com.omni.bridge.diagnostics.BugReportLevel.BACKGROUND,
+            category = com.omni.bridge.diagnostics.BugReportCategory.CONNECTION,
+            feature = "HotspotWakeController",
+            summary = "System hotspot unavailable; falling back to LocalOnlyHotspot",
+            detail = "band=${preferredBand.label} qsTile=$triggeredQuickSettingsTile reflectionStarted=$startedTetheringReflection"
+        )
         // Fall back to LocalOnlyHotspot when privileged system tethering / SoftAp config is inaccessible
         startLocalHotspot(preferredBand)
     }
@@ -224,8 +251,24 @@ class HotspotWakeController(
                     arrayOf(callbackClass)
                 ) { _, method, _ ->
                     when (method?.name) {
-                        "onTetheringStarted" -> Log.d(TAG, "System tethering started via reflection")
-                        "onTetheringFailed" -> Log.w(TAG, "System tethering failed via reflection")
+                        "onTetheringStarted" -> {
+                            Log.d(TAG, "System tethering started via reflection")
+                            com.omni.bridge.diagnostics.BugReportRecorder.record(
+                                level = com.omni.bridge.diagnostics.BugReportLevel.BACKGROUND,
+                                category = com.omni.bridge.diagnostics.BugReportCategory.CONNECTION,
+                                feature = "HotspotWakeController",
+                                summary = "System tethering reflection callback started"
+                            )
+                        }
+                        "onTetheringFailed" -> {
+                            Log.w(TAG, "System tethering failed via reflection")
+                            com.omni.bridge.diagnostics.BugReportRecorder.record(
+                                level = com.omni.bridge.diagnostics.BugReportLevel.WARNING,
+                                category = com.omni.bridge.diagnostics.BugReportCategory.CONNECTION,
+                                feature = "HotspotWakeController",
+                                summary = "System tethering reflection failed (OEM restriction)"
+                            )
+                        }
                     }
                     null
                 }
@@ -289,6 +332,12 @@ class HotspotWakeController(
                 activeBand = preferredBand,
                 statusNote = "Grant Nearby Wi-Fi / Location permission in Setup to start ${preferredBand.label} Hotspot"
             )
+            com.omni.bridge.diagnostics.BugReportRecorder.record(
+                level = com.omni.bridge.diagnostics.BugReportLevel.WARNING,
+                category = com.omni.bridge.diagnostics.BugReportCategory.CONNECTION,
+                feature = "HotspotWakeController",
+                summary = "LocalOnlyHotspot blocked: Nearby Wi-Fi/Location permission missing"
+            )
             return
         }
 
@@ -311,6 +360,13 @@ class HotspotWakeController(
                     passphrase = pass,
                     statusNote = "Hotspot active ($ssid · ${preferredBand.label} · Internet Proxy :45458)"
                 )
+                com.omni.bridge.diagnostics.BugReportRecorder.record(
+                    level = com.omni.bridge.diagnostics.BugReportLevel.ACTIVITY,
+                    category = com.omni.bridge.diagnostics.BugReportCategory.CONNECTION,
+                    feature = "HotspotWakeController",
+                    summary = "LocalOnlyHotspot started",
+                    detail = "band=${preferredBand.label}"
+                )
                 onHotspotActive(ssid, pass)
             }
 
@@ -324,6 +380,12 @@ class HotspotWakeController(
                     passphrase = null,
                     statusNote = "Hotspot stopped"
                 )
+                com.omni.bridge.diagnostics.BugReportRecorder.record(
+                    level = com.omni.bridge.diagnostics.BugReportLevel.BACKGROUND,
+                    category = com.omni.bridge.diagnostics.BugReportCategory.CONNECTION,
+                    feature = "HotspotWakeController",
+                    summary = "LocalOnlyHotspot stopped"
+                )
             }
 
             override fun onFailed(reason: Int) {
@@ -335,6 +397,13 @@ class HotspotWakeController(
                     isSystemTetheredHotspot = false,
                     statusNote = "Hotspot unavailable (code $reason) — using Bluetooth RFCOMM / Wi-Fi Direct"
                 )
+                com.omni.bridge.diagnostics.BugReportRecorder.record(
+                    level = com.omni.bridge.diagnostics.BugReportLevel.ERROR,
+                    category = com.omni.bridge.diagnostics.BugReportCategory.CONNECTION,
+                    feature = "HotspotWakeController",
+                    summary = "LocalOnlyHotspot start failed",
+                    detail = "code=$reason band=${preferredBand.label}"
+                )
             }
         }
 
@@ -345,6 +414,13 @@ class HotspotWakeController(
             }
         } catch (e: Exception) {
             Log.w(TAG, "Hotspot start exception: ${e.message}")
+            com.omni.bridge.diagnostics.BugReportRecorder.record(
+                level = com.omni.bridge.diagnostics.BugReportLevel.ERROR,
+                category = com.omni.bridge.diagnostics.BugReportCategory.CONNECTION,
+                feature = "HotspotWakeController",
+                summary = "LocalOnlyHotspot start threw exception",
+                detail = "${e.javaClass.simpleName}: ${e.message.orEmpty()}"
+            )
             _state.value = _state.value.copy(
                 isActive = false,
                 isTransitioning = false,
@@ -528,6 +604,13 @@ class HotspotWakeController(
                             isClientBoundToRemoteHotspot = false,
                             statusNote = "Hotspot $cleanSsid unavailable or declined"
                         )
+                        com.omni.bridge.diagnostics.BugReportRecorder.record(
+                            level = com.omni.bridge.diagnostics.BugReportLevel.WARNING,
+                            category = com.omni.bridge.diagnostics.BugReportCategory.CONNECTION,
+                            feature = "HotspotWakeController.join",
+                            summary = "Remote hotspot unavailable or user declined specifier prompt",
+                            detail = "band=${preferredBand.label}"
+                        )
                         notifiedBound.set(true)
                         onBound(null)
                     }
@@ -546,6 +629,12 @@ class HotspotWakeController(
                             isClientBoundToRemoteHotspot = false,
                             statusNote = "Disconnected from hotspot $cleanSsid"
                         )
+                        com.omni.bridge.diagnostics.BugReportRecorder.record(
+                            level = com.omni.bridge.diagnostics.BugReportLevel.WARNING,
+                            category = com.omni.bridge.diagnostics.BugReportCategory.CONNECTION,
+                            feature = "HotspotWakeController.join",
+                            summary = "Bound remote hotspot network lost"
+                        )
                     }
                 }
 
@@ -558,6 +647,13 @@ class HotspotWakeController(
                             isTransitioning = false,
                             isClientBoundToRemoteHotspot = false,
                             statusNote = "Timed out joining hotspot $cleanSsid after ${JOIN_TIMEOUT_MS / 1000}s"
+                        )
+                        com.omni.bridge.diagnostics.BugReportRecorder.record(
+                            level = com.omni.bridge.diagnostics.BugReportLevel.WARNING,
+                            category = com.omni.bridge.diagnostics.BugReportCategory.CONNECTION,
+                            feature = "HotspotWakeController.join",
+                            summary = "Timed out joining remote hotspot",
+                            detail = "timeoutMs=$JOIN_TIMEOUT_MS band=${preferredBand.label}"
                         )
                         if (notifiedBound.compareAndSet(false, true)) {
                             onBound(null)
@@ -573,6 +669,13 @@ class HotspotWakeController(
                 pendingJoinTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
                 pendingJoinTimeoutRunnable = null
                 Log.w(TAG, "joinRemoteHotspot failed for $cleanSsid: ${e.message}")
+                com.omni.bridge.diagnostics.BugReportRecorder.record(
+                    level = com.omni.bridge.diagnostics.BugReportLevel.ERROR,
+                    category = com.omni.bridge.diagnostics.BugReportCategory.CONNECTION,
+                    feature = "HotspotWakeController.join",
+                    summary = "Failed to request remote hotspot network",
+                    detail = "${e.javaClass.simpleName}: ${e.message.orEmpty()}"
+                )
                 _state.value = _state.value.copy(
                     isTransitioning = false,
                     isClientBoundToRemoteHotspot = false,

@@ -204,6 +204,13 @@ class DeviceTlsKeystore(
                     mitmAlertObservedFp = cleanFp
                 )
             }
+            com.omni.bridge.diagnostics.BugReportRecorder.record(
+                level = com.omni.bridge.diagnostics.BugReportLevel.ERROR,
+                category = com.omni.bridge.diagnostics.BugReportCategory.CONNECTION,
+                feature = "DeviceTlsKeystore",
+                summary = "Blocked TLS certificate mismatch (possible spoof/MITM)",
+                detail = "securityVersion=$securityVersion expectedPrefix=${existing.certFingerprintSha256.take(8)} observedPrefix=${cleanFp.take(8)}"
+            )
             return false
         }
 

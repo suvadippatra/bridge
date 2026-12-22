@@ -150,6 +150,34 @@ class BugReportRecorderTest {
     }
 
     @Test
+    fun `BugReportRedactor preserves spoof, slow throughput, and hotspot wake telemetry while scrubbing accidental leaks`() {
+        BugReportRedactor.registerSensitiveTerms(listOf("AttackerPhone", "DIRECT-XY-SecretAP"))
+
+        val raw = """
+            Blocked TLS certificate mismatch (possible spoof/MITM) | version=2 expected=a1b2c3d4 observed=deadbeef peer=AttackerPhone
+            BLE beacon failed blind-tag verification | rssi=-58 role=HUB hasPsm=true
+            Rejected CapabilityMatrixPacket from unauthenticated peer | ip=10.42.0.99 mac=11:22:33:44:55:66
+            HTTP file upload completed slowly | bytes=3119513 elapsedMs=3500 avgMbPerSec=0.85
+            System tethered hotspot started | band=5 GHz qsTile=true ssid="DIRECT-XY-SecretAP" password="pass1234"
+        """.trimIndent()
+
+        val scrubbed = BugReportRedactor.redact(raw, maxLength = 2500)
+        assertTrue(scrubbed.contains("expected=a1b2c3d4 observed=deadbeef"))
+        assertTrue(scrubbed.contains("rssi=-58 role=HUB hasPsm=true"))
+        assertTrue(scrubbed.contains("bytes=3119513 elapsedMs=3500 avgMbPerSec=0.85"))
+        assertTrue(scrubbed.contains("band=5 GHz qsTile=true"))
+
+        assertFalse(scrubbed.contains("AttackerPhone"))
+        assertFalse(scrubbed.contains("10.42.0.99"))
+        assertFalse(scrubbed.contains("33:44:55"))
+        assertFalse(scrubbed.contains("DIRECT-XY-SecretAP"))
+        assertFalse(scrubbed.contains("pass1234"))
+        assertTrue(scrubbed.contains("11:22:**:**:**:66"))
+        assertTrue(scrubbed.contains("[IP]"))
+        assertTrue(scrubbed.contains("[REDACTED]"))
+    }
+
+    @Test
     fun `BugReportRedactor caps dynamic terms at 128 without unbounded retention`() {
         val terms = (1..150).map { "PeerDeviceName_$it" }
         BugReportRedactor.registerSensitiveTerms(terms)

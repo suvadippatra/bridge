@@ -896,6 +896,7 @@ class RemoteFileAndStreamServer(
         val totalLen = localFile.length()
         val safeOffset = resumeOffset.coerceIn(0L, totalLen)
         val remainingLen = (totalLen - safeOffset).coerceAtLeast(0L)
+        val startedAtMs = System.currentTimeMillis()
         _state.value = _state.value.copy(isUploading = true, transferLabel = "Sending $realFileName", transferProgress = if (totalLen > 0L) safeOffset.toFloat() / totalLen.toFloat() else 0f, lastError = null)
         runCatching {
             val encDir = URLEncoder.encode(remoteTargetDir, StandardCharsets.UTF_8.name())
@@ -934,10 +935,30 @@ class RemoteFileAndStreamServer(
                 val body = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty()
                 if (code !in 200..299) throw IOException("Upload failed (HTTP $code): $body")
                 val response = PacketCodec.json.decodeFromString<UploadResultResponse>(body)
+                val elapsedMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(1L)
+                val avgMbPerSec = (remainingLen / 1_000_000.0) / (elapsedMs / 1000.0)
+                val isSlow = elapsedMs >= 2_000L && remainingLen >= 512_000L && avgMbPerSec < 1.5
+                val rateText = String.format(java.util.Locale.US, "%.2f", avgMbPerSec)
+                com.omni.bridge.diagnostics.BugReportRecorder.record(
+                    level = if (isSlow) com.omni.bridge.diagnostics.BugReportLevel.WARNING else com.omni.bridge.diagnostics.BugReportLevel.BACKGROUND,
+                    category = com.omni.bridge.diagnostics.BugReportCategory.FILE_TRANSFER,
+                    feature = "RemoteFileAndStreamServer.http",
+                    summary = if (isSlow) "HTTP upload slow throughput ($rateText MB/s)" else "HTTP upload completed ($rateText MB/s)",
+                    detail = "bytes=$remainingLen total=$totalLen elapsedMs=$elapsedMs avgMbPerSec=$rateText"
+                )
                 _state.value = _state.value.copy(isUploading = false, transferProgress = null, transferLabel = null, statusNote = "Sent $realFileName (${formatSizeMb(response.bytesWritten)})")
                 response
             } finally { conn.disconnect() }
-        }.onFailure { err -> _state.value = _state.value.copy(isUploading = false, transferProgress = null, transferLabel = null, lastError = err.message, statusNote = err.message ?: "Upload failed") }
+        }.onFailure { err ->
+            com.omni.bridge.diagnostics.BugReportRecorder.record(
+                level = com.omni.bridge.diagnostics.BugReportLevel.ERROR,
+                category = com.omni.bridge.diagnostics.BugReportCategory.FILE_TRANSFER,
+                feature = "RemoteFileAndStreamServer.http",
+                summary = "HTTP upload failed: ${err.javaClass.simpleName}",
+                detail = "bytes=$remainingLen ${err.message.orEmpty()}"
+            )
+            _state.value = _state.value.copy(isUploading = false, transferProgress = null, transferLabel = null, lastError = err.message, statusNote = err.message ?: "Upload failed")
+        }
     }
 
     /**
@@ -1367,7 +1388,7 @@ class RemoteFileAndStreamServer(
                         AppErrorReporter.report(
                             category = AppErrorCategory.FILE_TRANSFER,
                             title = "Bluetooth transfer is running slowly",
-                            detail = "Switch to Wi-Fi Direct to finish ${localFile.name} at super-high speed.",
+                            detail = "Switch to Wi-Fi Direct to finish transfer at high speed (elapsedMs=$elapsedMs).",
                             recoveryAction = AppErrorRecoveryAction.SWITCH_TO_WIFI
                         )
                     }

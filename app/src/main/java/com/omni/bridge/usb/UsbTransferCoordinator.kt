@@ -165,6 +165,7 @@ class UsbTransferCoordinator(
                             throw IOException("Enter peer USB IP address first")
                         }
                         _state.update { it.copy(statusMessage = "Sending $displayName over USB NCM...") }
+                        val startedAtMs = System.currentTimeMillis()
                         val result = engine.sendFileParallelNcmTcp(
                             host = host,
                             port = ncmPort.coerceIn(1024, 65535),
@@ -176,13 +177,7 @@ class UsbTransferCoordinator(
                                 _state.update { s -> s.copy(telemetry = snap) }
                             }
                         )
-                        BugReportRecorder.record(
-                            level = BugReportLevel.ACTIVITY,
-                            category = BugReportCategory.USB,
-                            feature = "UsbTransferCoordinator.send",
-                            summary = "USB NCM send completed",
-                            detail = "bytes=${result.bytesTransferred} total=${result.totalBytes} resumedFrom=${result.resumedFromOffset}"
-                        )
+                        recordUsbTransferCompletion(modeLabel = "USB NCM send", result = result, startedAtMs = startedAtMs)
                         _state.update {
                             it.copy(
                                 isTransferring = false,
@@ -197,6 +192,7 @@ class UsbTransferCoordinator(
                         val link = openOrAwaitAoaUsbLink(detection)
                         activeUsbLink = link
                         _state.update { it.copy(statusMessage = "Sending $displayName over USB AOA...") }
+                        val startedAtMs = System.currentTimeMillis()
                         val result = link.use { usb ->
                             engine.sendFileOverUsbLink(
                                 link = usb,
@@ -209,13 +205,7 @@ class UsbTransferCoordinator(
                                 }
                             )
                         }
-                        BugReportRecorder.record(
-                            level = BugReportLevel.ACTIVITY,
-                            category = BugReportCategory.USB,
-                            feature = "UsbTransferCoordinator.send",
-                            summary = "USB AOA send completed",
-                            detail = "bytes=${result.bytesTransferred} total=${result.totalBytes} resumedFrom=${result.resumedFromOffset}"
-                        )
+                        recordUsbTransferCompletion(modeLabel = "USB AOA send", result = result, startedAtMs = startedAtMs)
                         _state.update {
                             it.copy(
                                 isTransferring = false,
@@ -302,6 +292,7 @@ class UsbTransferCoordinator(
                                 statusMessage = "Listening on :$port for $safeName..."
                             )
                         }
+                        val startedAtMs = System.currentTimeMillis()
                         val result = server.use { ss ->
                             engine.receiveFileParallelNcmTcp(
                                 context = context,
@@ -316,13 +307,7 @@ class UsbTransferCoordinator(
                                 }
                             )
                         }
-                        BugReportRecorder.record(
-                            level = BugReportLevel.ACTIVITY,
-                            category = BugReportCategory.USB,
-                            feature = "UsbTransferCoordinator.receive",
-                            summary = "USB NCM receive completed",
-                            detail = "bytes=${result.bytesTransferred} total=${result.totalBytes} resumedFrom=${result.resumedFromOffset}"
-                        )
+                        recordUsbTransferCompletion(modeLabel = "USB NCM receive", result = result, startedAtMs = startedAtMs)
                         _state.update {
                             it.copy(
                                 isTransferring = false,
@@ -338,6 +323,7 @@ class UsbTransferCoordinator(
                         val link = openOrAwaitAoaUsbLink(detection)
                         activeUsbLink = link
                         _state.update { it.copy(statusMessage = "Receiving $safeName over USB AOA...") }
+                        val startedAtMs = System.currentTimeMillis()
                         val result = link.use { usb ->
                             engine.receiveFileOverUsbLink(
                                 context = context,
@@ -352,13 +338,7 @@ class UsbTransferCoordinator(
                                 }
                             )
                         }
-                        BugReportRecorder.record(
-                            level = BugReportLevel.ACTIVITY,
-                            category = BugReportCategory.USB,
-                            feature = "UsbTransferCoordinator.receive",
-                            summary = "USB AOA receive completed",
-                            detail = "bytes=${result.bytesTransferred} total=${result.totalBytes} resumedFrom=${result.resumedFromOffset}"
-                        )
+                        recordUsbTransferCompletion(modeLabel = "USB AOA receive", result = result, startedAtMs = startedAtMs)
                         _state.update {
                             it.copy(
                                 isTransferring = false,
@@ -639,6 +619,25 @@ class UsbTransferCoordinator(
             }
         }
         outFile
+    }
+
+    private fun recordUsbTransferCompletion(
+        modeLabel: String,
+        result: UsbTransferResult,
+        startedAtMs: Long
+    ) {
+        val elapsedMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(1L)
+        val transferredDelta = (result.bytesTransferred - result.resumedFromOffset).coerceAtLeast(0L)
+        val avgMbPerSec = (transferredDelta / 1_000_000.0) / (elapsedMs / 1000.0)
+        val isSlow = elapsedMs >= 2_000L && transferredDelta >= 1_000_000L && avgMbPerSec < 5.0
+        val rateText = String.format(java.util.Locale.US, "%.2f", avgMbPerSec)
+        BugReportRecorder.record(
+            level = if (isSlow) BugReportLevel.WARNING else BugReportLevel.ACTIVITY,
+            category = BugReportCategory.USB,
+            feature = "UsbTransferCoordinator",
+            summary = if (isSlow) "$modeLabel slow throughput ($rateText MB/s)" else "$modeLabel completed",
+            detail = "bytes=${result.bytesTransferred} total=${result.totalBytes} resumedFrom=${result.resumedFromOffset} elapsedMs=$elapsedMs avgMbPerSec=$rateText"
+        )
     }
 
     companion object {

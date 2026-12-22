@@ -321,6 +321,12 @@ internal class TransportPacketDispatchAndWakeHelper(
                 "TransportRouter",
                 "Rejected CapabilityMatrixPacket from unauthenticated peer ${packet.senderDeviceId} ($peerKey)"
             )
+            com.omni.bridge.diagnostics.BugReportRecorder.record(
+                level = com.omni.bridge.diagnostics.BugReportLevel.WARNING,
+                category = com.omni.bridge.diagnostics.BugReportCategory.CONNECTION,
+                feature = "TransportPacketDispatch",
+                summary = "Rejected CapabilityMatrixPacket from unauthenticated peer"
+            )
             return false
         }
         val profile = NegotiatedSessionProfile.intersect(

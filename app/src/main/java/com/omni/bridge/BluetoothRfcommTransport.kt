@@ -1521,6 +1521,13 @@ class BluetoothRfcommTransport(
         }
         if (isPeerForgottenProvider(mac) || (!isInitiator && !isSavedMac && !hasAuthSession)) {
             Log.w(TAG, "Rejected unauthenticated/forgotten BT AUDIO_UUID socket from $mac")
+            com.omni.bridge.diagnostics.BugReportRecorder.record(
+                level = com.omni.bridge.diagnostics.BugReportLevel.WARNING,
+                category = com.omni.bridge.diagnostics.BugReportCategory.CONNECTION,
+                feature = "BluetoothRfcommTransport",
+                summary = "Rejected unauthenticated/forgotten BT AUDIO_UUID socket",
+                detail = "forgotten=${isPeerForgottenProvider(mac)} saved=$isSavedMac auth=$hasAuthSession"
+            )
             runCatching { socket.close() }
             return
         }

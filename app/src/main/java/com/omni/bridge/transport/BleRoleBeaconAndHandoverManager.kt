@@ -102,6 +102,8 @@ class BleRoleBeaconAndHandoverManager(
     @Volatile
     private var groupFinderSecretOverride: ByteArray? = null
 
+    private val recentFailedBlindTagAlertsMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
     fun setFinderSecrets(ownerFinderSecret: ByteArray?, groupFinderSecret: ByteArray?) {
         ownerFinderSecretOverride = ownerFinderSecret?.copyOf()
         groupFinderSecretOverride = groupFinderSecret?.copyOf()
@@ -491,7 +493,25 @@ class BleRoleBeaconAndHandoverManager(
             fallbackName = fallbackName,
             rssi = result.rssi
         ) ?: return
-        val verified = verifyBlindTagHex(decoded.blindTagHex)
+        val candidateSecrets = resolveCandidateBlindTagSecrets()
+        val verified = verifyBlindTagHex(decoded.blindTagHex, candidateSecrets)
+        if (decoded.blindTagHex.isNotBlank() && candidateSecrets.isNotEmpty() && !verified) {
+            val nowMs = System.currentTimeMillis()
+            val lastAlertMs = recentFailedBlindTagAlertsMs[mac] ?: 0L
+            if (nowMs - lastAlertMs >= 15_000L) {
+                recentFailedBlindTagAlertsMs[mac] = nowMs
+                if (recentFailedBlindTagAlertsMs.size > 64) {
+                    recentFailedBlindTagAlertsMs.entries.removeIf { nowMs - it.value >= 30_000L }
+                }
+                com.omni.bridge.diagnostics.BugReportRecorder.record(
+                    level = com.omni.bridge.diagnostics.BugReportLevel.WARNING,
+                    category = com.omni.bridge.diagnostics.BugReportCategory.PAIRING,
+                    feature = "BleRoleBeacon",
+                    summary = "BLE beacon failed blind-tag verification",
+                    detail = "rssi=${result.rssi} role=${decoded.role.name} hasPsm=${decoded.l2capPsm > 0}"
+                )
+            }
+        }
         onBeaconPeerDiscovered(
             decoded.copy(
                 isBlindTagVerified = verified,
@@ -500,16 +520,20 @@ class BleRoleBeaconAndHandoverManager(
         )
     }
 
-    private fun verifyBlindTagHex(tagHex: String): Boolean {
+    private fun resolveCandidateBlindTagSecrets(): List<ByteArray> = listOfNotNull(
+        ownerFinderSecretOverride?.takeIf { it.size >= 8 },
+        ownerFinderSecretProvider?.invoke()?.takeIf { it.size >= 8 },
+        groupFinderSecretOverride?.takeIf { it.size >= 8 },
+        groupFinderSecretProvider?.invoke()?.takeIf { it.size >= 8 },
+        blindTagSecretProvider?.invoke()?.takeIf { it.size >= 8 }
+    )
+
+    private fun verifyBlindTagHex(
+        tagHex: String,
+        candidateSecrets: List<ByteArray> = resolveCandidateBlindTagSecrets()
+    ): Boolean {
         val clean = tagHex.trim()
         if (clean.length != BlindTagGenerator.TAG_BYTE_LENGTH * 2) return false
-        val candidateSecrets = listOfNotNull(
-            ownerFinderSecretOverride?.takeIf { it.size >= 8 },
-            ownerFinderSecretProvider?.invoke()?.takeIf { it.size >= 8 },
-            groupFinderSecretOverride?.takeIf { it.size >= 8 },
-            groupFinderSecretProvider?.invoke()?.takeIf { it.size >= 8 },
-            blindTagSecretProvider?.invoke()?.takeIf { it.size >= 8 }
-        )
         if (candidateSecrets.isEmpty()) return false
         val tagBytes = runCatching {
             ByteArray(BlindTagGenerator.TAG_BYTE_LENGTH) { idx ->
